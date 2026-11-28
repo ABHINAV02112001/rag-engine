@@ -234,3 +234,6 @@ docs/ROADMAP.md
 
 # Downloaded source documents stay on this computer only (links are in eval/sources.md)
 /data/
+
+# Eval run outputs and the judge cache stay local
+/eval/results/
