@@ -1,0 +1,517 @@
+{
+  "name": "golden_set_v0",
+  "version": "0.1",
+  "description": "Questions with expected answers over three public documents. Unanswerable questions must be answered with an abstention.",
+  "page_convention": "pages = 1-based position of the page inside the PDF file (what parsers report). page_labels = the page number printed on the page, for human checking.",
+  "types": ["single_fact", "table_lookup", "multi_section", "definition", "unanswerable"],
+  "documents": {
+    "fed-mpr-2026-07": {
+      "title": "Federal Reserve Board, Monetary Policy Report, July 2026",
+      "file": "data/fed-mpr-2026-07/20260710_mprfullreport.pdf",
+      "kind": "long report with tables and numbers"
+    },
+    "lost-in-the-middle": {
+      "title": "Liu et al., Lost in the Middle: How Language Models Use Long Contexts (TACL 2024)",
+      "file": "data/lost-in-the-middle/2024.tacl-1.9.pdf",
+      "kind": "text-heavy research paper"
+    },
+    "nist-ai-rmf-1-0": {
+      "title": "NIST AI 100-1, Artificial Intelligence Risk Management Framework (AI RMF 1.0)",
+      "file": "data/nist-ai-rmf-1-0/NIST.AI.100-1.pdf",
+      "kind": "policy / framework document"
+    }
+  },
+  "questions": [
+    {
+      "id": "paper-01",
+      "document": "lost-in-the-middle",
+      "question": "How many NaturalQuestions-Open queries did the authors use for the multi-document question answering task?",
+      "expected_answer": "2,655 queries: the ones whose annotated long answer is a paragraph rather than a list or a table.",
+      "pages": [3],
+      "page_labels": ["159"],
+      "type": "single_fact",
+      "evidence": [{"page": 3, "quote": "the 2655 queries where the annotated long answer"}]
+    },
+    {
+      "id": "paper-02",
+      "document": "lost-in-the-middle",
+      "question": "In Table 1, what are GPT-3.5-Turbo's closed-book and oracle accuracies on the multi-document question answering task?",
+      "expected_answer": "Closed-book accuracy is 56.1% and oracle accuracy is 88.3%.",
+      "pages": [5],
+      "page_labels": ["161"],
+      "type": "table_lookup",
+      "evidence": [{"page": 5, "quote": "GPT-3.5-Turbo 56.1% 88.3%"}]
+    },
+    {
+      "id": "paper-03",
+      "document": "lost-in-the-middle",
+      "question": "What oracle accuracy does Claude-1.3 (100K) reach on the multi-document question answering task in Table 1?",
+      "expected_answer": "76.4% (its closed-book accuracy is 48.2%).",
+      "pages": [5],
+      "page_labels": ["161"],
+      "type": "table_lookup",
+      "evidence": [{"page": 5, "quote": "Claude-1.3 (100K) 48.2% 76.4%"}]
+    },
+    {
+      "id": "paper-04",
+      "document": "lost-in-the-middle",
+      "question": "What is the maximum context length of MPT-30B-Instruct, and how was the model adapted to reach it?",
+      "expected_answer": "8192 tokens. It was first pre-trained on 1 trillion tokens using 2048-token sequences, then given an extra sequence length adaptation phase on 50 billion tokens using 8192-token sequences.",
+      "pages": [5],
+      "page_labels": ["161"],
+      "type": "single_fact",
+      "evidence": [{"page": 5, "quote": "length of 8192 tokens"}]
+    },
+    {
+      "id": "paper-05",
+      "document": "lost-in-the-middle",
+      "question": "Which retrieval system do the authors use to pick distractor documents, and what was it fine-tuned on?",
+      "expected_answer": "Contriever, fine-tuned on MS-MARCO.",
+      "pages": [3],
+      "page_labels": ["159"],
+      "type": "single_fact",
+      "evidence": [{"page": 3, "quote": "(Contriever, fine-tuned on MS-MARCO;"}]
+    },
+    {
+      "id": "paper-06",
+      "document": "lost-in-the-middle",
+      "question": "In the key-value retrieval experiments, how many key-value pairs do the input contexts contain, and how many examples are used per setting?",
+      "expected_answer": "Input contexts contain 75, 140 or 300 key-value pairs, with 500 examples each.",
+      "pages": [7],
+      "page_labels": ["163"],
+      "type": "single_fact",
+      "evidence": [{"page": 7, "quote": "75, 140, and 300 key-value pairs (500 examples each)"}]
+    },
+    {
+      "id": "paper-07",
+      "document": "lost-in-the-middle",
+      "question": "What does the paper mean by \"query-aware contextualization\"?",
+      "expected_answer": "Placing the query (the question to answer or the key to retrieve) both before and after the documents or key-value pairs, so that decoder-only models can attend to the query while processing the data.",
+      "pages": [8],
+      "page_labels": ["164"],
+      "type": "definition",
+      "evidence": [{"page": 8, "quote": "els by placing the query before and after the"}]
+    },
+    {
+      "id": "paper-08",
+      "document": "lost-in-the-middle",
+      "question": "How big is the absolute difference between Flan-UL2's best- and worst-case performance when it is evaluated within its 2048-token training-time context window?",
+      "expected_answer": "1.9% absolute difference, so it is relatively robust to the position of the relevant information.",
+      "pages": [8],
+      "page_labels": ["164"],
+      "type": "single_fact",
+      "evidence": [{"page": 8, "quote": "input context (1.9%"}]
+    },
+    {
+      "id": "paper-09",
+      "document": "lost-in-the-middle",
+      "question": "Which Llama-2 model sizes show both primacy and recency bias, and which size is mainly recency-biased?",
+      "expected_answer": "The 13B and 70B models show the U-shaped curve (both primacy and recency bias); the 7B models are solely recency-biased.",
+      "pages": [10, 16, 17],
+      "page_labels": ["166", "172", "173"],
+      "type": "multi_section",
+      "evidence": [
+        {"page": 10, "quote": "the 7B Llama-2 models"},
+        {"page": 17, "quote": "(7B) are solely recency-biased"}
+      ]
+    },
+    {
+      "id": "paper-10",
+      "document": "lost-in-the-middle",
+      "question": "In the open-domain QA case study, how much does using more than 20 retrieved documents improve reader accuracy for GPT-3.5-Turbo and for Claude-1.3?",
+      "expected_answer": "Only marginally: about 1.5% for GPT-3.5-Turbo and about 1% for Claude-1.3, while significantly increasing input length (and so latency and cost).",
+      "pages": [3, 10],
+      "page_labels": ["159", "166"],
+      "type": "single_fact",
+      "evidence": [{"page": 10, "quote": "Using more than 20 retrieved documents only"}]
+    },
+    {
+      "id": "paper-11",
+      "document": "lost-in-the-middle",
+      "question": "How much does instruction fine-tuning reduce the gap between best- and worst-case performance when MPT-30B-Instruct is compared with its base model MPT-30B?",
+      "expected_answer": "The gap shrinks from nearly 10% for the base model MPT-30B to around 4% for MPT-30B-Instruct.",
+      "pages": [9],
+      "page_labels": ["165"],
+      "type": "single_fact",
+      "evidence": [{"page": 9, "quote": "disparity from nearly 10% between the"}]
+    },
+    {
+      "id": "paper-12",
+      "document": "lost-in-the-middle",
+      "question": "What unusual behavior did LongChat-13B (16K) show in the 140 key-value setting when the relevant key was at the start of the input context?",
+      "expected_answer": "It tended to generate code to retrieve the key instead of outputting the value directly.",
+      "pages": [7],
+      "page_labels": ["163"],
+      "type": "single_fact",
+      "evidence": [{"page": 7, "quote": "generate code to retrieve the key"}]
+    },
+    {
+      "id": "paper-13",
+      "document": "lost-in-the-middle",
+      "question": "How many examples did the authors use to evaluate GPT-4 (8K), and how many documents did each input context contain?",
+      "expected_answer": "A subset of 500 random multi-document QA examples, each with 20 total documents.",
+      "pages": [16],
+      "page_labels": ["172"],
+      "type": "single_fact",
+      "evidence": [{"page": 16, "quote": "We evaluate GPT-4 (8K) on a subset of 500"}]
+    },
+    {
+      "id": "paper-14",
+      "document": "lost-in-the-middle",
+      "question": "What was the total dollar amount the authors spent running all the experiments reported in the paper?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The paper only says that evaluating GPT-4 on the full tasks would cost upwards of $6000 (a footnote on page 5). It never reports the authors' total spend."
+    },
+    {
+      "id": "paper-15",
+      "document": "lost-in-the-middle",
+      "question": "How did Gemini 1.5 Pro perform on the multi-document QA task when the answer document was placed in the middle of the context?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "Gemini models are not evaluated. The paper tests MPT-30B-Instruct, LongChat-13B, GPT-3.5-Turbo, Claude-1.3, GPT-4 (subset), Llama-2, Flan-T5-XXL and Flan-UL2."
+    },
+    {
+      "id": "nist-01",
+      "document": "nist-ai-rmf-1-0",
+      "question": "By which year is a review of the AI RMF with formal input from the AI community expected to take place at the latest?",
+      "expected_answer": "No later than 2028.",
+      "pages": [3],
+      "page_labels": ["i"],
+      "type": "single_fact",
+      "evidence": [{"page": 3, "quote": "expected to take place no later than 2028"}]
+    },
+    {
+      "id": "nist-02",
+      "document": "nist-ai-rmf-1-0",
+      "question": "How does the AI RMF define \"risk\" in the context of AI?",
+      "expected_answer": "Risk is the composite measure of an event's probability of occurring and the magnitude or degree of the consequences of that event.",
+      "pages": [9],
+      "page_labels": ["4"],
+      "type": "definition",
+      "evidence": [{"page": 9, "quote": "composite measure of an event's probability"}]
+    },
+    {
+      "id": "nist-03",
+      "document": "nist-ai-rmf-1-0",
+      "question": "How does Section 1.2.3 define residual risk, and how does subcategory MANAGE 1.4 describe negative residual risks?",
+      "expected_answer": "Section 1.2.3 defines residual risk as the risk remaining after risk treatment (ISO GUIDE 73). MANAGE 1.4 describes negative residual risks as the sum of all unmitigated risks, which must be documented for downstream acquirers of AI systems and end users.",
+      "pages": [13, 37],
+      "page_labels": ["8", "32"],
+      "type": "multi_section",
+      "evidence": [
+        {"page": 13, "quote": "Residual risk - defined as risk remaining after risk treatment"},
+        {"page": 37, "quote": "defined as the sum of all"}
+      ]
+    },
+    {
+      "id": "nist-04",
+      "document": "nist-ai-rmf-1-0",
+      "question": "In the figure of trustworthy AI characteristics (Figure 4), which characteristic forms the base and which is shown as a vertical box?",
+      "expected_answer": "Valid & Reliable forms the base because it is a necessary condition of trustworthiness. Accountable & Transparent is shown as a vertical box because it relates to all the other characteristics.",
+      "pages": [17],
+      "page_labels": ["12"],
+      "type": "single_fact",
+      "evidence": [{"page": 17, "quote": "Valid & Reliable is a necessary condition of"}]
+    },
+    {
+      "id": "nist-05",
+      "document": "nist-ai-rmf-1-0",
+      "question": "According to Table 1, how many categories does the GOVERN function contain?",
+      "expected_answer": "Six categories, GOVERN 1 through GOVERN 6.",
+      "pages": [27, 28, 29],
+      "page_labels": ["22", "23", "24"],
+      "type": "table_lookup",
+      "evidence": [
+        {"page": 28, "quote": "GOVERN 3:"},
+        {"page": 29, "quote": "GOVERN 6: Policies"}
+      ]
+    },
+    {
+      "id": "nist-06",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Which GOVERN subcategory covers decommissioning and phasing out AI systems, and what does it require?",
+      "expected_answer": "GOVERN 1.7: processes and procedures are in place for decommissioning and phasing out AI systems safely and in a manner that does not increase risks or decrease the organization's trustworthiness.",
+      "pages": [28],
+      "page_labels": ["23"],
+      "type": "table_lookup",
+      "evidence": [{"page": 28, "quote": "GOVERN 1.7: Processes and procedures are in place"}]
+    },
+    {
+      "id": "nist-07",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Which MEASURE subcategory requires assessing the environmental impact and sustainability of AI model training and management activities?",
+      "expected_answer": "MEASURE 2.12.",
+      "pages": [35],
+      "page_labels": ["30"],
+      "type": "table_lookup",
+      "evidence": [{"page": 35, "quote": "MEASURE 2.12: Environmental impact and sustainability of AI"}]
+    },
+    {
+      "id": "nist-08",
+      "document": "nist-ai-rmf-1-0",
+      "question": "What risk response options does MANAGE 1.3 list for high-priority AI risks?",
+      "expected_answer": "Mitigating, transferring, avoiding, or accepting the risk.",
+      "pages": [37],
+      "page_labels": ["32"],
+      "type": "table_lookup",
+      "evidence": [{"page": 37, "quote": "Risk response options can include mitigating"}]
+    },
+    {
+      "id": "nist-09",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Which MANAGE subcategory assigns responsibility for superseding, disengaging or deactivating AI systems whose performance or outcomes are inconsistent with intended use?",
+      "expected_answer": "MANAGE 2.4.",
+      "pages": [37],
+      "page_labels": ["32"],
+      "type": "table_lookup",
+      "evidence": [{"page": 37, "quote": "MANAGE 2.4: Mechanisms are in place and applied"}]
+    },
+    {
+      "id": "nist-10",
+      "document": "nist-ai-rmf-1-0",
+      "question": "What three major categories of AI bias does NIST identify?",
+      "expected_answer": "Systemic, computational and statistical, and human-cognitive bias.",
+      "pages": [23],
+      "page_labels": ["18"],
+      "type": "single_fact",
+      "evidence": [{"page": 23, "quote": "three major categories of AI bias to be considered and managed"}]
+    },
+    {
+      "id": "nist-11",
+      "document": "nist-ai-rmf-1-0",
+      "question": "How does the AI RMF distinguish transparency, explainability and interpretability in terms of the questions each one answers?",
+      "expected_answer": "Transparency answers \"what happened\" in the system, explainability answers \"how\" a decision was made, and interpretability answers \"why\" a decision was made and what it means in the user's context.",
+      "pages": [22],
+      "page_labels": ["17"],
+      "type": "definition",
+      "evidence": [{"page": 22, "quote": "Transparency can answer the question of"}]
+    },
+    {
+      "id": "nist-12",
+      "document": "nist-ai-rmf-1-0",
+      "question": "What is the difference between a Current Profile and a Target Profile in the AI RMF?",
+      "expected_answer": "A Current Profile shows how AI is currently being managed and the related risks in terms of current outcomes. A Target Profile shows the outcomes needed to reach the desired AI risk management goals. Comparing them reveals gaps to address.",
+      "pages": [38],
+      "page_labels": ["33"],
+      "type": "definition",
+      "evidence": [{"page": 38, "quote": "A Target Profile indicates the"}]
+    },
+    {
+      "id": "nist-13",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Once the GOVERN outcomes are in place, which function would most users of the AI RMF start with?",
+      "expected_answer": "The MAP function, then continuing to MEASURE or MANAGE.",
+      "pages": [26],
+      "page_labels": ["21"],
+      "type": "single_fact",
+      "evidence": [{"page": 26, "quote": "would start with the MAP function"}]
+    },
+    {
+      "id": "nist-14",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Which subcategory of the AI RMF addresses defending large language models against prompt injection attacks?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The term prompt injection does not appear. The document only mentions security concerns such as adversarial examples, data poisoning and exfiltration in general terms (page 20)."
+    },
+    {
+      "id": "nist-15",
+      "document": "nist-ai-rmf-1-0",
+      "question": "How many US federal agencies had adopted the AI RMF by the end of 2023?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The document was published in January 2023 and gives no adoption statistics."
+    },
+    {
+      "id": "nist-16",
+      "document": "nist-ai-rmf-1-0",
+      "question": "Which tactical action does the AI RMF Playbook suggest for subcategory GOVERN 1.4?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The Playbook is a separate companion resource. This document describes it in general terms (page 26) but does not reproduce its suggested actions for any subcategory."
+    },
+    {
+      "id": "fed-01",
+      "document": "fed-mpr-2026-07",
+      "question": "Over the 12 months ending in May 2026, how much did total PCE prices rise, and what was the pace a year earlier?",
+      "expected_answer": "Total PCE prices rose 4.1 percent, up from a 2.5 percent pace a year earlier. (Core PCE rose 3.4 percent, up from 2.8 percent.)",
+      "pages": [13],
+      "page_labels": ["5"],
+      "type": "single_fact",
+      "evidence": [{"page": 13, "quote": "4.1 percent, up substantially from a 2.5 percent pace a year earlier"}]
+    },
+    {
+      "id": "fed-02",
+      "document": "fed-mpr-2026-07",
+      "question": "In the June 2026 Summary of Economic Projections, what is the median projected change in real GDP for 2027?",
+      "expected_answer": "2.3 percent.",
+      "pages": [53],
+      "page_labels": ["45"],
+      "type": "table_lookup",
+      "evidence": [{"page": 53, "quote": "Change in real GDP 2.2 2.3 2.2 2.0"}]
+    },
+    {
+      "id": "fed-03",
+      "document": "fed-mpr-2026-07",
+      "question": "What is the median projected unemployment rate for 2026 in the June 2026 projections, and what was it in the March 2026 projections?",
+      "expected_answer": "4.3 percent in the June projections and 4.4 percent in the March projections.",
+      "pages": [53],
+      "page_labels": ["45"],
+      "type": "table_lookup",
+      "evidence": [
+        {"page": 53, "quote": "Unemployment rate 4.3 4.3 4.2 4.2"},
+        {"page": 53, "quote": "March projection 4.4 4.3 4.2 4.2"}
+      ]
+    },
+    {
+      "id": "fed-04",
+      "document": "fed-mpr-2026-07",
+      "question": "What are the median 2026 PCE inflation projections in the March and June 2026 Summaries of Economic Projections?",
+      "expected_answer": "2.7 percent in the March projections and 3.6 percent in the June projections.",
+      "pages": [53],
+      "page_labels": ["45"],
+      "type": "table_lookup",
+      "evidence": [
+        {"page": 53, "quote": "PCE inflation 3.6 2.3 2.0 2.0 3.5-3.7"},
+        {"page": 53, "quote": "March projection 2.7 2.2 2.0 2.0 2.6-3.1"}
+      ]
+    },
+    {
+      "id": "fed-05",
+      "document": "fed-mpr-2026-07",
+      "question": "In the June 2026 projections, what is the median projected federal funds rate for the end of 2028, and what is the longer-run median?",
+      "expected_answer": "3.4 percent for the end of 2028 and 3.1 percent in the longer run.",
+      "pages": [53],
+      "page_labels": ["45"],
+      "type": "table_lookup",
+      "evidence": [{"page": 53, "quote": "Federal funds rate 3.8 3.6 3.4 3.1"}]
+    },
+    {
+      "id": "fed-06",
+      "document": "fed-mpr-2026-07",
+      "question": "According to the table of average historical projection error ranges, what is the error range for the unemployment rate in 2027?",
+      "expected_answer": "Plus or minus 1.4 percentage points.",
+      "pages": [68],
+      "page_labels": ["60"],
+      "type": "table_lookup",
+      "evidence": [{"page": 68, "quote": "Unemployment rate1 ± 0.9 ± 1.4 ± 1.9"}]
+    },
+    {
+      "id": "fed-07",
+      "document": "fed-mpr-2026-07",
+      "question": "What were total Federal Reserve assets on July 1, 2026, and how much had they changed since January 7, 2026?",
+      "expected_answer": "Total assets were $6,725 billion (about $6.7 trillion), up $151 billion from $6,574 billion on January 7, 2026.",
+      "pages": [48],
+      "page_labels": ["40"],
+      "type": "table_lookup",
+      "evidence": [{"page": 48, "quote": "Total assets 6,725 6,574 151 189"}]
+    },
+    {
+      "id": "fed-08",
+      "document": "fed-mpr-2026-07",
+      "question": "Of the nearly $250 billion in Treasury bills the SOMA portfolio purchased since early January 2026, how much were reserve management purchases and how much were reinvestments?",
+      "expected_answer": "Approximately $160 billion were reserve management purchases (RMPs) and $90 billion were reinvestments from principal payments of agency mortgage-backed securities.",
+      "pages": [48],
+      "page_labels": ["40"],
+      "type": "single_fact",
+      "evidence": [{"page": 48, "quote": "approximately $160 billion are RMPs and $90 billion are reinvestments"}]
+    },
+    {
+      "id": "fed-09",
+      "document": "fed-mpr-2026-07",
+      "question": "How does the Summary of Economic Projections table define the \"central tendency\"?",
+      "expected_answer": "The central tendency excludes the three highest and three lowest projections for each variable in each year.",
+      "pages": [53],
+      "page_labels": ["45"],
+      "type": "definition",
+      "evidence": [{"page": 53, "quote": "The central tendency excludes the three highest and three lowest projections"}]
+    },
+    {
+      "id": "fed-10",
+      "document": "fed-mpr-2026-07",
+      "question": "How did the University of Michigan survey's 12-month inflation expectations change from February to June 2026, and what did the median Survey of Professional Forecasters expect for inflation over the five years beginning five years from now?",
+      "expected_answer": "Michigan 12-month expectations rose from 3.4 percent in February to 4.6 percent in June. The median SPF forecaster expected inflation to average 2.1 percent over the five years beginning five years from now.",
+      "pages": [17, 18],
+      "page_labels": ["9", "10"],
+      "type": "multi_section",
+      "evidence": [
+        {"page": 17, "quote": "continued to expect inflation to average 2.1 percent over the five years"},
+        {"page": 18, "quote": "3.4 percent in February to 4.6 percent in"}
+      ]
+    },
+    {
+      "id": "fed-11",
+      "document": "fed-mpr-2026-07",
+      "question": "Which five areas will the Federal Reserve's new independent task forces examine?",
+      "expected_answer": "(1) Communications, (2) balance sheet policy, (3) the quality of existing data sources, (4) productivity and jobs in an era of transformation, and (5) frameworks for analyzing the drivers of inflation.",
+      "pages": [9],
+      "page_labels": ["1"],
+      "type": "single_fact",
+      "evidence": [{"page": 9, "quote": "(1) communications, (2) balance sheet policy, (3) the quality of existing data"}]
+    },
+    {
+      "id": "fed-12",
+      "document": "fed-mpr-2026-07",
+      "question": "In the monetary policy rules box, how does the balanced-approach rule differ from the Taylor (1993) rule?",
+      "expected_answer": "The balanced-approach rule puts a coefficient of 2 on the unemployment rate gap (u_LR minus u), while the Taylor (1993) rule puts a coefficient of 1 on it. The inflation terms are the same.",
+      "pages": [51],
+      "page_labels": ["43"],
+      "type": "table_lookup",
+      "evidence": [
+        {"page": 51, "quote": "Balanced-approach rule Rt BA = rt LR + πt + 0.5(πt - πLR) + 2(ut LR - ut)"},
+        {"page": 51, "quote": "Taylor (1993) rule Rt T93 = rt LR + πt + 0.5(πt - πLR) + (ut LR - ut)"}
+      ]
+    },
+    {
+      "id": "fed-13",
+      "document": "fed-mpr-2026-07",
+      "question": "How fast did housing services prices rise over the 12 months ending in May 2026, compared with the same period in 2025?",
+      "expected_answer": "3.2 percent, a notably smaller gain than the 4.1 percent increase for the comparable period in 2025.",
+      "pages": [16],
+      "page_labels": ["8"],
+      "type": "single_fact",
+      "evidence": [{"page": 16, "quote": "housing services prices rose 3.2 percent"}]
+    },
+    {
+      "id": "fed-14",
+      "document": "fed-mpr-2026-07",
+      "question": "What was the 12-month PCE inflation rate for June 2026?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The report's monthly data end in May 2026 (page 4, Data Notes), so only the May figure (4.1 percent) is given. A June PCE figure is not in the document."
+    },
+    {
+      "id": "fed-15",
+      "document": "fed-mpr-2026-07",
+      "question": "In the June 2026 Summary of Economic Projections, what is the median projected federal funds rate for 2029?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The projections table covers 2026, 2027, 2028 and the longer run only. A market-implied rate path elsewhere in the report extends to 2029 but it is not an FOMC participant projection."
+    },
+    {
+      "id": "fed-16",
+      "document": "fed-mpr-2026-07",
+      "question": "What share of US household wealth does the report say is held in cryptocurrency?",
+      "expected_answer": null,
+      "pages": [],
+      "page_labels": [],
+      "type": "unanswerable",
+      "notes": "The report does not discuss cryptocurrency holdings."
+    }
+  ]
+}

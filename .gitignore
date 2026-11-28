@@ -231,3 +231,6 @@ docs/ROADMAP.md
 # Secret variants (the template .env.example stays tracked)
 .env.*
 !.env.example
+
+# Downloaded source documents stay on this computer only (links are in eval/sources.md)
+/data/
