@@ -5,6 +5,7 @@ description = "Upload-your-own-documents RAG engine with citations and abstentio
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+    "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
 ]
 

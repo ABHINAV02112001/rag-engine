@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     langsmith_api_key: SecretStr | None = None
     # The database URL contains a password, so it is treated as a secret too.
-    database_url: SecretStr = SecretStr("postgresql://rag:rag@localhost:5432/rag")
+    database_url: SecretStr = SecretStr("postgresql://rag:rag@127.0.0.1:5440/rag")
 
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"
