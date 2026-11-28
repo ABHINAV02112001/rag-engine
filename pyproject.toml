@@ -1,0 +1,33 @@
+[project]
+name = "rag-engine"
+version = "0.1.0"
+description = "Upload-your-own-documents RAG engine with citations and abstention"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "pydantic-settings>=2.16.3",
+]
+
+[tool.uv]
+# This is an application, not a library, so uv does not need to build or install it.
+package = false
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+    "pre-commit-uv>=4.4.3",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/W: style errors, F: unused code and typos, I: import order, B: likely bugs, UP: modern syntax
+select = ["E", "W", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

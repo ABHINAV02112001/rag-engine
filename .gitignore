@@ -227,3 +227,7 @@ CLAUDE.md
 CLAUDE.local.md
 .claude/
 docs/ROADMAP.md
+
+# Secret variants (the template .env.example stays tracked)
+.env.*
+!.env.example
