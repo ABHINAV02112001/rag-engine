@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"
 
+    # The eval judge: a small, cheap model that grades answers. Not used unless --judge is given.
+    judge_model: str = "gpt-6-luna"
+    judge_reasoning_effort: str = "none"
+
 
 @lru_cache
 def get_settings() -> Settings:

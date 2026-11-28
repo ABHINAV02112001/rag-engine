@@ -14,6 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from eval.datasets import DATASET_FILES, EvalQuestion, load_datasets
+from eval.judge import (
+    PROMPT_VERSION,
+    CachedJudge,
+    DryRunJudge,
+    JudgeCache,
+    JudgeError,
+    make_openai_judge,
+)
 from eval.judge_base import Judge
 from eval.metrics import (
     QuestionResult,
@@ -23,6 +31,7 @@ from eval.metrics import (
     summarize_by,
 )
 from eval.stub import OraclePipeline, StubPipeline
+from src.common.config import get_settings
 from src.common.interfaces import Pipeline
 from src.common.types import Answer
 
@@ -114,16 +123,20 @@ def build_report(
     pipeline_name: str,
     datasets: list[str],
     k: int,
-    judge_model: str | None,
+    judge_info: dict[str, Any] | None,
     started: datetime,
 ) -> dict[str, Any]:
+    """Build the score file content. ``judge_info`` is None when the judge was off."""
+    judge = (
+        {"enabled": False, "model": None} if judge_info is None else {"enabled": True, **judge_info}
+    )
     return {
         "run": {
             "started_at": started.isoformat(timespec="seconds"),
             "pipeline": pipeline_name,
             "datasets": datasets,
             "k": k,
-            "judge": {"enabled": judge_model is not None, "model": judge_model},
+            "judge": judge,
             "git": git_info(),
         },
         "summary": summarize(results),
@@ -158,8 +171,13 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
     )
     print(
         f"correct on answerable (judge): {_fmt(summary['correct_rate_on_answerable'])}   "
-        f"judge calls: {summary['n_judge_calls']}"
+        f"answers judged: {summary['n_judge_calls']}"
     )
+    if run["judge"]["enabled"]:
+        print(
+            f"judge: {run['judge']['new_calls']} new paid calls, "
+            f"{run['judge']['cache_hits']} answered from the cache"
+        )
     for name, group in report["by_dataset"].items():
         print(
             f"  {name}: n={group['n_questions']}  recall={_fmt(group['recall_at_k'])}  "
@@ -168,28 +186,102 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
     print(f"score file: {out_path}")
 
 
+def print_dry_run(judge: DryRunJudge, max_calls: int) -> int:
+    """Print what a judged run would cost. Nothing was sent anywhere."""
+    estimate = judge.estimate()
+    print(f"dry run for judge model {judge.model}")
+    print(f"answers to judge: {estimate.calls + judge.cached}")
+    print(f"already in the cache (free): {judge.cached}")
+    print(f"new paid calls: {estimate.calls}   estimated input tokens: {estimate.input_tokens}")
+    if estimate.low_usd is None or estimate.high_usd is None:
+        print("no price is known for this model, so the cost cannot be estimated")
+    else:
+        print(
+            f"estimated cost: ${estimate.low_usd:.4f} to ${estimate.high_usd:.4f} "
+            "(rough estimate; prices change)"
+        )
+    if estimate.calls > max_calls:
+        print(f"warning: needs more than --max-judge-calls ({max_calls}); a real run would stop")
+    print("nothing was sent to any model and no score file was written")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the evaluation harness.")
     parser.add_argument("--dataset", choices=[*DATASET_FILES, "all"], default="all")
     parser.add_argument("--pipeline", choices=PIPELINES, default="stub")
     parser.add_argument("-k", type=int, default=5, help="retrieval cutoff (default 5)")
     parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR)
+    parser.add_argument(
+        "--judge", action="store_true", help="grade answers with the LLM judge (costs money)"
+    )
+    parser.add_argument(
+        "--judge-dry-run",
+        action="store_true",
+        help="estimate the judge cost without calling any model or writing a score file",
+    )
+    parser.add_argument(
+        "--max-judge-calls",
+        type=int,
+        default=250,
+        help="stop if more than this many paid judge calls are needed (default 250)",
+    )
+    parser.add_argument("--judge-model", default=None, help="override JUDGE_MODEL from .env")
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("-k must be at least 1")
+    if args.max_judge_calls < 0:
+        parser.error("--max-judge-calls cannot be negative")
+    if args.judge and args.judge_dry_run:
+        parser.error("use either --judge or --judge-dry-run, not both")
 
     datasets = list(DATASET_FILES) if args.dataset == "all" else [args.dataset]
     questions = load_datasets(datasets)
     pipeline = build_pipeline(args.pipeline, questions)
 
+    # The judge is off unless asked for. A plain run never reads .env or contacts OpenAI.
+    judge: Judge | None = None
+    judge_info: dict[str, Any] | None = None
+    if args.judge or args.judge_dry_run:
+        settings = get_settings()
+        model = args.judge_model or settings.judge_model
+        effort = settings.judge_reasoning_effort
+        cache = JudgeCache(args.out_dir / "judge_cache.jsonl")
+        if args.judge_dry_run:
+            judge = DryRunJudge(model, cache, effort)
+        else:
+            try:
+                inner = make_openai_judge(model, effort, settings.openai_api_key)
+            except JudgeError as exc:
+                print(f"judge error: {exc}")
+                return 2
+            judge = CachedJudge(inner, cache, args.max_judge_calls, effort)
+
     started = datetime.now(UTC)
-    results = evaluate(pipeline, questions, args.k)
+    try:
+        results = evaluate(pipeline, questions, args.k, judge)
+    except JudgeError as exc:
+        print(f"judge error: {exc}")
+        print("no score file was written")
+        return 2
+
+    if isinstance(judge, DryRunJudge):
+        return print_dry_run(judge, args.max_judge_calls)
+
+    if isinstance(judge, CachedJudge):
+        judge_info = {
+            "model": judge.model,
+            "reasoning_effort": effort,
+            "prompt_version": PROMPT_VERSION,
+            "new_calls": judge.calls,
+            "cache_hits": judge.cache_hits,
+        }
     report = build_report(
         results,
         pipeline_name=pipeline.name,
         datasets=datasets,
         k=args.k,
-        judge_model=None,
+        judge_info=judge_info,
         started=started,
     )
 
