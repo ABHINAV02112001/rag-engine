@@ -9,6 +9,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -59,13 +60,21 @@ def evaluate(
 ) -> list[QuestionResult]:
     """Ask every question and score the answers. A crash on one question is recorded, not fatal."""
     results = []
+    reports_cost = callable(getattr(pipeline, "cost_so_far", None))
     for q in questions:
         error = None
+        spent_before = pipeline.cost_so_far() if reports_cost else None  # type: ignore[attr-defined]
+        started = time.perf_counter()
         try:
             answer = pipeline.answer(q.question)
         except Exception as exc:  # record the type only, never the message
             error = type(exc).__name__
             answer = Answer(text="", abstained=False, chunks=[])
+        latency = time.perf_counter() - started
+        cost = None
+        if spent_before is not None:
+            spent_after = pipeline.cost_so_far()  # type: ignore[attr-defined]
+            cost = None if spent_after is None else max(0.0, spent_after - spent_before)
 
         recall = rr = None
         if not q.is_unanswerable:
@@ -79,6 +88,14 @@ def evaluate(
             else:
                 verdict = judge.grade(q.question, q.expected_answer, answer.text)
                 judged, correct, reason = True, verdict.correct, verdict.reason
+
+        # Faithfulness: only for answers that make claims (not abstentions), and only when the
+        # pipeline gave us the passage text it was shown.
+        faithful, faithful_reason = None, None
+        passages = [c.text for c in answer.chunks if c.text]
+        if judge is not None and not answer.abstained and answer.text.strip() and passages:
+            checked = judge.check_faithfulness(passages, answer.text)
+            faithful, faithful_reason = checked.correct, checked.reason
 
         results.append(
             QuestionResult(
@@ -95,6 +112,10 @@ def evaluate(
                 judged=judged,
                 correct=correct,
                 judge_reason=reason,
+                faithful=faithful,
+                faithfulness_reason=faithful_reason,
+                latency_seconds=round(latency, 4),
+                cost_usd=cost,
                 error=error,
             )
         )
@@ -183,8 +204,19 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
             f"{summary['n_judge_calls']} answers it saw"
         )
         print(
+            f"faithfulness (every claim supported by its passages): "
+            f"{_fmt(summary['faithfulness_rate'])} of {summary['n_faithfulness_checks']} "
+            "answers checked"
+        )
+        print(
             f"judge: {run['judge']['new_calls']} new paid calls, "
             f"{run['judge']['cache_hits']} answered from the cache"
+        )
+    if summary["total_cost_usd"] is not None:
+        print(
+            f"pipeline cost: ${summary['total_cost_usd']:.4f} in total, "
+            f"${summary['mean_cost_usd_per_question']:.4f} per question   "
+            f"mean latency: {_fmt(summary['mean_latency_seconds'])}s"
         )
     for name, group in report["by_dataset"].items():
         print(

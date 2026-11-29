@@ -78,5 +78,14 @@ def search(
 
 
 def as_retrieved(hits: Sequence[SearchHit]) -> list[RetrievedChunk]:
-    """The form the evaluation harness scores: document, pages and rank (no text)."""
-    return [RetrievedChunk(document=h.document, pages=list(h.pages), rank=h.rank) for h in hits]
+    """The form the evaluation harness scores. The text rides along in memory, never in dumps."""
+    return [
+        RetrievedChunk(
+            document=h.document,
+            pages=list(h.pages),
+            rank=h.rank,
+            chunk_id=h.chunk_id,
+            text=h.text,
+        )
+        for h in hits
+    ]

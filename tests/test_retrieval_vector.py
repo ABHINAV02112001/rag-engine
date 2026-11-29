@@ -180,6 +180,16 @@ def test_a_query_with_a_non_finite_number_is_rejected(session: Session, bad: flo
 # --- handing results to the evaluation harness --------------------------------------------
 
 
+def test_converted_hits_keep_their_id_and_text_in_memory_but_not_in_dumps(session: Session) -> None:
+    store(session, document="d1", chunks=[(unit(0), [3], "passage text")])
+    (hit,) = query(session, unit(0))
+    (chunk,) = as_retrieved([hit])
+    assert chunk.chunk_id == hit.chunk_id and chunk.text == "passage text"
+    dumped = chunk.model_dump()
+    assert dumped["chunk_id"] == hit.chunk_id and "text" not in dumped
+    assert "passage text" not in chunk.model_dump_json() and "passage text" not in repr(chunk)
+
+
 def test_hits_convert_to_the_form_the_harness_scores(session: Session) -> None:
     store(session, document="d1", chunks=[(unit(0), [3, 4], "secret text")])
     retrieved = as_retrieved(query(session, unit(0)))

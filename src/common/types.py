@@ -11,6 +11,11 @@ class RetrievedChunk(BaseModel):
     pages: list[int] = Field(min_length=1)
     # 1 is the best-ranked chunk.
     rank: int = Field(ge=1)
+    # The chunk's id in the database, so a saved answer can be reloaded with its passages.
+    chunk_id: int | None = None
+    # The passage text, kept in memory for the faithfulness check. It is left out of every dump
+    # (score files, caches) so that no document text is ever saved along with results.
+    text: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class Answer(BaseModel):

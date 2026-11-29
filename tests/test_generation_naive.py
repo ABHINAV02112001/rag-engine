@@ -127,6 +127,17 @@ def test_the_answer_object_holds_no_passage_text(factory, session) -> None:
     assert "CLOSEST passage" not in dumped  # score files built from it cannot leak document text
 
 
+def test_the_chunks_carry_their_id_and_text_in_memory_for_the_faithfulness_check(
+    factory, session
+) -> None:
+    fill(session)
+    answer = pipeline(factory).answer("q?")
+    assert [c.text for c in answer.chunks] == ["CLOSEST passage", "SECOND passage", "THIRD passage"]
+    assert all(isinstance(c.chunk_id, int) for c in answer.chunks)
+    dumped = answer.model_dump()["chunks"][0]
+    assert "chunk_id" in dumped and "text" not in dumped  # the id is saved, the text is not
+
+
 # --- abstaining -----------------------------------------------------------------------------
 
 

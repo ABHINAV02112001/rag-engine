@@ -58,12 +58,28 @@ class QuestionResult(BaseModel):
     judged: bool = False
     correct: bool | None = None
     judge_reason: str | None = None
+    # Faithfulness: is every claim in the answer supported by the passages it was shown?
+    # None when it was not checked (judge off, an abstention, or no passage text available).
+    faithful: bool | None = None
+    faithfulness_reason: str | None = None
+    # How long the pipeline took, and what it spent (None if the pipeline does not report it).
+    latency_seconds: float | None = None
+    cost_usd: float | None = None
     # Name of the exception type if the pipeline crashed on this question.
     error: str | None = None
 
 
 def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 4) if values else None
+
+
+def _mean_precise(values: list[float]) -> float | None:
+    """A mean for small dollar amounts, which need more than four decimals."""
+    return round(sum(values) / len(values), 6) if values else None
+
+
+def _sum_precise(values: list[float]) -> float | None:
+    return round(sum(values), 6) if values else None
 
 
 def summarize(results: list[QuestionResult]) -> dict[str, Any]:
@@ -87,6 +103,19 @@ def summarize(results: list[QuestionResult]) -> dict[str, Any]:
         # Of the answers the judge actually saw, the share it accepted. Near 1.0 for correct
         # answers and near 0.0 for deliberately wrong ones.
         "correct_rate_among_judged": _mean([float(bool(r.correct)) for r in results if r.judged]),
+        # Of the answers whose faithfulness was checked, the share fully supported by their
+        # passages. Abstentions make no claims, so they are not checked.
+        "faithfulness_rate": _mean(
+            [float(bool(r.faithful)) for r in results if r.faithful is not None]
+        ),
+        "n_faithfulness_checks": sum(r.faithful is not None for r in results),
+        "mean_latency_seconds": _mean(
+            [r.latency_seconds for r in results if r.latency_seconds is not None]
+        ),
+        "mean_cost_usd_per_question": _mean_precise(
+            [r.cost_usd for r in results if r.cost_usd is not None]
+        ),
+        "total_cost_usd": _sum_precise([r.cost_usd for r in results if r.cost_usd is not None]),
     }
 
 

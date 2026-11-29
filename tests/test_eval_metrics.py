@@ -149,3 +149,37 @@ def test_correct_rate_among_judged_ignores_answers_the_judge_never_saw() -> None
 
 def test_correct_rate_among_judged_is_none_when_nothing_was_judged() -> None:
     assert summarize([result()])["correct_rate_among_judged"] is None
+
+
+def test_faithfulness_rate_counts_only_the_answers_that_were_checked() -> None:
+    results = [
+        result(id="a", faithful=True),
+        result(id="b", faithful=False),
+        result(id="c", faithful=True),
+        result(id="d"),  # an abstention, or no passage text: not checked
+    ]
+    summary = summarize(results)
+    assert summary["faithfulness_rate"] == pytest.approx(0.6667, abs=1e-4)
+    assert summary["n_faithfulness_checks"] == 3
+
+
+def test_faithfulness_is_none_when_nothing_was_checked() -> None:
+    summary = summarize([result()])
+    assert summary["faithfulness_rate"] is None and summary["n_faithfulness_checks"] == 0
+
+
+def test_latency_and_cost_are_averaged_and_summed() -> None:
+    results = [
+        result(id="a", latency_seconds=1.0, cost_usd=0.004),
+        result(id="b", latency_seconds=3.0, cost_usd=0.006),
+        result(id="c"),  # a pipeline that does not report them
+    ]
+    summary = summarize(results)
+    assert summary["mean_latency_seconds"] == 2.0
+    assert summary["mean_cost_usd_per_question"] == pytest.approx(0.005)
+    assert summary["total_cost_usd"] == pytest.approx(0.01)
+
+
+def test_cost_is_none_when_the_pipeline_does_not_report_it() -> None:
+    summary = summarize([result()])
+    assert summary["total_cost_usd"] is None and summary["mean_cost_usd_per_question"] is None
