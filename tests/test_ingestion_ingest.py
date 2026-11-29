@@ -7,11 +7,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 import src.ingestion.ingest as ingest_module
+import src.ingestion.pdf_text as pdf_text
 from src.common.config import Settings
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
-from src.ingestion.embedder import EmbeddingError, EmbeddingResult
+from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
 from src.ingestion.ingest import (
     PARSER,
     IngestResult,
@@ -19,8 +20,10 @@ from src.ingestion.ingest import (
     main,
     plan_documents,
     print_result,
+    storable_problem,
     store_document,
 )
+from src.ingestion.pdf_text import ExtractedPdf, PageText
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 from tests.test_ingestion_chunking import WordEncoder, words
 
@@ -405,3 +408,189 @@ def test_the_command_reports_an_unreachable_database_without_the_message(
     assert main(["--dry-run"]) == 2
     out = capsys.readouterr().out
     assert "cannot reach the database" in out and "SECRETPW" not in out
+
+
+# --- checking chunks before paying for them ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ("An ordinary sentence. It has £ and ﬁ and 日本語.", None),
+        ("a NUL\x00 inside", "NUL character"),
+        ("lone surrogate \ud800 inside", "character that cannot be encoded"),
+    ],
+)
+def test_storable_problem_names_what_the_database_would_refuse(text, problem) -> None:
+    assert storable_problem(text) == problem
+
+
+def patch_extraction(monkeypatch: pytest.MonkeyPatch, page_text: str) -> None:
+    """Make every PDF read as one page with this text (a real PDF cannot carry a NUL easily)."""
+    monkeypatch.setattr(
+        ingest_module,
+        "extract_pdf",
+        lambda path: ExtractedPdf(pages=[PageText(page=1, text=page_text)], encrypted=False),
+    )
+
+
+def test_a_chunk_with_a_nul_stops_the_document_before_any_money_is_spent(
+    tmp_path, factory, monkeypatch
+) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 10)])
+    patch_extraction(monkeypatch, "some words \x00 more words")
+    result = run([doc], factory, ForbiddenEmbedder())  # an embedding request would raise
+
+    summary = result.workspaces["ws"]
+    assert summary.billed_tokens == 0 and summary.stored_now == 0
+    assert summary.failed[0][0] == "a" and "cannot be stored" in summary.failed[0][1]
+    assert counts(factory) == (0, 0)
+
+
+def test_a_dry_run_reports_documents_that_could_not_be_stored(
+    tmp_path, factory, monkeypatch
+) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 10)])
+    patch_extraction(monkeypatch, "some \x00 words")
+    result = run([doc], factory, None, dry_run=True)
+    assert "cannot be stored" in result.workspaces["ws"].failed[0][1]
+    assert not result.ok
+
+
+def test_one_unstorable_document_does_not_stop_the_others(tmp_path, factory, monkeypatch) -> None:
+    bad = make_doc(tmp_path, "bad", [words(0, 10)])
+    good = make_doc(tmp_path, "good", [words(0, 10)])
+    real_extract = ingest_module.extract_pdf
+
+    def extract(path):
+        if path.name == "bad.pdf":
+            return ExtractedPdf(pages=[PageText(page=1, text="x \x00 y")], encrypted=False)
+        return real_extract(path)
+
+    monkeypatch.setattr(ingest_module, "extract_pdf", extract)
+    result = run([bad, good], factory, FakeEmbedder())
+    assert result.workspaces["ws"].stored_now == 1
+    assert [name for name, _ in result.workspaces["ws"].failed] == ["bad"]
+
+
+# --- spend is counted the moment the embedding comes back ----------------------------------
+
+
+def fail_storing(monkeypatch: pytest.MonkeyPatch, document: str) -> None:
+    real_store = ingest_module.store_document
+
+    def store(session_factory, prepared, vectors, model):
+        if prepared.name == document:
+            raise RuntimeError("SECRET-DETAIL the database said no")
+        return real_store(session_factory, prepared, vectors, model)
+
+    monkeypatch.setattr(ingest_module, "store_document", store)
+
+
+def test_money_spent_on_a_document_that_could_not_be_stored_is_counted(
+    tmp_path, factory, monkeypatch, capsys
+) -> None:
+    fail_storing(monkeypatch, "a")
+    docs = [make_doc(tmp_path, "a", [words(0, 100)]), make_doc(tmp_path, "b", [words(0, 50)])]
+    result = run(docs, factory, FakeEmbedder())
+
+    summary = result.workspaces["ws"]
+    assert summary.billed_tokens == 150  # both documents were paid for
+    assert summary.wasted_tokens == 100  # but only "b" bought something we can use
+    assert summary.stored_now == 1 and counts(factory) == (1, 1)
+    name, reason = summary.failed[0]
+    assert name == "a" and "embedded but not stored" in reason and "cost counted" in reason
+    assert "SECRET-DETAIL" not in reason  # only the kind of error is reported
+
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "billed tokens: 150" in out and "wasted (paid for, but nothing stored): 100" in out
+    assert "SECRET-DETAIL" not in out
+
+
+def test_wasted_spend_counts_toward_the_cost_cap(tmp_path, factory, monkeypatch) -> None:
+    fail_storing(monkeypatch, "a")
+    docs = [make_doc(tmp_path, "a", [words(0, 100)]), make_doc(tmp_path, "b", [words(0, 100)])]
+    embedder = FakeEmbedder()
+    # The cap allows 150 tokens. Document "a" uses 100 of them, even though it is not stored,
+    # so document "b" (another 100) must be refused. If wasted spend were ignored it would run.
+    result = run(docs, factory, embedder, max_cost_usd=cost_usd(150))
+    assert "cost cap" in result.stopped_because
+    assert sum(len(r) for r in embedder.requests) == 1  # only "a" was ever sent
+    assert result.workspaces["ws"].billed_tokens == 100
+    assert counts(factory) == (0, 0)
+
+
+def test_spend_before_a_mid_document_failure_is_counted(tmp_path, factory, monkeypatch) -> None:
+    def embed_then_fail(*args, **kwargs):
+        error = EmbeddingError("embedding request failed: ApiError (status 500)")
+        error.billed_tokens = 500  # two requests succeeded before the third failed
+        raise error
+
+    monkeypatch.setattr(ingest_module, "embed_texts", embed_then_fail)
+    result = run([make_doc(tmp_path, "a", [words(0, 100)])], factory, FakeEmbedder())
+    summary = result.workspaces["ws"]
+    assert summary.billed_tokens == 500 and summary.wasted_tokens == 500
+    assert "status 500" in result.stopped_because and counts(factory) == (0, 0)
+
+
+def test_an_unexpected_error_while_embedding_fails_that_document_only(
+    tmp_path, factory, monkeypatch
+) -> None:
+    real_embed = ingest_module.embed_texts
+    calls = []
+
+    def flaky(embedder, texts, counts_, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("SECRET-DETAIL something odd")
+        return real_embed(embedder, texts, counts_, **kwargs)
+
+    monkeypatch.setattr(ingest_module, "embed_texts", flaky)
+    docs = [make_doc(tmp_path, "a", [words(0, 10)]), make_doc(tmp_path, "b", [words(0, 10)])]
+    result = run(docs, factory, FakeEmbedder())
+    summary = result.workspaces["ws"]
+    assert summary.failed == [("a", "could not embed: ValueError")]
+    assert summary.stored_now == 1 and result.stopped_because is None
+
+
+# --- the documents that used to fail now store ---------------------------------------------
+
+
+class NulReader:
+    """Stands in for pypdf's reader and returns text with NULs, as the five filings did."""
+
+    is_encrypted = False
+
+    def __init__(self, path) -> None:
+        texts = ["FORM 10-K \x00 ANNUAL effec\x00ve January", "wri\x00ng (includ\x00ing)"]
+        self.pages = [SimpleNamespace(extract_text=lambda t=t: t) for t in texts]
+
+
+def test_a_document_whose_text_contains_nuls_is_now_stored(
+    tmp_path, factory, monkeypatch, capsys
+) -> None:
+    doc = make_doc(tmp_path, "amex_like", [words(0, 5)])  # a real file, for its hash
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
+
+    result = run([doc], factory, FakeEmbedder())
+    summary = result.workspaces["ws"]
+    assert result.ok and summary.stored_now == 1 and not summary.failed
+    assert summary.wasted_tokens == 0
+
+    with factory() as s:
+        stored = s.scalar(select(Chunk.text))
+    assert "\x00" not in stored
+    assert "effecve" in stored and "wring" in stored  # joined, not repaired: the known limitation
+
+
+def test_the_same_document_used_to_be_refused_by_the_database(
+    tmp_path, factory, monkeypatch
+) -> None:
+    """Documents the cause: without the cleanup, the text reaches Postgres with its NULs."""
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
+    monkeypatch.setattr(pdf_text, "remove_nul_characters", lambda text: text)  # undo the fix
+    doc = make_doc(tmp_path, "amex_like", [words(0, 5)])
+    result = run([doc], factory, ForbiddenEmbedder())  # caught before any embedding is paid for
+    assert "cannot be stored" in result.workspaces["ws"].failed[0][1]
+    assert counts(factory) == (0, 0)

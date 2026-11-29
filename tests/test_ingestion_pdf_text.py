@@ -1,7 +1,9 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import src.ingestion.pdf_text as pdf_text
 from src.ingestion.pdf_text import ExtractionError, extract_pdf
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 
@@ -48,3 +50,38 @@ def test_a_file_that_is_not_a_pdf_raises(tmp_path: Path) -> None:
 def test_a_missing_file_raises(tmp_path: Path) -> None:
     with pytest.raises(ExtractionError):
         extract_pdf(tmp_path / "nope.pdf")
+
+
+# --- NUL characters ------------------------------------------------------------------------
+
+
+class FakeReader:
+    """Stands in for pypdf's reader, which is how the failing filings produced NUL text."""
+
+    is_encrypted = False
+
+    def __init__(self, page_texts: list[str]) -> None:
+        self.pages = [SimpleNamespace(extract_text=lambda t=t: t) for t in page_texts]
+
+
+def test_nul_characters_are_removed_from_extracted_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    texts = ["FORM 10-K\n\x00 ANNUAL RE", "tated effec\x00ve January", "clean page", ""]
+    monkeypatch.setattr(pdf_text, "PdfReader", lambda path: FakeReader(texts))
+    result = extract_pdf(tmp_path / "x.pdf")
+    assert [p.text for p in result.pages] == [
+        "FORM 10-K\n ANNUAL RE",
+        "tated effecve January",
+        "clean page",
+        "",
+    ]
+    assert all("\x00" not in p.text for p in result.pages)
+    assert all(p.error is None for p in result.pages)
+
+
+def test_page_numbers_are_unchanged_by_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pdf_text, "PdfReader", lambda path: FakeReader(["\x00", "a\x00", "b"]))
+    assert [p.page for p in extract_pdf(tmp_path / "x.pdf").pages] == [1, 2, 3]

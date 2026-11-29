@@ -233,3 +233,59 @@ def test_a_failed_request_shows_only_the_error_type_and_status(fake_openai) -> N
     message = str(info.value)
     assert "RateLimited" in message and "429" in message
     assert KEY not in message and "SECRET TEXT" not in message
+
+
+# --- money spent before a failure is still reported ---------------------------------------
+
+
+class FailsOnSecondRequest(RecordingEmbedder):
+    def embed_batch(self, texts):
+        if self.requests:  # the first request already happened
+            self.requests.append(list(texts))
+            raise EmbeddingError("embedding request failed: ApiError (status 500)")
+        return super().embed_batch(texts)
+
+
+def test_a_failure_part_way_reports_the_tokens_already_billed() -> None:
+    texts = ["x" * (i + 1) for i in range(250)]  # three requests: 100, 100 and 50 texts
+    with pytest.raises(EmbeddingError) as info:
+        embed_texts(FailsOnSecondRequest(), texts, [10] * 250)
+    assert info.value.billed_tokens == 100 * 7  # the first request was paid for
+
+
+def test_stopping_with_the_guard_also_reports_tokens_already_billed() -> None:
+    calls = []
+
+    def guard(tokens_so_far: int) -> None:
+        calls.append(tokens_so_far)
+        if len(calls) == 2:
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError) as info:
+        embed_texts(RecordingEmbedder(), ["t"] * 250, [10] * 250, before_request=guard)
+    assert info.value.billed_tokens == 100 * 7
+
+
+class AlwaysFails:
+    model = "m"
+
+    def embed_batch(self, texts):
+        raise EmbeddingError("embedding request failed: ApiError (status 500)")
+
+
+def test_a_request_that_fails_before_anything_is_billed_reports_zero() -> None:
+    with pytest.raises(EmbeddingError) as info:
+        embed_texts(AlwaysFails(), ["a"], [1])
+    assert info.value.billed_tokens == 0
+
+
+def test_a_wrong_vector_count_still_counts_the_tokens_that_were_charged() -> None:
+    class Broken:
+        model = "m"
+
+        def embed_batch(self, texts):
+            return EmbeddingResult(vectors=[vector()], billed_tokens=5)
+
+    with pytest.raises(EmbeddingError) as info:
+        embed_texts(Broken(), ["a", "b"], [1, 1])
+    assert info.value.billed_tokens == 5

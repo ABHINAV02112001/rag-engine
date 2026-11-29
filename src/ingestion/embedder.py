@@ -83,6 +83,9 @@ def embed_texts(
     ``before_request(tokens_so_far)`` is called before each request with the estimated tokens
     of this call including the request about to be sent, so a caller can stop the run (by
     raising) before more money is spent.
+
+    If anything fails part-way, the exception carries a ``billed_tokens`` attribute: the tokens
+    of the requests that already succeeded, which were paid for even though the call failed.
     """
     if len(texts) != len(token_counts):
         raise ValueError("texts and token_counts must have the same length")
@@ -92,15 +95,19 @@ def embed_texts(
     vectors: list[list[float]] = []
     billed = 0
     sent = 0
-    for positions in make_batches(token_counts):
-        sent += sum(token_counts[p] for p in positions)
-        if before_request is not None:
-            before_request(sent)
-        result = embedder.embed_batch([texts[p] for p in positions])
-        if len(result.vectors) != len(positions):
-            raise EmbeddingError("the model returned the wrong number of vectors")
-        vectors.extend(result.vectors)
-        billed += result.billed_tokens
+    try:
+        for positions in make_batches(token_counts):
+            sent += sum(token_counts[p] for p in positions)
+            if before_request is not None:
+                before_request(sent)
+            result = embedder.embed_batch([texts[p] for p in positions])
+            billed += result.billed_tokens  # paid for, whatever happens next
+            if len(result.vectors) != len(positions):
+                raise EmbeddingError("the model returned the wrong number of vectors")
+            vectors.extend(result.vectors)
+    except Exception as exc:
+        exc.billed_tokens = billed  # type: ignore[attr-defined]
+        raise
     return EmbeddingResult(vectors=vectors, billed_tokens=billed)
 
 

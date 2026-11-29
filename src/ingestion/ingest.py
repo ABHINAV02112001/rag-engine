@@ -82,6 +82,22 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def storable_problem(text: str) -> str | None:
+    """Why this text cannot be saved in the database, or None if it can.
+
+    Postgres text columns refuse the NUL character (0x00), and the database driver cannot send
+    text that is not valid Unicode. Checking before embedding means we never pay to embed a
+    chunk we then cannot store.
+    """
+    if "\x00" in text:
+        return "NUL character"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return "character that cannot be encoded"
+    return None
+
+
 def prepare_document(doc: CorpusDocument, encoder: Encoder) -> PreparedDocument:
     """Read and chunk one PDF. Problems are returned in ``error``, not raised."""
     prepared = PreparedDocument(
@@ -100,6 +116,13 @@ def prepare_document(doc: CorpusDocument, encoder: Encoder) -> PreparedDocument:
     prepared.chunks = chunk_pages([(p.page, p.text) for p in extracted.pages], encoder)
     if not prepared.chunks:
         prepared.error = "no extractable text"
+    else:
+        unstorable = sum(storable_problem(c.text) is not None for c in prepared.chunks)
+        if unstorable:
+            prepared.error = (
+                f"{unstorable} of {len(prepared.chunks)} chunks cannot be stored "
+                "(NUL or unencodable characters)"
+            )
     return prepared
 
 
@@ -228,6 +251,7 @@ class WorkspaceSummary:
     chunks: int = 0  # chunks of the documents to embed
     estimated_tokens: int = 0  # tokens counted by our tokenizer
     billed_tokens: int = 0  # tokens OpenAI says it charged for (real runs only)
+    wasted_tokens: int = 0  # part of billed_tokens that bought nothing we could store
 
 
 @dataclass
@@ -282,6 +306,15 @@ def ingest(
 
     result = IngestResult(workspaces=summaries)
     billed_total = 0
+
+    def pay(summary: WorkspaceSummary, tokens: int, *, wasted: bool = False) -> None:
+        """Count money as spent the moment OpenAI has charged for it."""
+        nonlocal billed_total
+        billed_total += tokens
+        summary.billed_tokens += tokens
+        if wasted:
+            summary.wasted_tokens += tokens
+
     for done, prepared in enumerate(
         prepared_documents(pending, workers=workers, encoder=encoder), start=1
     ):
@@ -305,6 +338,7 @@ def ingest(
             if cost_usd(spent + tokens_in_this_document) > max_cost_usd:
                 raise BudgetExceeded
 
+        label = f"{prepared.workspace}/{prepared.name}"
         try:
             embedded = embed_texts(
                 embedder,  # type: ignore[arg-type]  # checked above: real runs have an embedder
@@ -312,23 +346,40 @@ def ingest(
                 [c.token_count for c in prepared.chunks],
                 before_request=guard,
             )
-            store_document(session_factory, prepared, embedded.vectors, model)
-        except BudgetExceeded:
-            result.stopped_because = f"the next request would pass the ${max_cost_usd:.2f} cost cap"
+        except (BudgetExceeded, EmbeddingError) as exc:
+            # Requests that succeeded before the failure were still charged for.
+            pay(summary, getattr(exc, "billed_tokens", 0), wasted=True)
+            if isinstance(exc, BudgetExceeded):
+                result.stopped_because = (
+                    f"the next request would pass the ${max_cost_usd:.2f} cost cap"
+                )
+            else:
+                result.stopped_because = str(exc)
             break
-        except EmbeddingError as exc:
-            result.stopped_because = str(exc)
-            break
-        except Exception as exc:  # storing failed: report the type only and carry on
-            summary.failed.append((prepared.name, f"could not store: {type(exc).__name__}"))
+        except Exception as exc:  # anything else: this document fails, the run carries on
+            pay(summary, getattr(exc, "billed_tokens", 0), wasted=True)
+            summary.failed.append((prepared.name, f"could not embed: {type(exc).__name__}"))
             continue
-        billed_total += embedded.billed_tokens
-        summary.billed_tokens += embedded.billed_tokens
+
+        # The money is spent the moment the embedding comes back, whatever happens next.
+        pay(summary, embedded.billed_tokens)
+        try:
+            store_document(session_factory, prepared, embedded.vectors, model)
+        except Exception as exc:  # report the type only and carry on
+            summary.wasted_tokens += embedded.billed_tokens
+            summary.failed.append(
+                (prepared.name, f"embedded but not stored ({type(exc).__name__}); cost counted")
+            )
+            say(
+                f"[{done}/{len(pending)}] {label}: embedded but NOT stored "
+                f"({type(exc).__name__}), {embedded.billed_tokens:,} tokens billed "
+                f"(total ${cost_usd(billed_total):.4f})"
+            )
+            continue
         summary.stored_now += 1
         say(
-            f"[{done}/{len(pending)}] {prepared.workspace}/{prepared.name}: stored "
-            f"{len(prepared.chunks)} chunks, {embedded.billed_tokens:,} tokens billed "
-            f"(total ${cost_usd(billed_total):.4f})"
+            f"[{done}/{len(pending)}] {label}: stored {len(prepared.chunks)} chunks, "
+            f"{embedded.billed_tokens:,} tokens billed (total ${cost_usd(billed_total):.4f})"
         )
     result.seconds = time.perf_counter() - started
     return result
@@ -350,6 +401,7 @@ def _total(result: IngestResult) -> WorkspaceSummary:
         total.chunks += s.chunks
         total.estimated_tokens += s.estimated_tokens
         total.billed_tokens += s.billed_tokens
+        total.wasted_tokens += s.wasted_tokens
     return total
 
 
@@ -375,6 +427,11 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
             f"stored now: {total.stored_now} documents   billed tokens: {total.billed_tokens:,}   "
             f"actual cost: ${cost_usd(total.billed_tokens):.4f}   time: {result.seconds:.0f}s"
         )
+        if total.wasted_tokens:
+            print(
+                f"of which wasted (paid for, but nothing stored): {total.wasted_tokens:,} tokens, "
+                f"${cost_usd(total.wasted_tokens):.4f}"
+            )
     for s in result.workspaces.values():
         for name in s.changed:
             print(

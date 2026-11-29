@@ -3,7 +3,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from src.common.db import make_engine
@@ -169,3 +169,11 @@ def test_deleting_a_document_deletes_its_chunks(session: Session) -> None:
     session.commit()
     assert session.query(Chunk).count() == 1
     assert session.query(Chunk).one().document_id == keep.id
+
+
+def test_postgres_refuses_text_containing_a_nul_character(session: Session) -> None:
+    """The cause of the five failed filings: PDF text can contain NUL, a text column cannot."""
+    document = add_document(session)
+    session.add(make_chunk(document, text="a word, then a NUL \x00 character"))
+    with pytest.raises(DataError):
+        session.flush()
