@@ -19,7 +19,9 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
@@ -144,12 +146,35 @@ def estimate_cost(model: str, calls: int, input_tokens: int) -> CostEstimate:
 Invoke = Callable[[str, str], JudgeVerdict]
 
 
+@dataclass
+class JudgeUsage:
+    """Tokens the provider billed for paid judge calls. Counts only: never any text."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def add_from(self, usage_by_model: dict[str, Any]) -> None:
+        for usage in usage_by_model.values():
+            self.input_tokens += int(usage.get("input_tokens", 0))
+            self.output_tokens += int(usage.get("output_tokens", 0))
+
+
+def usage_cost_usd(model: str, usage: JudgeUsage) -> float | None:
+    """Dollars for the billed tokens, or None for a model with no known price."""
+    prices = PRICES_PER_MILLION.get(model)
+    if prices is None:
+        return None
+    price_in, price_out = prices
+    return (usage.input_tokens * price_in + usage.output_tokens * price_out) / 1_000_000
+
+
 class LLMJudge:
     """Grades answers by sending one prompt to a model through ``invoke``."""
 
-    def __init__(self, model: str, invoke: Invoke) -> None:
+    def __init__(self, model: str, invoke: Invoke, usage: JudgeUsage | None = None) -> None:
         self.model = model
         self._invoke = invoke
+        self.usage = usage  # filled in by ``invoke`` when it reports billed tokens
 
     def grade(self, question: str, reference: str, answer: str) -> JudgeVerdict:
         system, user = build_prompt(question, reference, answer)
@@ -162,8 +187,17 @@ class LLMJudge:
         return JudgeVerdict(correct=verdict.correct, reason=verdict.reason[:300])
 
 
-def make_openai_invoke(model: str, reasoning_effort: str | None, api_key: SecretStr) -> Invoke:
-    """Build the function that really calls OpenAI. Tests never call this."""
+def make_openai_invoke(
+    model: str,
+    reasoning_effort: str | None,
+    api_key: SecretStr,
+    usage: JudgeUsage | None = None,
+) -> Invoke:
+    """Build the function that really calls OpenAI. Tests never call this.
+
+    If ``usage`` is given, the tokens each call is billed for are added to it, even when the
+    call then fails to give a usable verdict (the money was spent either way).
+    """
     client = ChatOpenAI(
         model=model,
         api_key=api_key,
@@ -173,13 +207,19 @@ def make_openai_invoke(model: str, reasoning_effort: str | None, api_key: Secret
     ).with_structured_output(JudgeVerdict)
 
     def invoke(system: str, user: str) -> JudgeVerdict:
+        counter = UsageMetadataCallbackHandler()
         try:
-            result = client.invoke([("system", system), ("user", user)])
+            result = client.invoke(
+                [("system", system), ("user", user)], config={"callbacks": [counter]}
+            )
         except Exception as exc:
             # Only the exception type and HTTP status: server messages can echo request details.
             status = getattr(exc, "status_code", None)
             suffix = f" (status {status})" if status else ""
             raise JudgeError(f"model call failed: {type(exc).__name__}{suffix}") from None
+        finally:
+            if usage is not None:
+                usage.add_from(counter.usage_metadata)
         if isinstance(result, dict):
             result = JudgeVerdict(**result)
         if not isinstance(result, JudgeVerdict):
@@ -194,7 +234,8 @@ def make_openai_judge(
 ) -> LLMJudge:
     if api_key is None:
         raise JudgeError("OPENAI_API_KEY is not set in .env")
-    return LLMJudge(model, make_openai_invoke(model, reasoning_effort, api_key))
+    usage = JudgeUsage()
+    return LLMJudge(model, make_openai_invoke(model, reasoning_effort, api_key, usage), usage)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -275,6 +316,17 @@ class CachedJudge:
         self._effort = reasoning_effort
         self.calls = 0
         self.cache_hits = 0
+
+    def spend(self) -> dict[str, Any]:
+        """Billed tokens and dollars of the paid calls so far (None where unknown)."""
+        usage: JudgeUsage | None = getattr(self._inner, "usage", None)
+        if usage is None:
+            return {"input_tokens": None, "output_tokens": None, "cost_usd": None}
+        return {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cost_usd": usage_cost_usd(self.model, usage),
+        }
 
     def _cached_or_paid(self, key: str, call: Callable[[], JudgeVerdict]) -> JudgeVerdict:
         """A saved verdict if there is one, otherwise one paid call (within the cap)."""

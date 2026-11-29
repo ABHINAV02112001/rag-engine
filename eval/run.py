@@ -346,6 +346,19 @@ def git_info() -> dict[str, Any]:
     return {"commit": commit, "dirty": dirty}
 
 
+def _total_spent(
+    pipeline_info: dict[str, Any] | None, judge_info: dict[str, Any] | None
+) -> float | None:
+    """Answers plus judging paid for in this run. None if either part is unknown."""
+    parts = [
+        pipeline_info.get("spent_this_run_usd") if pipeline_info else 0.0,
+        (judge_info.get("cost_usd") if "cost_usd" in judge_info else 0.0) if judge_info else 0.0,
+    ]
+    if any(p is None for p in parts):
+        return None
+    return round(sum(parts), 6)
+
+
 def build_report(
     results: list[QuestionResult],
     *,
@@ -372,6 +385,7 @@ def build_report(
     }
     if pipeline_info is not None:
         run["pipeline_details"] = pipeline_info
+    run["spent_this_run_usd"] = _total_spent(pipeline_info, judge_info)
     return {
         "run": run,
         "summary": summarize(results),
@@ -423,6 +437,12 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
             f"judge: {run['judge']['new_calls']} new paid calls, "
             f"{run['judge']['cache_hits']} answered from the cache"
         )
+        if run["judge"].get("cost_usd") is not None:
+            print(
+                f"judge spent this run: ${run['judge']['cost_usd']:.4f} "
+                f"({run['judge']['input_tokens']:,} input and "
+                f"{run['judge']['output_tokens']:,} output tokens billed)"
+            )
     if summary["total_cost_usd"] is not None:
         print(
             f"pipeline cost: ${summary['total_cost_usd']:.4f} in total, "
@@ -436,6 +456,8 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
             f"{details['cache_misses']} generated now; "
             f"spent this run: ${details['spent_this_run_usd']:.4f}"
         )
+    if run.get("spent_this_run_usd") is not None and details and run["judge"]["enabled"]:
+        print(f"total spent this run, answers and judge: ${run['spent_this_run_usd']:.4f}")
     for name, group in report["by_dataset"].items():
         print(
             f"  {name}: n={group['n_questions']}  recall={_fmt(group['recall_at_k'])}  "
@@ -638,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
             "prompt_version": PROMPT_VERSION,
             "new_calls": judge.calls,
             "cache_hits": judge.cache_hits,
+            **judge.spend(),
         }
     report = build_report(
         results,

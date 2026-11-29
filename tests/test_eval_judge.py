@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, LLMResult
 from pydantic import SecretStr
 
 import eval.judge as judge_module
@@ -15,6 +17,7 @@ from eval.judge import (
     JudgeBudgetExceeded,
     JudgeCache,
     JudgeError,
+    JudgeUsage,
     LLMJudge,
     build_faithfulness_prompt,
     build_prompt,
@@ -24,6 +27,7 @@ from eval.judge import (
     faithfulness_cache_key,
     make_openai_invoke,
     make_openai_judge,
+    usage_cost_usd,
 )
 from eval.judge_base import JudgeVerdict
 from eval.run import main
@@ -276,6 +280,7 @@ class FakeChat:
     created: list[dict] = []
     result: object = JudgeVerdict(correct=True, reason="ok")
     error: Exception | None = None
+    billed: dict | None = None
 
     def __init__(self, **kwargs) -> None:
         FakeChat.created.append(kwargs)
@@ -286,8 +291,15 @@ class FakeChat:
         self.schema = schema
         return self
 
-    def invoke(self, messages):
+    def invoke(self, messages, config=None):
         self.sent.append(messages)
+        # Like the real client, report the billed tokens to any callback handed in.
+        if FakeChat.billed is not None:
+            message = AIMessage(
+                content="", usage_metadata=FakeChat.billed, response_metadata={"model_name": "m"}
+            )
+            for handler in (config or {}).get("callbacks", []):
+                handler.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]))
         if FakeChat.error is not None:
             raise FakeChat.error
         return FakeChat.result
@@ -296,6 +308,7 @@ class FakeChat:
 @pytest.fixture
 def fake_chat(monkeypatch: pytest.MonkeyPatch):
     FakeChat.created, FakeChat.result, FakeChat.error = [], JudgeVerdict(correct=True), None
+    FakeChat.billed = None
     monkeypatch.setattr(judge_module, "ChatOpenAI", FakeChat)
     return FakeChat
 
@@ -345,6 +358,68 @@ def test_a_missing_key_is_reported_without_any_client(fake_chat) -> None:
     with pytest.raises(JudgeError, match="OPENAI_API_KEY"):
         make_openai_judge("m", "none", None)
     assert fake_chat.created == []
+
+
+# --- what the judge spent -----------------------------------------------------------------
+
+BILLED = {"input_tokens": 1000, "output_tokens": 40, "total_tokens": 1040}
+
+
+def test_billed_tokens_are_added_up_across_calls(fake_chat) -> None:
+    fake_chat.billed = BILLED
+    usage = JudgeUsage()
+    invoke = make_openai_invoke("gpt-6-luna", "none", SecretStr(FAKE_KEY), usage)
+    invoke("s", "u")
+    invoke("s", "u")
+    assert (usage.input_tokens, usage.output_tokens) == (2000, 80)
+
+
+def test_a_failed_call_still_counts_what_it_was_billed(fake_chat) -> None:
+    fake_chat.billed = BILLED
+    fake_chat.result = None  # billed, but no usable verdict
+    usage = JudgeUsage()
+    with pytest.raises(JudgeError):
+        make_openai_invoke("m", None, SecretStr(FAKE_KEY), usage)("s", "u")
+    assert usage.input_tokens == 1000
+
+
+def test_cost_uses_the_models_price_and_is_unknown_for_other_models() -> None:
+    usage = JudgeUsage(input_tokens=1_000_000, output_tokens=1_000_000)
+    assert usage_cost_usd("gpt-6-luna", usage) == pytest.approx(0.10 + 0.50)
+    assert usage_cost_usd("gpt-5.4-mini", usage) == pytest.approx(0.75 + 4.50)
+    assert usage_cost_usd("some-new-model", usage) is None
+
+
+def test_the_cached_judge_reports_spend_for_paid_calls_only(fake_chat, tmp_path: Path) -> None:
+    fake_chat.billed = BILLED
+    judge = make_openai_judge("gpt-6-luna", "none", SecretStr(FAKE_KEY))
+    cached = CachedJudge(judge, JudgeCache(tmp_path / "c.jsonl"), 10, "none")
+    cached.grade("q", "r", "a")
+    cached.grade("q", "r", "a")  # served from the cache: no new spend
+    spend = cached.spend()
+    assert (spend["input_tokens"], spend["output_tokens"]) == (1000, 40)
+    assert spend["cost_usd"] == pytest.approx((1000 * 0.10 + 40 * 0.50) / 1e6)
+    assert cached.calls == 1
+
+
+def test_a_judge_that_reports_nothing_gives_unknown_spend(tmp_path: Path) -> None:
+    cached = CachedJudge(LLMJudge("gpt-6-luna", FakeInvoke()), JudgeCache(tmp_path / "c.jsonl"), 5)
+    assert cached.spend() == {"input_tokens": None, "output_tokens": None, "cost_usd": None}
+
+
+def test_counting_spend_changes_neither_verdicts_nor_cache_keys(fake_chat) -> None:
+    fake_chat.result = JudgeVerdict(correct=False, reason="no")
+    plain = make_openai_invoke("m", None, SecretStr(FAKE_KEY))("s", "u")
+    fake_chat.billed = BILLED
+    counted = make_openai_invoke("m", None, SecretStr(FAKE_KEY), JudgeUsage())("s", "u")
+    assert plain == counted == JudgeVerdict(correct=False, reason="no")
+    # The key is built from the same inputs as before: the usage never enters it.
+    assert (
+        cache_key("m", None, "q", "r", "a")
+        == hashlib.sha256(
+            json.dumps([PROMPT_VERSION, "m", "", "q", "r", "a"], ensure_ascii=False).encode()
+        ).hexdigest()
+    )
 
 
 # --- settings -----------------------------------------------------------------------------

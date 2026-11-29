@@ -8,7 +8,7 @@ from sqlalchemy import delete
 
 import eval.run as run_module
 from eval.datasets import load_datasets
-from eval.judge import LLMJudge
+from eval.judge import JudgeUsage, LLMJudge
 from eval.judge_base import JudgeVerdict
 from eval.metrics import summarize
 from eval.run import evaluate, main, select_questions
@@ -403,6 +403,45 @@ def test_the_judge_checks_faithfulness_against_the_stored_passages(naive, tmp_pa
     assert report["summary"]["faithfulness_rate"] == 1.0  # the fake judge says "supported"
     asked = [user for _, user in invoke.prompts if "<passage" in user]
     assert len(asked) == 4 and all(PASSAGE_A in user for user in asked)
+
+
+def test_the_score_file_and_console_show_what_the_judge_spent(naive, tmp_path, capsys) -> None:
+    usage = JudgeUsage()
+    fake = FakeInvoke()
+
+    def billed_invoke(system: str, user: str) -> JudgeVerdict:
+        usage.input_tokens += 1000
+        usage.output_tokens += 10
+        return fake(system, user)
+
+    naive.monkeypatch.setattr(
+        run_module,
+        "make_openai_judge",
+        lambda model, effort, key: LLMJudge(model, billed_invoke, usage),
+    )
+    assert main(naive_args(tmp_path, "--yes", "--judge")) == 0
+    out = capsys.readouterr().out
+    report = newest_report(tmp_path)
+    judge = report["run"]["judge"]
+    assert judge["new_calls"] == 8  # 4 correctness checks and 4 faithfulness checks
+    assert (judge["input_tokens"], judge["output_tokens"]) == (8000, 80)
+    assert judge["cost_usd"] == pytest.approx((8000 * 0.10 + 80 * 0.50) / 1e6)
+    answers = report["run"]["pipeline_details"]["spent_this_run_usd"]
+    assert report["run"]["spent_this_run_usd"] == pytest.approx(
+        answers + judge["cost_usd"], abs=1e-6
+    )
+    assert "judge spent this run: $0.0008 (8,000 input and 80 output tokens billed)" in out
+    assert "total spent this run, answers and judge: $" in out
+
+
+def test_a_run_without_billing_information_says_the_total_is_unknown(naive, tmp_path) -> None:
+    naive.monkeypatch.setattr(
+        run_module, "make_openai_judge", lambda model, effort, key: LLMJudge(model, FakeInvoke())
+    )
+    assert main(naive_args(tmp_path, "--yes", "--judge")) == 0
+    report = newest_report(tmp_path)
+    assert report["run"]["judge"]["cost_usd"] is None
+    assert report["run"]["spent_this_run_usd"] is None
 
 
 def test_saved_files_and_the_console_never_contain_passage_or_question_text(
