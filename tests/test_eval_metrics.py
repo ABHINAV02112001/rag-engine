@@ -136,3 +136,16 @@ def test_summarize_by_groups_results() -> None:
     grouped = summarize_by(results, lambda r: r.dataset)
     assert set(grouped) == {"golden", "financebench"}
     assert grouped["golden"]["n_questions"] == 1
+
+
+def test_correct_rate_among_judged_ignores_answers_the_judge_never_saw() -> None:
+    results = [
+        result(id="a", judged=True, correct=True),
+        result(id="b", judged=True, correct=False),
+        result(id="c", abstained=True, correct=False),  # marked wrong without a judge call
+    ]
+    assert summarize(results)["correct_rate_among_judged"] == 0.5
+
+
+def test_correct_rate_among_judged_is_none_when_nothing_was_judged() -> None:
+    assert summarize([result()])["correct_rate_among_judged"] is None

@@ -84,6 +84,9 @@ def summarize(results: list[QuestionResult]) -> dict[str, Any]:
             _mean([float(bool(r.correct)) for r in answerable]) if judged_all else None
         ),
         "n_judge_calls": sum(r.judged for r in results),
+        # Of the answers the judge actually saw, the share it accepted. Near 1.0 for correct
+        # answers and near 0.0 for deliberately wrong ones.
+        "correct_rate_among_judged": _mean([float(bool(r.correct)) for r in results if r.judged]),
     }
 
 

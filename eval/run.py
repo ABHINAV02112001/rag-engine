@@ -30,13 +30,13 @@ from eval.metrics import (
     summarize,
     summarize_by,
 )
-from eval.stub import OraclePipeline, StubPipeline
+from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongSwapPipeline
 from src.common.config import get_settings
 from src.common.interfaces import Pipeline
 from src.common.types import Answer
 
 RESULTS_DIR = Path(__file__).parent / "results"
-PIPELINES = ["stub", "oracle"]
+PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap"]
 
 
 def build_pipeline(name: str, questions: list[EvalQuestion]) -> Pipeline:
@@ -44,6 +44,10 @@ def build_pipeline(name: str, questions: list[EvalQuestion]) -> Pipeline:
         return StubPipeline()
     if name == "oracle":
         return OraclePipeline(questions)
+    if name == "wrong-numbers":
+        return WrongNumbersPipeline(questions)
+    if name == "wrong-swap":
+        return WrongSwapPipeline(questions)
     raise ValueError(f"unknown pipeline {name!r}; choose from {PIPELINES}")
 
 
@@ -174,6 +178,10 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
         f"answers judged: {summary['n_judge_calls']}"
     )
     if run["judge"]["enabled"]:
+        print(
+            f"judge accepted {_fmt(summary['correct_rate_among_judged'])} of the "
+            f"{summary['n_judge_calls']} answers it saw"
+        )
         print(
             f"judge: {run['judge']['new_calls']} new paid calls, "
             f"{run['judge']['cache_hits']} answered from the cache"
