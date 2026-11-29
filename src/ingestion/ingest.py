@@ -1,0 +1,452 @@
+"""Embed and store the evaluation documents: ``uv run python -m src.ingestion.ingest``.
+
+For each PDF: read and chunk it, embed the chunks with OpenAI, and store the document and its
+chunks in Postgres in ONE transaction (so a document is either fully stored or not at all).
+
+Safety:
+  * ``--dry-run`` reads, chunks and counts everything but embeds and stores nothing: it is free.
+  * A real run refuses to start without ``--yes``.
+  * Documents already stored (same name, same file hash, vectors from this model) are skipped,
+    so rerunning never pays twice. A stored document whose file changed is reported, not touched.
+  * ``--max-cost-usd`` stops the run before spending past the cap. Finished documents stay stored.
+
+The console shows counts and document names only: never document text, and never a key.
+"""
+
+import argparse
+import hashlib
+import importlib.metadata
+import os
+import sys
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from sqlalchemy import func, insert, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from src.common.config import get_settings
+from src.common.db import make_engine, make_session_factory
+from src.common.models import Chunk, Document
+from src.ingestion.chunking import (
+    EMBEDDING_MODEL,
+    Encoder,
+    TiktokenEncoder,
+    chunk_pages,
+)
+from src.ingestion.chunking import Chunk as TextChunk
+from src.ingestion.corpus import CORPORA, CorpusDocument, load_corpus
+from src.ingestion.embedder import (
+    EMBEDDING_PRICE_PER_MILLION,
+    Embedder,
+    EmbeddingError,
+    OpenAIEmbedder,
+    cost_usd,
+    embed_texts,
+)
+from src.ingestion.pdf_text import ExtractionError, extract_pdf
+
+PARSER = f"pypdf {importlib.metadata.version('pypdf')}"
+DEFAULT_MAX_COST_USD = 0.40  # the full run is estimated at about $0.23
+
+
+class BudgetExceeded(Exception):
+    """The next request would take the run past --max-cost-usd."""
+
+
+# --- reading and chunking one document (CPU only, no network) --------------------------------
+
+
+@dataclass
+class PreparedDocument:
+    workspace: str
+    name: str
+    sha256: str
+    page_count: int
+    parser: str
+    chunks: list[TextChunk] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def estimated_tokens(self) -> int:
+        return sum(c.token_count for c in self.chunks)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def prepare_document(doc: CorpusDocument, encoder: Encoder) -> PreparedDocument:
+    """Read and chunk one PDF. Problems are returned in ``error``, not raised."""
+    prepared = PreparedDocument(
+        workspace=doc.workspace, name=doc.document, sha256="", page_count=0, parser=PARSER
+    )
+    try:
+        prepared.sha256 = file_sha256(doc.path)
+        extracted = extract_pdf(doc.path)
+    except FileNotFoundError:
+        prepared.error = "file not found"
+        return prepared
+    except ExtractionError as exc:
+        prepared.error = str(exc)
+        return prepared
+    prepared.page_count = len(extracted.pages)
+    prepared.chunks = chunk_pages([(p.page, p.text) for p in extracted.pages], encoder)
+    if not prepared.chunks:
+        prepared.error = "no extractable text"
+    return prepared
+
+
+_worker_encoder: TiktokenEncoder | None = None
+
+
+def _prepare_in_worker(doc: CorpusDocument) -> PreparedDocument:
+    global _worker_encoder
+    if _worker_encoder is None:
+        _worker_encoder = TiktokenEncoder()
+    return prepare_document(doc, _worker_encoder)
+
+
+def prepared_documents(
+    docs: list[CorpusDocument], *, workers: int, encoder: Encoder | None
+) -> Iterator[PreparedDocument]:
+    """Prepare documents one after another, or several at once in worker processes."""
+    if encoder is not None or workers <= 1:
+        enc = encoder or TiktokenEncoder()
+        for doc in docs:
+            yield prepare_document(doc, enc)
+        return
+    pool = ProcessPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(_prepare_in_worker, doc) for doc in docs]
+        for future in as_completed(futures):
+            yield future.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)  # on an early stop, drop queued work
+
+
+# --- what is already stored ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Planned:
+    doc: CorpusDocument
+    state: str  # pending | stored | changed | missing
+
+
+def plan_documents(
+    docs: list[CorpusDocument], session_factory: sessionmaker[Session], model: str
+) -> list[Planned]:
+    """Decide for each document: embed it, or skip it because it is already stored."""
+    planned = []
+    with session_factory() as session:
+        for doc in docs:
+            if not doc.path.exists():
+                planned.append(Planned(doc, "missing"))
+                continue
+            sha = file_sha256(doc.path)
+            existing = session.scalar(
+                select(Document).where(
+                    Document.workspace_id == doc.workspace, Document.name == doc.document
+                )
+            )
+            if existing is None:
+                state = "pending"
+            elif existing.file_sha256 != sha:
+                state = "changed"  # same name, different file: never overwrite silently
+            else:
+                stored = session.scalar(
+                    select(func.count())
+                    .select_from(Chunk)
+                    .where(Chunk.document_id == existing.id, Chunk.embedding_model == model)
+                )
+                state = "stored" if stored else "pending"
+            planned.append(Planned(doc, state))
+    return planned
+
+
+def store_document(
+    session_factory: sessionmaker[Session],
+    prepared: PreparedDocument,
+    vectors: list[list[float]],
+    model: str,
+) -> None:
+    """Save a document and all its chunks in one transaction: all or nothing."""
+    with session_factory() as session, session.begin():
+        document = session.scalar(
+            select(Document).where(
+                Document.workspace_id == prepared.workspace, Document.name == prepared.name
+            )
+        )
+        if document is None:
+            document = Document(
+                workspace_id=prepared.workspace,
+                name=prepared.name,
+                file_sha256=prepared.sha256,
+                page_count=prepared.page_count,
+                parser=prepared.parser,
+            )
+            session.add(document)
+            session.flush()
+        session.execute(
+            insert(Chunk),
+            [
+                {
+                    "workspace_id": prepared.workspace,
+                    "document_id": document.id,
+                    "chunk_index": chunk.index,
+                    "text": chunk.text,
+                    "token_count": chunk.token_count,
+                    "pages": list(chunk.pages),
+                    "embedding": vector,
+                    "embedding_model": model,
+                }
+                for chunk, vector in zip(prepared.chunks, vectors, strict=True)
+            ],
+        )
+
+
+# --- the run ---------------------------------------------------------------------------------
+
+
+@dataclass
+class WorkspaceSummary:
+    workspace: str
+    documents: int = 0
+    already_stored: int = 0
+    changed: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)  # (document, reason)
+    to_embed: int = 0  # documents read successfully and not yet stored
+    stored_now: int = 0
+    chunks: int = 0  # chunks of the documents to embed
+    estimated_tokens: int = 0  # tokens counted by our tokenizer
+    billed_tokens: int = 0  # tokens OpenAI says it charged for (real runs only)
+
+
+@dataclass
+class IngestResult:
+    workspaces: dict[str, WorkspaceSummary]
+    stopped_because: str | None = None
+    seconds: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.stopped_because is None and not any(
+            s.failed or s.missing for s in self.workspaces.values()
+        )
+
+
+def ingest(
+    docs: list[CorpusDocument],
+    *,
+    session_factory: sessionmaker[Session],
+    embedder: Embedder | None,
+    dry_run: bool,
+    workers: int = 1,
+    encoder: Encoder | None = None,
+    max_cost_usd: float = DEFAULT_MAX_COST_USD,
+    limit_docs: int | None = None,
+    model: str = EMBEDDING_MODEL,
+    progress: Callable[[str], None] | None = None,
+) -> IngestResult:
+    """Embed and store the documents (or, with dry_run, only count what that would take)."""
+    if not dry_run and embedder is None:
+        raise ValueError("an embedder is required for a real run")
+    started = time.perf_counter()
+    summaries = {w: WorkspaceSummary(w) for w in dict.fromkeys(d.workspace for d in docs)}
+    say = progress or (lambda message: None)
+
+    pending: list[CorpusDocument] = []
+    for planned in plan_documents(docs, session_factory, model):
+        summary = summaries[planned.doc.workspace]
+        summary.documents += 1
+        if planned.state == "stored":
+            summary.already_stored += 1
+        elif planned.state == "changed":
+            summary.changed.append(planned.doc.document)
+        elif planned.state == "missing":
+            summary.missing.append(planned.doc.document)
+        else:
+            pending.append(planned.doc)
+    if limit_docs is not None:
+        pending = pending[:limit_docs]
+    already = sum(s.already_stored for s in summaries.values())
+    say(f"{len(pending)} documents to process, {already} already stored")
+
+    result = IngestResult(workspaces=summaries)
+    billed_total = 0
+    for done, prepared in enumerate(
+        prepared_documents(pending, workers=workers, encoder=encoder), start=1
+    ):
+        summary = summaries[prepared.workspace]
+        if prepared.error:
+            summary.failed.append((prepared.name, prepared.error))
+            label = f"{prepared.workspace}/{prepared.name}"
+            say(f"[{done}/{len(pending)}] {label}: FAILED ({prepared.error})")
+            continue
+        summary.to_embed += 1
+        summary.chunks += len(prepared.chunks)
+        summary.estimated_tokens += prepared.estimated_tokens
+        if dry_run:
+            say(
+                f"[{done}/{len(pending)}] {prepared.workspace}/{prepared.name}: "
+                f"{len(prepared.chunks)} chunks, {prepared.estimated_tokens:,} tokens"
+            )
+            continue
+
+        def guard(tokens_in_this_document: int, spent: int = billed_total) -> None:
+            if cost_usd(spent + tokens_in_this_document) > max_cost_usd:
+                raise BudgetExceeded
+
+        try:
+            embedded = embed_texts(
+                embedder,  # type: ignore[arg-type]  # checked above: real runs have an embedder
+                [c.text for c in prepared.chunks],
+                [c.token_count for c in prepared.chunks],
+                before_request=guard,
+            )
+            store_document(session_factory, prepared, embedded.vectors, model)
+        except BudgetExceeded:
+            result.stopped_because = f"the next request would pass the ${max_cost_usd:.2f} cost cap"
+            break
+        except EmbeddingError as exc:
+            result.stopped_because = str(exc)
+            break
+        except Exception as exc:  # storing failed: report the type only and carry on
+            summary.failed.append((prepared.name, f"could not store: {type(exc).__name__}"))
+            continue
+        billed_total += embedded.billed_tokens
+        summary.billed_tokens += embedded.billed_tokens
+        summary.stored_now += 1
+        say(
+            f"[{done}/{len(pending)}] {prepared.workspace}/{prepared.name}: stored "
+            f"{len(prepared.chunks)} chunks, {embedded.billed_tokens:,} tokens billed "
+            f"(total ${cost_usd(billed_total):.4f})"
+        )
+    result.seconds = time.perf_counter() - started
+    return result
+
+
+# --- printing --------------------------------------------------------------------------------
+
+
+def _total(result: IngestResult) -> WorkspaceSummary:
+    total = WorkspaceSummary("TOTAL")
+    for s in result.workspaces.values():
+        total.documents += s.documents
+        total.already_stored += s.already_stored
+        total.changed += s.changed
+        total.missing += s.missing
+        total.failed += s.failed
+        total.to_embed += s.to_embed
+        total.stored_now += s.stored_now
+        total.chunks += s.chunks
+        total.estimated_tokens += s.estimated_tokens
+        total.billed_tokens += s.billed_tokens
+    return total
+
+
+def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) -> None:
+    """Counts and document names only."""
+    print(
+        f"{'':<19}{'docs':>5}{'stored':>8}{'changed':>9}{'failed':>8}"
+        f"{'to embed':>10}{'chunks':>9}{'est. tokens':>13}{'est. cost':>11}"
+    )
+    rows = [*result.workspaces.values(), _total(result)]
+    for s in rows:
+        print(
+            f"{s.workspace:<19}{s.documents:>5}{s.already_stored:>8}{len(s.changed):>9}"
+            f"{len(s.failed) + len(s.missing):>8}{s.to_embed:>10}{s.chunks:>9,}"
+            f"{s.estimated_tokens:>13,}{'$' + format(cost_usd(s.estimated_tokens), '.4f'):>11}"
+        )
+    print(
+        f"price: ${EMBEDDING_PRICE_PER_MILLION} per million tokens   cost cap: ${max_cost_usd:.2f}"
+    )
+    if not dry_run:
+        total = _total(result)
+        print(
+            f"stored now: {total.stored_now} documents   billed tokens: {total.billed_tokens:,}   "
+            f"actual cost: ${cost_usd(total.billed_tokens):.4f}   time: {result.seconds:.0f}s"
+        )
+    for s in result.workspaces.values():
+        for name in s.changed:
+            print(
+                "changed on disk since it was stored (skipped, delete it first): "
+                f"{s.workspace}/{name}"
+            )
+        for name in s.missing:
+            print(f"PDF not found: {s.workspace}/{name}")
+        for name, reason in s.failed:
+            print(f"failed: {s.workspace}/{name}: {reason}")
+    if result.stopped_because:
+        print(
+            f"STOPPED: {result.stopped_because}. Finished documents are stored; rerun to continue."
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Embed the evaluation documents and store them.")
+    parser.add_argument("--workspace", choices=sorted(CORPORA), action="append")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="count only: embed and store nothing"
+    )
+    parser.add_argument("--yes", action="store_true", help="confirm that this run may spend money")
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
+    parser.add_argument("--limit-docs", type=int, default=None, help="process at most N documents")
+    args = parser.parse_args(argv)
+    if args.max_cost_usd <= 0:
+        parser.error("--max-cost-usd must be positive")
+
+    if not args.dry_run and not args.yes:
+        print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
+        return 2
+
+    engine = make_engine()
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception as exc:
+        print(
+            f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
+        )
+        return 2
+
+    embedder: Embedder | None = None
+    if not args.dry_run:
+        key = get_settings().openai_api_key
+        if key is None:
+            print("OPENAI_API_KEY is not set in .env")
+            return 2
+        embedder = OpenAIEmbedder(key)
+
+    mode = (
+        "DRY RUN: nothing is embedded, nothing is stored, nothing is spent"
+        if args.dry_run
+        else "REAL RUN"
+    )
+    print(f"{mode}\nembedding model: {EMBEDDING_MODEL}")
+    result = ingest(
+        load_corpus(args.workspace),
+        session_factory=make_session_factory(engine),
+        embedder=embedder,
+        dry_run=args.dry_run,
+        workers=args.workers,
+        max_cost_usd=args.max_cost_usd,
+        limit_docs=args.limit_docs,
+        progress=lambda message: print(message, flush=True),
+    )
+    print()
+    print_result(result, dry_run=args.dry_run, max_cost_usd=args.max_cost_usd)
+    return 0 if result.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

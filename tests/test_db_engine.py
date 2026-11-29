@@ -42,6 +42,20 @@ def test_a_custom_url_can_be_given() -> None:
     engine.dispose()
 
 
+def test_connections_have_a_timeout_so_a_dead_database_cannot_hang_a_command(
+    monkeypatch,
+) -> None:
+    import src.common.db as db_module
+
+    seen: list[dict] = []
+    monkeypatch.setattr(db_module, "create_engine", lambda url, **kw: seen.append(kw))
+    make_engine("postgresql+psycopg://u:p@localhost:1/x")
+    make_engine("postgresql+psycopg://u:p@localhost:1/x", connect_args={"connect_timeout": 2})
+    assert seen[0]["connect_args"] == {"connect_timeout": db_module.CONNECT_TIMEOUT_SECONDS}
+    assert seen[1]["connect_args"] == {"connect_timeout": 2}  # a caller can choose its own
+    assert 1 <= db_module.CONNECT_TIMEOUT_SECONDS <= 30
+
+
 def test_sessions_keep_values_readable_after_commit() -> None:
     engine = make_engine("postgresql+psycopg://u:p@localhost:1/other")
     factory = make_session_factory(engine)

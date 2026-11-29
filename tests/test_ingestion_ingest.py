@@ -1,0 +1,407 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+import src.ingestion.ingest as ingest_module
+from src.common.config import Settings
+from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
+from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
+from src.ingestion.corpus import CorpusDocument
+from src.ingestion.embedder import EmbeddingError, EmbeddingResult
+from src.ingestion.ingest import (
+    PARSER,
+    IngestResult,
+    ingest,
+    main,
+    plan_documents,
+    print_result,
+    store_document,
+)
+from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
+from tests.test_ingestion_chunking import WordEncoder, words
+
+pytestmark = pytest.mark.usefixtures("session")  # gives every test empty tables
+
+
+class FakeEmbedder:
+    """Embeds without a network. Billed tokens equal the number of words (our fake tokens)."""
+
+    model = EMBEDDING_MODEL
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.requests: list[list[str]] = []
+
+    def embed_batch(self, texts) -> EmbeddingResult:
+        self.requests.append(list(texts))
+        if self.error is not None:
+            raise self.error
+        vectors = []
+        for t in texts:
+            v = [0.0] * EMBEDDING_DIMENSIONS
+            v[len(t) % EMBEDDING_DIMENSIONS] = 1.0
+            vectors.append(v)
+        return EmbeddingResult(vectors=vectors, billed_tokens=sum(len(t.split()) for t in texts))
+
+
+class ForbiddenEmbedder:
+    model = EMBEDDING_MODEL
+
+    def embed_batch(self, texts):
+        raise AssertionError("nothing may be embedded in this run")
+
+
+@pytest.fixture
+def factory(engine) -> sessionmaker[Session]:
+    return sessionmaker(engine, expire_on_commit=False)
+
+
+def make_doc(
+    tmp_path: Path, name: str, page_texts: list[str], workspace: str = "ws"
+) -> CorpusDocument:
+    path = write_pdf(tmp_path / f"{name}.pdf", page_texts)
+    return CorpusDocument(workspace=workspace, document=name, path=path)
+
+
+def run(docs, factory, embedder, *, dry_run=False, **kwargs) -> IngestResult:
+    return ingest(
+        docs,
+        session_factory=factory,
+        embedder=embedder,
+        dry_run=dry_run,
+        encoder=WordEncoder(),
+        **kwargs,
+    )
+
+
+def counts(factory) -> tuple[int, int]:
+    with factory() as s:
+        return s.scalar(select(func.count()).select_from(Document)), s.scalar(
+            select(func.count()).select_from(Chunk)
+        )
+
+
+# --- storing ------------------------------------------------------------------------------
+
+
+def test_a_real_run_stores_documents_and_chunks_with_the_model_name(tmp_path, factory) -> None:
+    docs = [
+        make_doc(tmp_path, "a", [words(0, 30), words(30, 30)]),
+        make_doc(tmp_path, "b", [words(0, 10)]),
+    ]
+    result = run(docs, factory, FakeEmbedder())
+    assert result.ok and result.workspaces["ws"].stored_now == 2
+
+    with factory() as s:
+        a = s.scalar(select(Document).where(Document.name == "a"))
+        assert (a.workspace_id, a.page_count, a.parser) == ("ws", 2, PARSER)
+        assert len(a.file_sha256) == 64
+        chunk = s.scalar(select(Chunk).where(Chunk.document_id == a.id))
+        assert chunk.workspace_id == "ws" and chunk.embedding_model == EMBEDDING_MODEL
+        assert chunk.pages == [1, 2] and chunk.chunk_index == 0 and chunk.token_count == 60
+        assert len(chunk.embedding) == EMBEDDING_DIMENSIONS
+    assert counts(factory) == (2, 2)
+
+
+def test_long_documents_store_every_chunk_in_order(tmp_path, factory) -> None:
+    run([make_doc(tmp_path, "long", [words(0, 2000)])], factory, FakeEmbedder())
+    with factory() as s:
+        rows = s.execute(
+            select(Chunk.chunk_index, Chunk.token_count).order_by(Chunk.chunk_index)
+        ).all()
+    assert [tuple(r) for r in rows] == [(0, 800), (1, 800), (2, 600)]
+
+
+def test_billed_tokens_and_estimates_are_recorded_separately(tmp_path, factory) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 50)])], factory, FakeEmbedder())
+    summary = result.workspaces["ws"]
+    assert summary.estimated_tokens == 50 and summary.billed_tokens == 50 and summary.chunks == 1
+
+
+def test_the_same_document_name_can_be_stored_in_two_workspaces(tmp_path, factory) -> None:
+    first = make_doc(tmp_path, "same", [words(0, 5)], workspace="w1")
+    docs = [first, CorpusDocument("w2", "same", first.path)]
+    run(docs, factory, FakeEmbedder())
+    assert counts(factory) == (2, 2)
+
+
+# --- dry run ------------------------------------------------------------------------------
+
+
+def test_a_dry_run_counts_everything_and_touches_nothing(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 900)]), make_doc(tmp_path, "b", [words(0, 20)])]
+    result = run(docs, factory, ForbiddenEmbedder(), dry_run=True)
+    summary = result.workspaces["ws"]
+    assert (summary.to_embed, summary.chunks, summary.estimated_tokens) == (2, 3, 900 + 100 + 20)
+    assert summary.billed_tokens == 0 and summary.stored_now == 0
+    assert counts(factory) == (0, 0)
+
+
+def test_a_dry_run_needs_no_embedder(tmp_path, factory) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 5)])], factory, None, dry_run=True)
+    assert result.ok
+
+
+def test_a_real_run_without_an_embedder_is_refused(tmp_path, factory) -> None:
+    with pytest.raises(ValueError):
+        run([make_doc(tmp_path, "a", [words(0, 5)])], factory, None)
+
+
+# --- skipping what is already stored --------------------------------------------------------
+
+
+def test_a_second_run_skips_everything_and_spends_nothing(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 40)]), make_doc(tmp_path, "b", [words(0, 40)])]
+    run(docs, factory, FakeEmbedder())
+    before = counts(factory)
+
+    second = run(docs, factory, ForbiddenEmbedder())
+    assert second.ok and second.workspaces["ws"].already_stored == 2
+    assert second.workspaces["ws"].to_embed == 0 and second.workspaces["ws"].billed_tokens == 0
+    assert counts(factory) == before
+
+
+def test_only_the_new_document_is_embedded(tmp_path, factory) -> None:
+    a = make_doc(tmp_path, "a", [words(0, 40)])
+    run([a], factory, FakeEmbedder())
+    embedder = FakeEmbedder()
+    result = run([a, make_doc(tmp_path, "b", [words(0, 25)])], factory, embedder)
+    assert result.workspaces["ws"].already_stored == 1 and result.workspaces["ws"].stored_now == 1
+    assert sum(len(r) for r in embedder.requests) == 1
+    assert counts(factory) == (2, 2)
+
+
+def test_a_dry_run_skips_stored_documents_too(tmp_path, factory) -> None:
+    a = make_doc(tmp_path, "a", [words(0, 40)])
+    run([a], factory, FakeEmbedder())
+    result = run([a], factory, None, dry_run=True)
+    assert result.workspaces["ws"].already_stored == 1 and result.workspaces["ws"].chunks == 0
+
+
+def test_a_file_that_changed_is_reported_and_never_overwritten(tmp_path, factory) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 40)])
+    run([doc], factory, FakeEmbedder())
+    write_pdf(doc.path, [words(0, 99)])  # same name, different content
+
+    result = run([doc], factory, ForbiddenEmbedder())
+    assert result.workspaces["ws"].changed == ["a"]
+    assert result.workspaces["ws"].to_embed == 0
+    with factory() as s:
+        assert s.scalar(select(Chunk.token_count)) == 40  # the stored copy is untouched
+
+
+def test_a_document_row_without_vectors_for_this_model_is_embedded(tmp_path, factory) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 40)])
+    run([doc], factory, FakeEmbedder(), model="model-one")
+    plan = plan_documents([doc], factory, "model-two")
+    assert plan[0].state == "pending"
+    run([doc], factory, FakeEmbedder(), model="model-two")
+    assert counts(factory) == (1, 2)  # one document, one vector set per model
+
+
+# --- problems ------------------------------------------------------------------------------
+
+
+def test_a_missing_file_is_reported(tmp_path, factory) -> None:
+    gone = CorpusDocument("ws", "gone", tmp_path / "gone.pdf")
+    result = run([gone], factory, FakeEmbedder())
+    assert result.workspaces["ws"].missing == ["gone"] and not result.ok
+
+
+def test_a_pdf_without_text_is_not_stored(tmp_path, factory) -> None:
+    blank = make_doc(tmp_path, "blank", ["", ""])
+    result = run([blank], factory, FakeEmbedder())
+    assert result.workspaces["ws"].failed == [("blank", "no extractable text")]
+    assert counts(factory) == (0, 0) and not result.ok
+
+
+def test_one_bad_document_does_not_stop_the_others(tmp_path, factory) -> None:
+    locked = CorpusDocument(
+        "ws", "locked", write_encrypted_pdf(tmp_path / "locked.pdf", ["x"], user_password="pw")
+    )
+    good = make_doc(tmp_path, "good", [words(0, 30)])
+    result = run([locked, good], factory, FakeEmbedder())
+    assert result.workspaces["ws"].stored_now == 1
+    assert result.workspaces["ws"].failed[0][0] == "locked"
+    assert counts(factory) == (1, 1)
+
+
+def test_an_embedding_error_stops_the_run_and_stores_nothing_for_that_document(
+    tmp_path, factory
+) -> None:
+    first = make_doc(tmp_path, "first", [words(0, 30)])
+    embedder = FakeEmbedder()
+    run([first], factory, embedder)
+    second = make_doc(tmp_path, "second", [words(0, 30)])
+    broken = FakeEmbedder(error=EmbeddingError("embedding request failed: APIError (status 500)"))
+
+    result = run([first, second], factory, broken)
+    assert "status 500" in result.stopped_because and not result.ok
+    assert counts(factory) == (1, 1)  # the first stays, the second was never stored
+
+
+def test_a_storing_failure_leaves_no_half_document(tmp_path, factory) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 2000)])  # 3 chunks
+    prepared = ingest_module.prepare_document(doc, WordEncoder())
+    with pytest.raises(ValueError):  # only 2 vectors for 3 chunks
+        store_document(factory, prepared, [[0.0] * EMBEDDING_DIMENSIONS] * 2, EMBEDDING_MODEL)
+    assert counts(factory) == (0, 0)
+
+
+# --- the cost cap --------------------------------------------------------------------------
+
+
+def test_the_cap_stops_a_run_before_the_first_request_that_would_pass_it(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, "big", [words(0, 3000)])]
+    embedder = FakeEmbedder()
+    result = run(docs, factory, embedder, max_cost_usd=0.00001)  # 3,600 tokens cost $0.000072
+    assert "cost cap" in result.stopped_because
+    assert embedder.requests == [] and counts(factory) == (0, 0)
+
+
+def test_the_cap_lets_small_documents_through_and_stops_at_the_big_one(tmp_path, factory) -> None:
+    small = make_doc(tmp_path, "small", [words(0, 100)])  # 100 tokens = $0.000002
+    big = make_doc(tmp_path, "big", [words(0, 3000)])
+    result = run([small, big], factory, FakeEmbedder(), max_cost_usd=0.00001)
+    assert result.workspaces["ws"].stored_now == 1 and "cost cap" in result.stopped_because
+    assert counts(factory) == (1, 1)
+
+
+def test_a_stopped_run_can_be_continued_with_a_higher_cap(tmp_path, factory) -> None:
+    small = make_doc(tmp_path, "small", [words(0, 100)])
+    big = make_doc(tmp_path, "big", [words(0, 3000)])
+    run([small, big], factory, FakeEmbedder(), max_cost_usd=0.00001)
+
+    embedder = FakeEmbedder()
+    result = run([small, big], factory, embedder, max_cost_usd=1.0)
+    assert result.ok and result.workspaces["ws"].already_stored == 1
+    assert counts(factory)[0] == 2
+    assert sum(len(r) for r in embedder.requests) == 5  # only the big document's 5 chunks
+
+
+def test_limit_docs_processes_only_that_many(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, f"d{i}", [words(0, 10)]) for i in range(4)]
+    result = run(docs, factory, FakeEmbedder(), limit_docs=2)
+    assert result.workspaces["ws"].stored_now == 2 and counts(factory) == (2, 2)
+
+
+# --- worker processes ----------------------------------------------------------------------
+
+
+def test_documents_can_be_prepared_in_several_processes(tmp_path, factory) -> None:
+    try:
+        TiktokenEncoder()
+    except Exception:
+        pytest.skip("tokenizer data could not be loaded")
+    docs = [make_doc(tmp_path, f"d{i}", ["Some ordinary words on this page."]) for i in range(3)]
+    result = ingest(
+        docs, session_factory=factory, embedder=FakeEmbedder(), dry_run=False, workers=2
+    )
+    assert result.ok and result.workspaces["ws"].stored_now == 3 and counts(factory) == (3, 3)
+
+
+# --- what gets printed ---------------------------------------------------------------------
+
+
+def test_the_report_has_counts_and_names_but_never_page_text(
+    tmp_path, factory, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = "SECRETPAGETEXT"
+    docs = [
+        make_doc(tmp_path, "good", [f"{secret} one two"]),
+        make_doc(tmp_path, "blank", [""]),
+        CorpusDocument("ws", "gone", tmp_path / "gone.pdf"),
+    ]
+    result = run(docs, factory, None, dry_run=True)
+    print_result(result, dry_run=True, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert secret not in out
+    assert "failed: ws/blank: no extractable text" in out
+    assert "PDF not found: ws/gone" in out and "TOTAL" in out and "cost cap: $0.40" in out
+
+
+def test_a_real_run_report_shows_actual_billed_cost(tmp_path, factory, capsys) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 50)])], factory, FakeEmbedder())
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "billed tokens: 50" in out and "actual cost: $0.0000" in out
+
+
+# --- the command ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def command(monkeypatch: pytest.MonkeyPatch, engine, tmp_path):
+    """Run main() against the throwaway database, with three tiny documents and no network."""
+    docs = [make_doc(tmp_path, f"d{i}", [words(0, 40)]) for i in range(3)]
+    built: list[str] = []
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+
+    class RecordingEmbedder(FakeEmbedder):
+        def __init__(self, key) -> None:
+            super().__init__()
+            built.append("built")
+
+    monkeypatch.setattr(ingest_module, "make_engine", lambda: engine)
+    monkeypatch.setattr(ingest_module, "load_corpus", lambda workspaces: docs)
+    monkeypatch.setattr(ingest_module, "TiktokenEncoder", WordEncoder)
+    monkeypatch.setattr(ingest_module, "OpenAIEmbedder", RecordingEmbedder)
+    monkeypatch.setattr(ingest_module, "get_settings", lambda: settings)
+    return SimpleNamespace(built=built, monkeypatch=monkeypatch)
+
+
+def test_a_real_run_is_refused_without_yes(command, factory, capsys) -> None:
+    assert main(["--workers", "1"]) == 2
+    assert "--yes" in capsys.readouterr().out
+    assert command.built == [] and counts(factory) == (0, 0)  # no embedder was even created
+
+
+def test_the_command_dry_run_prints_the_plan_and_stores_nothing(command, factory, capsys) -> None:
+    assert main(["--dry-run", "--workers", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN: nothing is embedded, nothing is stored, nothing is spent" in out
+    assert "TOTAL" in out and command.built == [] and counts(factory) == (0, 0)
+
+
+def test_the_command_with_yes_stores_everything_then_skips_on_the_next_run(
+    command, factory, capsys
+) -> None:
+    assert main(["--yes", "--workers", "1"]) == 0
+    assert counts(factory) == (3, 3)
+    assert main(["--yes", "--workers", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "3 already stored" in out and counts(factory) == (3, 3)
+
+
+def test_the_command_needs_the_openai_key(command, capsys) -> None:
+    no_key = Settings(_env_file=None, openai_api_key=None)
+    command.monkeypatch.setattr(ingest_module, "get_settings", lambda: no_key)
+    assert main(["--yes", "--workers", "1"]) == 2
+    assert "OPENAI_API_KEY" in capsys.readouterr().out
+
+
+def test_a_bad_cost_cap_is_rejected() -> None:
+    with pytest.raises(SystemExit):
+        main(["--dry-run", "--max-cost-usd", "0"])
+
+
+def test_the_command_reports_an_unreachable_database_without_the_message(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from sqlalchemy import create_engine
+
+    monkeypatch.setattr(
+        ingest_module,
+        "make_engine",
+        lambda: create_engine(
+            "postgresql+psycopg://nobody:SECRETPW@127.0.0.1:1/none",
+            connect_args={"connect_timeout": 1},  # do not wait for Windows to give up
+        ),
+    )
+    assert main(["--dry-run"]) == 2
+    out = capsys.readouterr().out
+    assert "cannot reach the database" in out and "SECRETPW" not in out

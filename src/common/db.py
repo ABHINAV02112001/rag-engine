@@ -15,10 +15,15 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import Settings, get_settings
 
+# Without a limit, a database that is down can leave a command waiting for minutes on Windows.
+CONNECT_TIMEOUT_SECONDS = 10
+
 
 def connect() -> psycopg.Connection:
     """Open a connection using DATABASE_URL from the settings."""
-    return psycopg.connect(get_settings().database_url.get_secret_value())
+    return psycopg.connect(
+        get_settings().database_url.get_secret_value(), connect_timeout=CONNECT_TIMEOUT_SECONDS
+    )
 
 
 def database_url(settings: Settings | None = None) -> URL:
@@ -29,6 +34,7 @@ def database_url(settings: Settings | None = None) -> URL:
 
 def make_engine(url: str | URL | None = None, **kwargs: Any) -> Engine:
     """An engine for the configured database, or for ``url`` if given. Connects only when used."""
+    kwargs.setdefault("connect_args", {"connect_timeout": CONNECT_TIMEOUT_SECONDS})
     return create_engine(url if url is not None else database_url(), **kwargs)
 
 

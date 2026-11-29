@@ -18,10 +18,9 @@ from typing import Any
 
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder, chunk_pages
 from src.ingestion.corpus import CORPORA, REPO_ROOT, CorpusDocument, load_corpus
+from src.ingestion.embedder import EMBEDDING_PRICE_PER_MILLION
 from src.ingestion.pdf_text import ExtractionError, extract_pdf
 
-# Dollars per million tokens for text-embedding-3-small, from OpenAI's pricing page (2026-11-27).
-EMBEDDING_PRICE_PER_MILLION = 0.02
 SPARSE_CHARS = 50  # a page with fewer non-space characters than this is "sparse"
 DEFAULT_OUT = REPO_ROOT / "eval" / "results" / "ingestion_dry_run.json"
 
