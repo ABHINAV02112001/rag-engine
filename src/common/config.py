@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     judge_model: str = "gpt-6-luna"
     judge_reasoning_effort: str = "none"
 
+    # The model that writes answers: a stronger tier than the judge, so the judge is not
+    # grading its own tier's work.
+    answer_model: str = "gpt-6.1-terra"
+    answer_reasoning_effort: str = "none"
+
 
 @lru_cache
 def get_settings() -> Settings:
