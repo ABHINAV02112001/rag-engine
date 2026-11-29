@@ -1,7 +1,9 @@
 """Embed and store the evaluation documents: ``uv run python -m src.ingestion.ingest``.
 
-For each PDF: read and chunk it, embed the chunks with OpenAI, and store the document and its
-chunks in Postgres in ONE transaction (so a document is either fully stored or not at all).
+For each PDF: parse it, clean and check the text (src/ingestion/parsers.py: scanned PDFs are
+rejected, what cleaning removed is counted), chunk it, embed the chunks with OpenAI, and store
+the document and its chunks in Postgres in ONE transaction (so a document is either fully stored
+or not at all).
 
 Safety:
   * ``--dry-run`` reads, chunks and counts everything but embeds and stores nothing: it is free.
@@ -15,7 +17,6 @@ The console shows counts and document names only: never document text, and never
 
 import argparse
 import hashlib
-import importlib.metadata
 import os
 import sys
 import time
@@ -29,6 +30,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
+from src.common.interfaces import Parser
 from src.common.models import Chunk, Document
 from src.ingestion.chunking import (
     EMBEDDING_MODEL,
@@ -46,9 +48,15 @@ from src.ingestion.embedder import (
     cost_usd,
     embed_texts,
 )
-from src.ingestion.pdf_text import ExtractionError, extract_pdf
+from src.ingestion.parsers import (
+    CLEANING_FLAG_SHARE,
+    ScannedPdfError,
+    TextReport,
+    read_document,
+)
+from src.ingestion.pdf_text import ExtractionError, PypdfParser
 
-PARSER = f"pypdf {importlib.metadata.version('pypdf')}"
+PARSER = PypdfParser.name  # the default parser
 DEFAULT_MAX_COST_USD = 0.40  # the full run is estimated at about $0.23
 
 
@@ -68,6 +76,7 @@ class PreparedDocument:
     parser: str
     chunks: list[TextChunk] = field(default_factory=list)
     error: str | None = None
+    report: TextReport | None = None  # counts from the parser and the cleaning
 
     @property
     def estimated_tokens(self) -> int:
@@ -98,22 +107,26 @@ def storable_problem(text: str) -> str | None:
     return None
 
 
-def prepare_document(doc: CorpusDocument, encoder: Encoder) -> PreparedDocument:
-    """Read and chunk one PDF. Problems are returned in ``error``, not raised."""
+def prepare_document(
+    doc: CorpusDocument, encoder: Encoder, parser: Parser | None = None
+) -> PreparedDocument:
+    """Read, check and chunk one PDF. Problems are returned in ``error``, not raised."""
+    parser = parser or PypdfParser()
     prepared = PreparedDocument(
-        workspace=doc.workspace, name=doc.document, sha256="", page_count=0, parser=PARSER
+        workspace=doc.workspace, name=doc.document, sha256="", page_count=0, parser=parser.name
     )
     try:
         prepared.sha256 = file_sha256(doc.path)
-        extracted = extract_pdf(doc.path)
+        read = read_document(parser, doc.path)
     except FileNotFoundError:
         prepared.error = "file not found"
         return prepared
-    except ExtractionError as exc:
+    except (ExtractionError, ScannedPdfError) as exc:
         prepared.error = str(exc)
         return prepared
-    prepared.page_count = len(extracted.pages)
-    prepared.chunks = chunk_pages([(p.page, p.text) for p in extracted.pages], encoder)
+    prepared.report = read.report
+    prepared.page_count = read.report.page_count
+    prepared.chunks = chunk_pages([(p.page, p.text) for p in read.pages], encoder)
     if not prepared.chunks:
         prepared.error = "no extractable text"
     else:
@@ -129,25 +142,30 @@ def prepare_document(doc: CorpusDocument, encoder: Encoder) -> PreparedDocument:
 _worker_encoder: TiktokenEncoder | None = None
 
 
-def _prepare_in_worker(doc: CorpusDocument) -> PreparedDocument:
+def _prepare_in_worker(doc: CorpusDocument, parser: Parser) -> PreparedDocument:
     global _worker_encoder
     if _worker_encoder is None:
         _worker_encoder = TiktokenEncoder()
-    return prepare_document(doc, _worker_encoder)
+    return prepare_document(doc, _worker_encoder, parser)
 
 
 def prepared_documents(
-    docs: list[CorpusDocument], *, workers: int, encoder: Encoder | None
+    docs: list[CorpusDocument],
+    *,
+    workers: int,
+    encoder: Encoder | None,
+    parser: Parser | None = None,
 ) -> Iterator[PreparedDocument]:
     """Prepare documents one after another, or several at once in worker processes."""
+    parser = parser or PypdfParser()
     if encoder is not None or workers <= 1:
         enc = encoder or TiktokenEncoder()
         for doc in docs:
-            yield prepare_document(doc, enc)
+            yield prepare_document(doc, enc, parser)
         return
     pool = ProcessPoolExecutor(max_workers=workers)
     try:
-        futures = [pool.submit(_prepare_in_worker, doc) for doc in docs]
+        futures = [pool.submit(_prepare_in_worker, doc, parser) for doc in docs]
         for future in as_completed(futures):
             yield future.result()
     finally:
@@ -208,12 +226,16 @@ def store_document(
             )
         )
         if document is None:
+            report = prepared.report
             document = Document(
                 workspace_id=prepared.workspace,
                 name=prepared.name,
                 file_sha256=prepared.sha256,
                 page_count=prepared.page_count,
                 parser=prepared.parser,
+                characters_parsed=report.characters_parsed if report else None,
+                characters_removed=report.characters_removed if report else None,
+                pages_without_text=report.pages_without_text if report else None,
             )
             session.add(document)
             session.flush()
@@ -246,6 +268,7 @@ class WorkspaceSummary:
     changed: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)  # (document, reason)
+    flagged: list[tuple[str, str]] = field(default_factory=list)  # (document, counts): stored
     to_embed: int = 0  # documents read successfully and not yet stored
     stored_now: int = 0
     chunks: int = 0  # chunks of the documents to embed
@@ -275,6 +298,7 @@ def ingest(
     dry_run: bool,
     workers: int = 1,
     encoder: Encoder | None = None,
+    parser: Parser | None = None,
     max_cost_usd: float = DEFAULT_MAX_COST_USD,
     limit_docs: int | None = None,
     model: str = EMBEDDING_MODEL,
@@ -316,7 +340,7 @@ def ingest(
             summary.wasted_tokens += tokens
 
     for done, prepared in enumerate(
-        prepared_documents(pending, workers=workers, encoder=encoder), start=1
+        prepared_documents(pending, workers=workers, encoder=encoder, parser=parser), start=1
     ):
         summary = summaries[prepared.workspace]
         if prepared.error:
@@ -327,10 +351,13 @@ def ingest(
         summary.to_embed += 1
         summary.chunks += len(prepared.chunks)
         summary.estimated_tokens += prepared.estimated_tokens
+        if prepared.report is not None and prepared.report.flagged:
+            summary.flagged.append((prepared.name, prepared.report.describe()))
         if dry_run:
             say(
                 f"[{done}/{len(pending)}] {prepared.workspace}/{prepared.name}: "
                 f"{len(prepared.chunks)} chunks, {prepared.estimated_tokens:,} tokens"
+                f"{text_notes(prepared.report)}"
             )
             continue
 
@@ -380,12 +407,25 @@ def ingest(
         say(
             f"[{done}/{len(pending)}] {label}: stored {len(prepared.chunks)} chunks, "
             f"{embedded.billed_tokens:,} tokens billed (total ${cost_usd(billed_total):.4f})"
+            f"{text_notes(prepared.report)}"
         )
     result.seconds = time.perf_counter() - started
     return result
 
 
 # --- printing --------------------------------------------------------------------------------
+
+
+def text_notes(report: TextReport | None) -> str:
+    """Extra counts for a progress line, only when there is something to say."""
+    if report is None:
+        return ""
+    notes = []
+    if report.pages_without_text:
+        notes.append(f"{report.pages_without_text} pages without text")
+    if report.characters_removed:
+        notes.append(report.describe())
+    return "".join(f"; {note}" for note in notes)
 
 
 def _total(result: IngestResult) -> WorkspaceSummary:
@@ -396,6 +436,7 @@ def _total(result: IngestResult) -> WorkspaceSummary:
         total.changed += s.changed
         total.missing += s.missing
         total.failed += s.failed
+        total.flagged += s.flagged
         total.to_embed += s.to_embed
         total.stored_now += s.stored_now
         total.chunks += s.chunks
@@ -442,6 +483,11 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
             print(f"PDF not found: {s.workspace}/{name}")
         for name, reason in s.failed:
             print(f"failed: {s.workspace}/{name}: {reason}")
+        for name, counts in s.flagged:
+            print(
+                f"flagged (stored, but check it): {s.workspace}/{name}: {counts}, "
+                f"above the {100 * CLEANING_FLAG_SHARE:.2f}% limit"
+            )
     if result.stopped_because:
         print(
             f"STOPPED: {result.stopped_because}. Finished documents are stored; rerun to continue."

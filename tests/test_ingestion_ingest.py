@@ -7,9 +7,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 import src.ingestion.ingest as ingest_module
+import src.ingestion.parsers as parsers
 import src.ingestion.pdf_text as pdf_text
 from src.common.config import Settings
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
+from src.common.types import PageText, ParsedDocument
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
@@ -23,7 +25,6 @@ from src.ingestion.ingest import (
     storable_problem,
     store_document,
 )
-from src.ingestion.pdf_text import ExtractedPdf, PageText
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 from tests.test_ingestion_chunking import WordEncoder, words
 
@@ -126,7 +127,7 @@ def test_billed_tokens_and_estimates_are_recorded_separately(tmp_path, factory) 
 
 
 def test_the_same_document_name_can_be_stored_in_two_workspaces(tmp_path, factory) -> None:
-    first = make_doc(tmp_path, "same", [words(0, 5)], workspace="w1")
+    first = make_doc(tmp_path, "same", [words(0, 10)], workspace="w1")
     docs = [first, CorpusDocument("w2", "same", first.path)]
     run(docs, factory, FakeEmbedder())
     assert counts(factory) == (2, 2)
@@ -145,7 +146,7 @@ def test_a_dry_run_counts_everything_and_touches_nothing(tmp_path, factory) -> N
 
 
 def test_a_dry_run_needs_no_embedder(tmp_path, factory) -> None:
-    result = run([make_doc(tmp_path, "a", [words(0, 5)])], factory, None, dry_run=True)
+    result = run([make_doc(tmp_path, "a", [words(0, 10)])], factory, None, dry_run=True)
     assert result.ok
 
 
@@ -215,10 +216,11 @@ def test_a_missing_file_is_reported(tmp_path, factory) -> None:
     assert result.workspaces["ws"].missing == ["gone"] and not result.ok
 
 
-def test_a_pdf_without_text_is_not_stored(tmp_path, factory) -> None:
+def test_a_pdf_without_text_is_rejected_as_scanned(tmp_path, factory) -> None:
     blank = make_doc(tmp_path, "blank", ["", ""])
-    result = run([blank], factory, FakeEmbedder())
-    assert result.workspaces["ws"].failed == [("blank", "no extractable text")]
+    result = run([blank], factory, ForbiddenEmbedder())
+    [(name, reason)] = result.workspaces["ws"].failed
+    assert name == "blank" and reason.startswith("looks scanned: 2 of 2 pages have no text layer")
     assert counts(factory) == (0, 0) and not result.ok
 
 
@@ -323,7 +325,7 @@ def test_the_report_has_counts_and_names_but_never_page_text(
     print_result(result, dry_run=True, max_cost_usd=0.4)
     out = capsys.readouterr().out
     assert secret not in out
-    assert "failed: ws/blank: no extractable text" in out
+    assert "failed: ws/blank: looks scanned: 1 of 1 pages have no text layer" in out
     assert "PDF not found: ws/gone" in out and "TOTAL" in out and "cost cap: $0.40" in out
 
 
@@ -425,20 +427,26 @@ def test_storable_problem_names_what_the_database_would_refuse(text, problem) ->
     assert storable_problem(text) == problem
 
 
+# A character Postgres cannot take that cleaning leaves in place (a lone surrogate cannot be
+# encoded). NULs no longer reach this check: cleaning removes them first, after every parser.
+UNSTORABLE = "\ud800"
+UNSTORABLE_PAGE = f"some words {UNSTORABLE} and more words here"
+
+
 def patch_extraction(monkeypatch: pytest.MonkeyPatch, page_text: str) -> None:
-    """Make every PDF read as one page with this text (a real PDF cannot carry a NUL easily)."""
+    """Make every PDF read as one page with this text (a real PDF cannot carry it easily)."""
     monkeypatch.setattr(
-        ingest_module,
+        pdf_text,
         "extract_pdf",
-        lambda path: ExtractedPdf(pages=[PageText(page=1, text=page_text)], encrypted=False),
+        lambda path: ParsedDocument(pages=[PageText(page=1, text=page_text)], encrypted=False),
     )
 
 
-def test_a_chunk_with_a_nul_stops_the_document_before_any_money_is_spent(
+def test_an_unstorable_chunk_stops_the_document_before_any_money_is_spent(
     tmp_path, factory, monkeypatch
 ) -> None:
     doc = make_doc(tmp_path, "a", [words(0, 10)])
-    patch_extraction(monkeypatch, "some words \x00 more words")
+    patch_extraction(monkeypatch, UNSTORABLE_PAGE)
     result = run([doc], factory, ForbiddenEmbedder())  # an embedding request would raise
 
     summary = result.workspaces["ws"]
@@ -451,7 +459,7 @@ def test_a_dry_run_reports_documents_that_could_not_be_stored(
     tmp_path, factory, monkeypatch
 ) -> None:
     doc = make_doc(tmp_path, "a", [words(0, 10)])
-    patch_extraction(monkeypatch, "some \x00 words")
+    patch_extraction(monkeypatch, UNSTORABLE_PAGE)
     result = run([doc], factory, None, dry_run=True)
     assert "cannot be stored" in result.workspaces["ws"].failed[0][1]
     assert not result.ok
@@ -460,14 +468,14 @@ def test_a_dry_run_reports_documents_that_could_not_be_stored(
 def test_one_unstorable_document_does_not_stop_the_others(tmp_path, factory, monkeypatch) -> None:
     bad = make_doc(tmp_path, "bad", [words(0, 10)])
     good = make_doc(tmp_path, "good", [words(0, 10)])
-    real_extract = ingest_module.extract_pdf
+    real_extract = pdf_text.extract_pdf
 
     def extract(path):
         if path.name == "bad.pdf":
-            return ExtractedPdf(pages=[PageText(page=1, text="x \x00 y")], encrypted=False)
+            return ParsedDocument(pages=[PageText(page=1, text=UNSTORABLE_PAGE)], encrypted=False)
         return real_extract(path)
 
-    monkeypatch.setattr(ingest_module, "extract_pdf", extract)
+    monkeypatch.setattr(pdf_text, "extract_pdf", extract)
     result = run([bad, good], factory, FakeEmbedder())
     assert result.workspaces["ws"].stored_now == 1
     assert [name for name, _ in result.workspaces["ws"].failed] == ["bad"]
@@ -589,8 +597,77 @@ def test_the_same_document_used_to_be_refused_by_the_database(
 ) -> None:
     """Documents the cause: without the cleanup, the text reaches Postgres with its NULs."""
     monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
-    monkeypatch.setattr(pdf_text, "remove_nul_characters", lambda text: text)  # undo the fix
+    monkeypatch.setattr(parsers, "remove_nul_characters", lambda text: text)  # undo the fix
     doc = make_doc(tmp_path, "amex_like", [words(0, 5)])
     result = run([doc], factory, ForbiddenEmbedder())  # caught before any embedding is paid for
     assert "cannot be stored" in result.workspaces["ws"].failed[0][1]
     assert counts(factory) == (0, 0)
+
+
+# --- text counts, flags and the parser interface -------------------------------------------
+
+
+def test_the_text_counts_are_stored_with_the_document(tmp_path, factory, monkeypatch) -> None:
+    doc = make_doc(tmp_path, "amex_like", [words(0, 5)])
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
+    run([doc], factory, FakeEmbedder())
+
+    raw = NulReader(None).pages
+    parsed = sum(len(p.extract_text()) for p in raw)
+    with factory() as s:
+        stored = s.scalar(select(Document))
+    assert stored.characters_removed == 4  # the four NULs, no more
+    assert stored.characters_parsed == parsed
+    assert stored.pages_without_text == 1  # page 2 has 18 visible characters
+
+
+def test_a_flagged_document_is_stored_and_named_in_the_report(
+    tmp_path, factory, monkeypatch, capsys
+) -> None:
+    doc = make_doc(tmp_path, "amex_like", [words(0, 5)])
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)  # 4 NULs in 51 characters: flagged
+    result = run([doc], factory, FakeEmbedder())
+    summary = result.workspaces["ws"]
+    assert summary.stored_now == 1 and result.ok  # a flag is a warning, not a failure
+    assert [name for name, _ in summary.flagged] == ["amex_like"]
+
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "flagged (stored, but check it): ws/amex_like: cleaning removed 4 of" in out
+    assert "above the 0.01% limit" in out
+    assert "effec" not in out and "FORM" not in out  # counts only, never page text
+
+
+def test_a_clean_document_is_not_flagged(tmp_path, factory) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 30)])], factory, FakeEmbedder())
+    assert result.workspaces["ws"].flagged == []
+    with factory() as s:
+        stored = s.scalar(select(Document))
+    assert (stored.characters_removed, stored.pages_without_text) == (0, 0)
+
+
+def test_the_progress_line_mentions_pages_without_text(tmp_path, factory) -> None:
+    lines: list[str] = []
+    doc = make_doc(tmp_path, "a", [words(0, 30), "", words(30, 30)])
+    run([doc], factory, None, dry_run=True, progress=lines.append)
+    assert any(line.endswith("; 1 pages without text") for line in lines)
+
+
+class FakeParser:
+    """Any parser can be passed in. This one reads every file as two pages of numbered words."""
+
+    name = "fake-parser 0.1"
+
+    def parse(self, path):
+        pages = [PageText(page=1, text=words(0, 20)), PageText(page=2, text=words(20, 20))]
+        return ParsedDocument(pages=pages)
+
+
+def test_another_parser_can_be_used_and_its_name_is_stored(tmp_path, factory) -> None:
+    result = run([make_doc(tmp_path, "a", [""])], factory, FakeEmbedder(), parser=FakeParser())
+    assert result.ok
+    with factory() as s:
+        stored = s.scalar(select(Document))
+        chunk = s.scalar(select(Chunk))
+    assert stored.parser == "fake-parser 0.1" and stored.page_count == 2
+    assert chunk.pages == [1, 2] and chunk.token_count == 40

@@ -1,6 +1,25 @@
-"""Shared data types. Every pipeline, now and later, returns these."""
+"""Shared data types: what every parser returns, and what every pipeline returns."""
+
+from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
+
+
+@dataclass(frozen=True)
+class PageText:
+    """The text of one page, as a parser returned it."""
+
+    page: int  # 1-based position in the file
+    text: str
+    error: str | None = None  # type of the error if this page could not be read
+
+
+@dataclass(frozen=True)
+class ParsedDocument:
+    """Everything a parser read from one file, before any cleaning."""
+
+    pages: list[PageText]
+    encrypted: bool = False  # True if the file was encrypted (opened with the empty password)
 
 
 class RetrievedChunk(BaseModel):

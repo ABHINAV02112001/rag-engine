@@ -29,6 +29,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 EMBEDDING_DIMENSIONS = 1536
 
 
+# Removed characters are a part of the parsed ones; pages without text are a part of all pages.
+TEXT_COUNTS_RULE = (
+    "(characters_removed IS NULL OR "
+    "(characters_removed >= 0 AND characters_removed <= characters_parsed)) AND "
+    "(pages_without_text IS NULL OR "
+    "(pages_without_text >= 0 AND pages_without_text <= page_count))"
+)
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -45,12 +54,17 @@ class Document(Base):
     page_count: Mapped[int] = mapped_column(Integer)
     parser: Mapped[str] = mapped_column(Text)  # e.g. "pypdf 7.2.0"
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Text counts from src/ingestion/parsers.py. NULL for documents stored before they existed.
+    characters_parsed: Mapped[int | None] = mapped_column(Integer)  # before cleaning
+    characters_removed: Mapped[int | None] = mapped_column(Integer)  # by our cleaning
+    pages_without_text: Mapped[int | None] = mapped_column(Integer)
 
     __table_args__ = (
         UniqueConstraint("workspace_id", "name", name="uq_documents_workspace_name"),
         # Lets chunks point at (id, workspace_id) together, so the two can never disagree.
         UniqueConstraint("id", "workspace_id", name="uq_documents_id_workspace"),
         CheckConstraint("workspace_id <> ''", name="ck_documents_workspace_not_empty"),
+        CheckConstraint(TEXT_COUNTS_RULE, name="ck_documents_text_counts"),
     )
 
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 import src.ingestion.pdf_text as pdf_text
-from src.ingestion.pdf_text import ExtractionError, extract_pdf
+from src.ingestion.pdf_text import ExtractionError, PypdfParser, extract_pdf
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 
 PAGES = ["Hello page one", "", "Third page here"]
@@ -64,24 +64,26 @@ class FakeReader:
         self.pages = [SimpleNamespace(extract_text=lambda t=t: t) for t in page_texts]
 
 
-def test_nul_characters_are_removed_from_extracted_text(
+def test_the_parser_returns_the_text_exactly_as_read_nuls_included(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Cleaning is not the parser's job any more: it happens after every parser, and is counted."""
     texts = ["FORM 10-K\n\x00 ANNUAL RE", "tated effec\x00ve January", "clean page", ""]
     monkeypatch.setattr(pdf_text, "PdfReader", lambda path: FakeReader(texts))
     result = extract_pdf(tmp_path / "x.pdf")
-    assert [p.text for p in result.pages] == [
-        "FORM 10-K\n ANNUAL RE",
-        "tated effecve January",
-        "clean page",
-        "",
-    ]
-    assert all("\x00" not in p.text for p in result.pages)
+    assert [p.text for p in result.pages] == texts
+    assert [p.page for p in result.pages] == [1, 2, 3, 4]
     assert all(p.error is None for p in result.pages)
 
 
-def test_page_numbers_are_unchanged_by_the_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(pdf_text, "PdfReader", lambda path: FakeReader(["\x00", "a\x00", "b"]))
-    assert [p.page for p in extract_pdf(tmp_path / "x.pdf").pages] == [1, 2, 3]
+# --- the Parser interface ------------------------------------------------------------------
+
+
+def test_the_pypdf_parser_is_named_with_its_version() -> None:
+    name = PypdfParser.name
+    assert name.startswith("pypdf ") and name.split(" ")[1][0].isdigit()
+
+
+def test_the_pypdf_parser_returns_what_extract_pdf_returns(tmp_path: Path) -> None:
+    path = write_pdf(tmp_path / "a.pdf", PAGES)
+    assert PypdfParser().parse(path) == extract_pdf(path)

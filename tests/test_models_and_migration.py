@@ -177,3 +177,139 @@ def test_postgres_refuses_text_containing_a_nul_character(session: Session) -> N
     session.add(make_chunk(document, text="a word, then a NUL \x00 character"))
     with pytest.raises(DataError):
         session.flush()
+
+
+# --- migration 0002: text counts on documents, nothing else changes -------------------------
+
+NEW_COLUMNS = {"characters_parsed", "characters_removed", "pages_without_text"}
+# ctid is where Postgres keeps a row on disk: it changes if the row is rewritten.
+DOCUMENT_ROWS = (
+    "SELECT ctid::text, id, workspace_id, name, file_sha256, page_count, parser, created_at "
+    "FROM documents ORDER BY id"
+)
+CHUNK_ROWS = (
+    "SELECT ctid::text, id, workspace_id, document_id, chunk_index, text, token_count, pages, "
+    "embedding::text, embedding_model, created_at FROM chunks ORDER BY id"
+)
+
+
+def test_migration_0002_leaves_every_existing_row_and_vector_untouched_both_ways() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0001")
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join(f"{i / EMBEDDING_DIMENSIONS:.6f}" for i in range(1536)) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser) VALUES ('w1', 'doc', 'abc', 3, 'pypdf 7.2.0')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model) VALUES "
+                        "('w1', 1, 0, 'some text', 2, '{1,2}', :v, 'model-a'), "
+                        "('w1', 1, 1, 'more text', 2, '{3}', :v, 'model-a')"
+                    ),
+                    {"v": vector},
+                )
+
+            def snapshot():
+                with engine.connect() as conn:
+                    documents = [tuple(r) for r in conn.execute(text(DOCUMENT_ROWS))]
+                    chunks = [tuple(r) for r in conn.execute(text(CHUNK_ROWS))]
+                return documents, chunks
+
+            before = snapshot()
+            assert len(before[0]) == 1 and len(before[1]) == 2
+
+            command.upgrade(config, "0002")
+            assert snapshot() == before
+            with engine.connect() as conn:
+                added = conn.execute(
+                    text(
+                        "SELECT characters_parsed, characters_removed, pages_without_text "
+                        "FROM documents"
+                    )
+                ).one()
+            assert tuple(added) == (None, None, None)  # existing documents: not measured
+
+            command.downgrade(config, "0001")
+            assert snapshot() == before
+            columns = {c["name"] for c in inspect(engine).get_columns("documents")}
+            assert not NEW_COLUMNS & columns
+
+            command.upgrade(config, "0002")  # and forward again
+            assert snapshot() == before
+        finally:
+            engine.dispose()
+
+
+def test_migration_0002_does_not_touch_the_chunks_table_definition() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        engine = make_engine(url)
+        try:
+            command.upgrade(config, "0001")
+            chunks_before = inspect(engine).get_columns("chunks")
+            command.upgrade(config, "0002")
+            assert repr(inspect(engine).get_columns("chunks")) == repr(chunks_before)
+            assert NEW_COLUMNS <= {c["name"] for c in inspect(engine).get_columns("documents")}
+        finally:
+            engine.dispose()
+
+
+def test_removed_characters_cannot_exceed_parsed_ones(session: Session) -> None:
+    session.add(
+        Document(
+            workspace_id="w1",
+            name="d",
+            file_sha256="abc",
+            page_count=3,
+            parser="p",
+            characters_parsed=10,
+            characters_removed=11,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_pages_without_text_cannot_exceed_the_page_count(session: Session) -> None:
+    session.add(
+        Document(
+            workspace_id="w1",
+            name="d",
+            file_sha256="abc",
+            page_count=3,
+            parser="p",
+            pages_without_text=4,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_counts_within_the_rules_are_stored(session: Session) -> None:
+    session.add(
+        Document(
+            workspace_id="w1",
+            name="d",
+            file_sha256="abc",
+            page_count=3,
+            parser="p",
+            characters_parsed=10,
+            characters_removed=10,
+            pages_without_text=3,
+        )
+    )
+    session.commit()
+    stored = session.query(Document).one()
+    assert (stored.characters_parsed, stored.characters_removed, stored.pages_without_text) == (
+        10,
+        10,
+        3,
+    )
