@@ -5,9 +5,15 @@ description = "Upload-your-own-documents RAG engine with citations and abstentio
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+    "alembic>=1.20.1",
+    "cryptography>=50.0.2",
     "langchain-openai>=1.8.5",
+    "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
+    "pypdf>=7.2.0",
+    "sqlalchemy>=2.1.9",
+    "tiktoken>=0.14.0",
 ]
 
 [tool.uv]

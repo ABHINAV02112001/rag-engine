@@ -1,19 +1,40 @@
 """Database helpers. Run ``uv run python -m src.common.db`` to enable pgvector.
 
-The connection URL contains a password, so it is only read inside ``connect()`` and is
-never printed or logged. Error output shows the exception type only, not its message.
+The connection URL contains a password, so it is only read inside ``connect()`` and
+``database_url()`` and is never printed or logged. Error output shows the exception type only,
+not its message.
 """
 
 import sys
+from typing import Any
 
 import psycopg
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.orm import Session, sessionmaker
 
-from src.common.config import get_settings
+from src.common.config import Settings, get_settings
 
 
 def connect() -> psycopg.Connection:
     """Open a connection using DATABASE_URL from the settings."""
     return psycopg.connect(get_settings().database_url.get_secret_value())
+
+
+def database_url(settings: Settings | None = None) -> URL:
+    """The SQLAlchemy form of DATABASE_URL (psycopg driver). It holds the password: never print."""
+    settings = settings or get_settings()
+    return make_url(settings.database_url.get_secret_value()).set(drivername="postgresql+psycopg")
+
+
+def make_engine(url: str | URL | None = None, **kwargs: Any) -> Engine:
+    """An engine for the configured database, or for ``url`` if given. Connects only when used."""
+    return create_engine(url if url is not None else database_url(), **kwargs)
+
+
+def make_session_factory(engine: Engine) -> sessionmaker[Session]:
+    """Sessions that keep loaded values readable after a commit."""
+    return sessionmaker(engine, expire_on_commit=False)
 
 
 def enable_pgvector() -> str:
