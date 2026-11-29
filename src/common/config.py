@@ -28,6 +28,8 @@ class Settings(BaseSettings):
 
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"
+    # Leave empty for the US server. EU or self-hosted accounts set their own server address.
+    langsmith_endpoint: str | None = None
 
     # The eval judge: a small, cheap model that grades answers. Not used unless --judge is given.
     judge_model: str = "gpt-6-luna"
