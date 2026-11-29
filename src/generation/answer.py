@@ -10,6 +10,9 @@ from src.retrieval.vector import SearchHit
 
 ABSTAIN_REPLY = "I don't know."
 
+# Part of the answer cache key. Bump it whenever SYSTEM_PROMPT or build_prompt changes.
+ANSWER_PROMPT_VERSION = "v1"
+
 SYSTEM_PROMPT = (
     "You answer questions using only the context provided with the question. "
     f"If the context does not contain the answer, reply exactly: {ABSTAIN_REPLY} "

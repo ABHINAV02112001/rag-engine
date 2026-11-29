@@ -2,10 +2,15 @@
 
 Sends every question to a pipeline, scores the results and writes a score file to
 eval/results/ (git-ignored). The console shows only counts and scores. It never prints
-question or answer text.
+question, answer or passage text.
+
+Pipelines that cost money (``naive``) need ``--yes``, stop at ``--max-cost-usd``, and save their
+answers in a local cache, so a rerun of an unchanged setup is free. ``--dry-run`` estimates the
+cost first without generating any answer.
 """
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -14,6 +19,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from eval.answer_cache import AnswerCache, BudgetExceeded, CachedPipeline, corpus_fingerprint
 from eval.datasets import DATASET_FILES, EvalQuestion, load_datasets
 from eval.judge import (
     PROMPT_VERSION,
@@ -21,6 +30,7 @@ from eval.judge import (
     DryRunJudge,
     JudgeCache,
     JudgeError,
+    estimate_cost,
     make_openai_judge,
 )
 from eval.judge_base import Judge
@@ -32,12 +42,28 @@ from eval.metrics import (
     summarize_by,
 )
 from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongSwapPipeline
-from src.common.config import get_settings
+from src.common.config import Settings, get_settings
+from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Pipeline
+from src.common.models import Chunk
 from src.common.types import Answer
+from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT
+from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
+from src.generation.naive import NaivePipeline
+from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
+from src.ingestion.embedder import OpenAIEmbedder
 
 RESULTS_DIR = Path(__file__).parent / "results"
-PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap"]
+PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive"]
+# Each question set searches its own workspace of stored documents.
+WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}
+DEFAULT_MAX_COST_USD = 1.50
+DEFAULT_MAX_JUDGE_CALLS = 500
+# Answer lengths assumed for cost estimates. The model's replies are capped at 600 tokens.
+ANSWER_TOKENS_LOW = 20
+ANSWER_TOKENS_HIGH = 600
+# A correctness check sends the question, the reference and the answer: a few hundred tokens.
+CORRECTNESS_CHECK_TOKENS = 400
 
 
 def build_pipeline(name: str, questions: list[EvalQuestion]) -> Pipeline:
@@ -50,6 +76,25 @@ def build_pipeline(name: str, questions: list[EvalQuestion]) -> Pipeline:
     if name == "wrong-swap":
         return WrongSwapPipeline(questions)
     raise ValueError(f"unknown pipeline {name!r}; choose from {PIPELINES}")
+
+
+def select_questions(questions: list[EvalQuestion], limit: int | None) -> list[EvalQuestion]:
+    """At most ``limit`` questions per dataset, spread evenly through each one.
+
+    Taking the first N would test a single document (the first 15 golden questions all come from
+    one paper). Evenly spread picks cover every document and kind of question, and are the same
+    every time.
+    """
+    if limit is None:
+        return questions
+    by_dataset: dict[str, list[EvalQuestion]] = {}
+    for q in questions:
+        by_dataset.setdefault(q.dataset, []).append(q)
+    chosen: list[EvalQuestion] = []
+    for group in by_dataset.values():
+        n = len(group)
+        chosen.extend(group if limit >= n else [group[i * n // limit] for i in range(limit)])
+    return chosen
 
 
 def evaluate(
@@ -67,10 +112,15 @@ def evaluate(
         started = time.perf_counter()
         try:
             answer = pipeline.answer(q.question)
+        except BudgetExceeded:
+            raise  # stop the whole run: the answers finished so far are already saved
         except Exception as exc:  # record the type only, never the message
             error = type(exc).__name__
             answer = Answer(text="", abstained=False, chunks=[])
         latency = time.perf_counter() - started
+        remembered = getattr(pipeline, "last_latency_seconds", None)
+        if remembered is not None:  # a reused answer reports how long it originally took
+            latency = remembered
         cost = None
         if spent_before is not None:
             spent_after = pipeline.cost_so_far()  # type: ignore[attr-defined]
@@ -122,6 +172,160 @@ def evaluate(
     return results
 
 
+# --- the naive pipeline, with its cache and spending cap -------------------------------------
+
+
+class DryRunLLM:
+    """Stands in for the answer model during --dry-run: counts prompt tokens, sends nothing."""
+
+    def __init__(self, model: str, encoder: Encoder) -> None:
+        self.model = model
+        self._encoder = encoder
+        self.calls = 0
+        self.input_tokens = 0
+
+    def generate(self, system: str, user: str) -> LLMResult:
+        tokens = len(self._encoder.encode(system)) + len(self._encoder.encode(user))
+        self.calls += 1
+        self.input_tokens += tokens
+        return LLMResult(text=ABSTAIN_REPLY, input_tokens=tokens, output_tokens=0)
+
+
+def new_pipeline_info(settings: Settings, k: int) -> dict[str, Any]:
+    """What a naive run is made of, and (filled in as it runs) what it did and spent."""
+    return {
+        "answer_model": settings.answer_model,
+        "reasoning_effort": settings.answer_reasoning_effort,
+        "embedding_model": EMBEDDING_MODEL,
+        "k": k,
+        "prompt_version": ANSWER_PROMPT_VERSION,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "spent_this_run_usd": 0.0,
+        "reported_cost_usd": 0.0,
+    }
+
+
+def build_naive_pipeline(
+    *,
+    workspace: str,
+    settings: Settings,
+    sessions: sessionmaker[Session],
+    cache: AnswerCache,
+    k: int,
+    llm: LLM,
+    remaining_usd: float,
+    read_only: bool,
+) -> CachedPipeline:
+    """The naive pipeline for one workspace, wrapped in the answer cache."""
+    inner = NaivePipeline(
+        session_factory=sessions,
+        workspace_id=workspace,
+        embedder=OpenAIEmbedder(settings.openai_api_key),  # type: ignore[arg-type]  # checked by caller
+        llm=llm,
+        k=k,
+    )
+    key_parts = {
+        "pipeline": "naive",
+        "workspace": workspace,
+        "answer_model": settings.answer_model,
+        "reasoning_effort": settings.answer_reasoning_effort,
+        "embedding_model": EMBEDDING_MODEL,
+        "k": k,
+        "prompt_version": ANSWER_PROMPT_VERSION,
+        "system_prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16],
+    }
+    return CachedPipeline(
+        inner,
+        cache,
+        key_parts=key_parts,
+        fingerprint=corpus_fingerprint(sessions, workspace, EMBEDDING_MODEL),
+        session_factory=sessions,
+        workspace_id=workspace,
+        max_spend_usd=remaining_usd,
+        read_only=read_only,
+    )
+
+
+def run_naive(
+    questions: list[EvalQuestion],
+    *,
+    k: int,
+    settings: Settings,
+    sessions: sessionmaker[Session],
+    cache: AnswerCache,
+    max_cost_usd: float,
+    dry_llm: DryRunLLM | None,
+    judge: Judge | None,
+    info: dict[str, Any],
+) -> list[QuestionResult]:
+    """Run each dataset's questions through the naive pipeline for its own workspace."""
+    results: list[QuestionResult] = []
+    for dataset in dict.fromkeys(q.dataset for q in questions):
+        group = [q for q in questions if q.dataset == dataset]
+        pipeline = build_naive_pipeline(
+            workspace=WORKSPACES[dataset],
+            settings=settings,
+            sessions=sessions,
+            cache=cache,
+            k=k,
+            llm=dry_llm
+            or OpenAILLM(
+                settings.openai_api_key,  # type: ignore[arg-type]  # checked by caller
+                settings.answer_model,
+                settings.answer_reasoning_effort,
+            ),
+            remaining_usd=float("inf")
+            if dry_llm
+            else max(0.0, max_cost_usd - info["spent_this_run_usd"]),
+            read_only=dry_llm is not None,  # a dry run must not save its pretend answers
+        )
+        try:
+            results.extend(evaluate(pipeline, group, k, judge))
+        finally:  # keep the books right even when the run stops part-way
+            info["cache_hits"] += pipeline.cache_hits
+            info["cache_misses"] += pipeline.cache_misses
+            info["spent_this_run_usd"] += pipeline.spent_this_run
+            info["reported_cost_usd"] += pipeline.cost_so_far() or 0.0
+    return results
+
+
+def print_pipeline_dry_run(
+    info: dict[str, Any], dry: DryRunLLM, questions: list[EvalQuestion], judge_model: str
+) -> int:
+    """What a real run would cost. No answer was generated and no judge was called."""
+    answerable = sum(not q.is_unanswerable for q in questions)
+    model = dry.model
+    in_cost = llm_cost_usd(model, dry.input_tokens, 0)
+    low = llm_cost_usd(model, dry.input_tokens, dry.calls * ANSWER_TOKENS_LOW)
+    high = llm_cost_usd(model, dry.input_tokens, dry.calls * ANSWER_TOKENS_HIGH)
+    print(f"dry run for the naive pipeline ({model}, retrieval k={info['k']})")
+    print(f"questions: {len(questions)}   answers already cached (free): {info['cache_hits']}")
+    print(f"answers to generate: {dry.calls}   exact prompt tokens: {dry.input_tokens:,}")
+    if in_cost is None or low is None or high is None:
+        print("no price is known for this model, so the cost cannot be estimated")
+        return 0
+    embedding = max(0.0, info["spent_this_run_usd"] - in_cost)
+    print(f"  question embeddings (just paid for this estimate): about ${embedding:.5f}")
+    print(f"  generating the answers: ${low:.4f} to ${high:.4f}")
+
+    faith = estimate_cost(judge_model, dry.calls, dry.input_tokens)
+    correct = estimate_cost(judge_model, answerable, answerable * CORRECTNESS_CHECK_TOKENS)
+    if faith.low_usd is not None and correct.low_usd is not None:
+        print(
+            f"  judging with {judge_model} (if you add --judge): about "
+            f"${faith.low_usd + correct.low_usd:.4f} to ${faith.high_usd + correct.high_usd:.4f}"
+        )
+        low += faith.low_usd + correct.low_usd
+        high += faith.high_usd + correct.high_usd
+    print(f"estimated total: ${low:.4f} to ${high:.4f}   (rough: answer lengths are assumed)")
+    print("nothing was generated, nothing was judged, no score file was written")
+    return 0
+
+
+# --- the score file --------------------------------------------------------------------------
+
+
 def git_info() -> dict[str, Any]:
     """The current commit and whether the working tree has uncommitted changes."""
     try:
@@ -150,20 +354,26 @@ def build_report(
     k: int,
     judge_info: dict[str, Any] | None,
     started: datetime,
+    pipeline_info: dict[str, Any] | None = None,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Build the score file content. ``judge_info`` is None when the judge was off."""
     judge = (
         {"enabled": False, "model": None} if judge_info is None else {"enabled": True, **judge_info}
     )
+    run: dict[str, Any] = {
+        "started_at": started.isoformat(timespec="seconds"),
+        "pipeline": pipeline_name,
+        "datasets": datasets,
+        "k": k,
+        "limit_per_dataset": limit,
+        "judge": judge,
+        "git": git_info(),
+    }
+    if pipeline_info is not None:
+        run["pipeline_details"] = pipeline_info
     return {
-        "run": {
-            "started_at": started.isoformat(timespec="seconds"),
-            "pipeline": pipeline_name,
-            "datasets": datasets,
-            "k": k,
-            "judge": judge,
-            "git": git_info(),
-        },
+        "run": run,
         "summary": summarize(results),
         "by_dataset": summarize_by(results, lambda r: r.dataset),
         "by_type": summarize_by(results, lambda r: r.type),
@@ -180,9 +390,10 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
     """Print counts and scores only."""
     run, summary = report["run"], report["summary"]
     judge = run["judge"]["model"] if run["judge"]["enabled"] else "off"
+    limit = f"  limit={run['limit_per_dataset']}/dataset" if run.get("limit_per_dataset") else ""
     print(
         f"pipeline={run['pipeline']}  datasets={','.join(run['datasets'])}  "
-        f"k={run['k']}  judge={judge}"
+        f"k={run['k']}  judge={judge}{limit}"
     )
     print(
         f"questions: {summary['n_questions']} "
@@ -218,6 +429,13 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
             f"${summary['mean_cost_usd_per_question']:.4f} per question   "
             f"mean latency: {_fmt(summary['mean_latency_seconds'])}s"
         )
+    details = run.get("pipeline_details")
+    if details:
+        print(
+            f"answers: {details['cache_hits']} reused from the cache, "
+            f"{details['cache_misses']} generated now; "
+            f"spent this run: ${details['spent_this_run_usd']:.4f}"
+        )
     for name, group in report["by_dataset"].items():
         print(
             f"  {name}: n={group['n_questions']}  recall={_fmt(group['recall_at_k'])}  "
@@ -246,12 +464,55 @@ def print_dry_run(judge: DryRunJudge, max_calls: int) -> int:
     return 0
 
 
+def check_workspaces(sessions: sessionmaker[Session], datasets: list[str]) -> str | None:
+    """A message if the database is unreachable or a workspace has no documents, else None."""
+    try:
+        with sessions() as session:
+            session.execute(text("SELECT 1"))
+            for dataset in datasets:
+                stored = session.scalar(
+                    select(func.count())
+                    .select_from(Chunk)
+                    .where(Chunk.workspace_id == WORKSPACES[dataset])
+                )
+                if not stored:
+                    return (
+                        f"No documents are stored in workspace '{WORKSPACES[dataset]}'. "
+                        "Run python -m src.ingestion.ingest first."
+                    )
+    except Exception as exc:
+        return (
+            f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
+        )
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the evaluation harness.")
     parser.add_argument("--dataset", choices=[*DATASET_FILES, "all"], default="all")
     parser.add_argument("--pipeline", choices=PIPELINES, default="stub")
     parser.add_argument("-k", type=int, default=5, help="retrieval cutoff (default 5)")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="use only N questions per dataset, spread evenly through each one",
+    )
     parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR)
+    parser.add_argument(
+        "--yes", action="store_true", help="confirm that a paid pipeline may spend money"
+    )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=DEFAULT_MAX_COST_USD,
+        help=f"stop before spending more than this on answers (default {DEFAULT_MAX_COST_USD})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="estimate the cost of a paid pipeline without generating or judging anything",
+    )
     parser.add_argument(
         "--judge", action="store_true", help="grade answers with the LLM judge (costs money)"
     )
@@ -263,48 +524,110 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-judge-calls",
         type=int,
-        default=250,
-        help="stop if more than this many paid judge calls are needed (default 250)",
+        default=DEFAULT_MAX_JUDGE_CALLS,
+        help="stop if more than this many paid judge calls are needed "
+        f"(default {DEFAULT_MAX_JUDGE_CALLS})",
     )
     parser.add_argument("--judge-model", default=None, help="override JUDGE_MODEL from .env")
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("-k must be at least 1")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
     if args.max_judge_calls < 0:
         parser.error("--max-judge-calls cannot be negative")
+    if args.max_cost_usd <= 0:
+        parser.error("--max-cost-usd must be positive")
     if args.judge and args.judge_dry_run:
         parser.error("use either --judge or --judge-dry-run, not both")
+    paid = args.pipeline == "naive"
+    if args.dry_run and not paid:
+        parser.error("--dry-run is for the paid naive pipeline; use --judge-dry-run for the judge")
+    if args.dry_run and (args.judge or args.judge_dry_run):
+        parser.error("--dry-run already estimates the judging; do not combine it with judge flags")
 
     datasets = list(DATASET_FILES) if args.dataset == "all" else [args.dataset]
-    questions = load_datasets(datasets)
-    pipeline = build_pipeline(args.pipeline, questions)
+    questions = select_questions(load_datasets(datasets), args.limit)
 
-    # The judge is off unless asked for. A plain run never reads .env or contacts OpenAI.
+    if paid and not args.dry_run and not args.yes:
+        print(
+            "This would spend money on answers. Run with --dry-run first to see the estimate, "
+            "then add --yes to go ahead."
+        )
+        return 2
+
+    # Nothing paid or judged is touched unless asked for. A plain run never reads .env.
+    settings = get_settings() if (paid or args.judge or args.judge_dry_run) else None
+    sessions: sessionmaker[Session] | None = None
+    if paid:
+        assert settings is not None
+        if settings.openai_api_key is None:
+            print("OPENAI_API_KEY is not set in .env")
+            return 2
+        sessions = make_session_factory(make_engine())
+        problem = check_workspaces(sessions, list(dict.fromkeys(q.dataset for q in questions)))
+        if problem:
+            print(problem)
+            return 2
+
     judge: Judge | None = None
     judge_info: dict[str, Any] | None = None
+    judge_model = ""
+    if settings is not None and (args.judge or args.judge_dry_run or args.dry_run):
+        judge_model = args.judge_model or settings.judge_model
     if args.judge or args.judge_dry_run:
-        settings = get_settings()
-        model = args.judge_model or settings.judge_model
+        assert settings is not None
         effort = settings.judge_reasoning_effort
         cache = JudgeCache(args.out_dir / "judge_cache.jsonl")
         if args.judge_dry_run:
-            judge = DryRunJudge(model, cache, effort)
+            judge = DryRunJudge(judge_model, cache, effort)
         else:
             try:
-                inner = make_openai_judge(model, effort, settings.openai_api_key)
+                inner = make_openai_judge(judge_model, effort, settings.openai_api_key)
             except JudgeError as exc:
                 print(f"judge error: {exc}")
                 return 2
             judge = CachedJudge(inner, cache, args.max_judge_calls, effort)
 
     started = datetime.now(UTC)
+    info: dict[str, Any] = {}
+    dry_llm: DryRunLLM | None = None
+    pipeline_name = args.pipeline
     try:
-        results = evaluate(pipeline, questions, args.k, judge)
+        if paid:
+            assert settings is not None and sessions is not None
+            info = new_pipeline_info(settings, args.k)
+            if args.dry_run:
+                dry_llm = DryRunLLM(settings.answer_model, TiktokenEncoder())
+            results = run_naive(
+                questions,
+                k=args.k,
+                settings=settings,
+                sessions=sessions,
+                cache=AnswerCache(args.out_dir / "answer_cache.jsonl"),
+                max_cost_usd=args.max_cost_usd,
+                dry_llm=dry_llm,
+                judge=judge,
+                info=info,
+            )
+        else:
+            pipeline = build_pipeline(args.pipeline, questions)
+            pipeline_name = pipeline.name
+            results = evaluate(pipeline, questions, args.k, judge)
+    except BudgetExceeded:
+        print(
+            f"stopped: the next answer would pass the --max-cost-usd cap of "
+            f"${args.max_cost_usd:.2f} (spent this run: ${info['spent_this_run_usd']:.4f})"
+        )
+        print("no score file was written; finished answers are saved, so a rerun continues")
+        return 2
     except JudgeError as exc:
         print(f"judge error: {exc}")
         print("no score file was written")
         return 2
 
+    if dry_llm is not None:
+        return print_pipeline_dry_run(info, dry_llm, questions, judge_model)
     if isinstance(judge, DryRunJudge):
         return print_dry_run(judge, args.max_judge_calls)
 
@@ -318,16 +641,18 @@ def main(argv: list[str] | None = None) -> int:
         }
     report = build_report(
         results,
-        pipeline_name=pipeline.name,
+        pipeline_name=pipeline_name,
         datasets=datasets,
         k=args.k,
         judge_info=judge_info,
         started=started,
+        pipeline_info=info or None,
+        limit=args.limit,
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%dT%H%M%SZ")
-    out_path = args.out_dir / f"{stamp}_{'+'.join(datasets)}_{pipeline.name}.json"
+    out_path = args.out_dir / f"{stamp}_{'+'.join(datasets)}_{pipeline_name}.json"
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print_summary(report, out_path)
     return 0

@@ -1,14 +1,28 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from pydantic import SecretStr
+from sqlalchemy import delete
 
+import eval.run as run_module
 from eval.datasets import load_datasets
+from eval.judge import LLMJudge
 from eval.judge_base import JudgeVerdict
 from eval.metrics import summarize
-from eval.run import evaluate, main
+from eval.run import evaluate, main, select_questions
 from eval.stub import OraclePipeline, StubPipeline
+from src.common.config import Settings
+from src.common.models import Chunk
 from src.common.types import Answer, RetrievedChunk
+from src.generation.llm import LLMResult
+from src.ingestion.chunking import EMBEDDING_MODEL
+from src.ingestion.embedder import EmbeddingResult
+from tests.test_eval_judge import FakeInvoke
+from tests.test_ingestion_chunking import WordEncoder
+from tests.test_retrieval_vector import blend, unit
+from tests.test_retrieval_vector import store as store_chunks
 
 
 @pytest.fixture(scope="module")
@@ -208,6 +222,264 @@ def test_passage_text_never_reaches_the_saved_results(questions) -> None:
     saved = json.dumps([r.model_dump() for r in results])
     assert "passage 1" not in saved and "passage 2" not in saved
     assert '"chunk_id": 1' in saved  # the id is kept, so an answer can be reloaded later
+
+
+# --- --limit: a small, evenly spread sample --------------------------------------------------
+
+
+def test_limit_spreads_questions_evenly_through_each_dataset(questions) -> None:
+    chosen = select_questions(questions, 10)
+    golden = [q for q in chosen if q.dataset == "golden"]
+    finance = [q for q in chosen if q.dataset == "financebench"]
+    assert (len(golden), len(finance)) == (10, 10)
+    # "The first 10" would be one paper. An even spread reaches every document.
+    assert {q.document for q in golden} == {
+        "fed-mpr-2026-07",
+        "lost-in-the-middle",
+        "nist-ai-rmf-1-0",
+    }
+    assert any(q.is_unanswerable for q in golden)
+    assert select_questions(questions, 10) == chosen  # the same sample every time
+
+
+def test_limit_keeps_the_order_and_handles_the_edges(questions) -> None:
+    assert select_questions(questions, None) is questions
+    assert select_questions(questions, 1000) == questions  # more than exist: everything
+    assert [q.id for q in select_questions(questions, 1)] == ["paper-01", "fb-03029"]
+    positions = [questions.index(q) for q in select_questions(questions, 5)]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize("flag", [["--limit", "0"], ["--limit", "-1"], ["--max-cost-usd", "0"]])
+def test_bad_limits_and_caps_are_rejected(tmp_path: Path, flag: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        main([*flag, "--out-dir", str(tmp_path)])
+
+
+def test_limit_works_with_the_free_pipelines_too(tmp_path: Path) -> None:
+    assert main(["--pipeline", "oracle", "--limit", "3", "--out-dir", str(tmp_path)]) == 0
+    report = json.loads(next(tmp_path.glob("*_oracle.json")).read_text(encoding="utf-8"))
+    assert report["summary"]["n_questions"] == 6 and report["run"]["limit_per_dataset"] == 3
+
+
+# --- the naive pipeline, through the command --------------------------------------------------
+
+PASSAGE_A = "PASSAGE-A secret filing text"
+PASSAGE_B = "PASSAGE-B secret filing text"
+
+
+class FakeEmbedder:
+    model = EMBEDDING_MODEL
+    built = 0
+
+    def __init__(self, key) -> None:
+        FakeEmbedder.built += 1
+
+    def embed_batch(self, texts) -> EmbeddingResult:
+        return EmbeddingResult(vectors=[unit(0) for _ in texts], billed_tokens=12)
+
+
+class FakeAnswerLLM:
+    instances = 0
+    calls = 0
+
+    def __init__(self, key, model, effort) -> None:
+        FakeAnswerLLM.instances += 1
+        self.model = model
+
+    def generate(self, system: str, user: str) -> LLMResult:
+        FakeAnswerLLM.calls += 1
+        # A different answer each time, so the judge sees four distinct answers to check.
+        return LLMResult(
+            text=f"The answer is {FakeAnswerLLM.calls}.", input_tokens=4000, output_tokens=20
+        )
+
+
+@pytest.fixture
+def naive(monkeypatch: pytest.MonkeyPatch, engine, session):
+    """The command wired to the throwaway database and fake models: nothing real is touched."""
+    FakeEmbedder.built = FakeAnswerLLM.instances = FakeAnswerLLM.calls = 0
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    monkeypatch.setattr(run_module, "make_engine", lambda: engine)
+    monkeypatch.setattr(run_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(run_module, "OpenAIEmbedder", FakeEmbedder)
+    monkeypatch.setattr(run_module, "OpenAILLM", FakeAnswerLLM)
+    monkeypatch.setattr(run_module, "TiktokenEncoder", WordEncoder)
+    for workspace in ("eval-golden", "eval-financebench"):
+        store_chunks(
+            session,
+            workspace=workspace,
+            document="docX",
+            model=EMBEDDING_MODEL,
+            chunks=[(unit(0), [1], PASSAGE_A), (blend(0, 1, 0.8), [2], PASSAGE_B)],
+        )
+    return SimpleNamespace(monkeypatch=monkeypatch, session=session)
+
+
+def naive_args(tmp_path: Path, *extra: str) -> list[str]:
+    return ["--pipeline", "naive", "--limit", "2", "--out-dir", str(tmp_path), *extra]
+
+
+def newest_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob("*_naive.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def test_a_paid_run_is_refused_without_yes_and_builds_nothing(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path)) == 2
+    assert "--yes" in capsys.readouterr().out
+    assert FakeEmbedder.built == 0 and FakeAnswerLLM.instances == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_naive_run_scores_the_pipeline_and_reports_what_it_spent(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path, "--yes")) == 0
+    out = capsys.readouterr().out
+    report = newest_report(tmp_path)
+
+    assert report["run"]["pipeline"] == "naive" and report["run"]["limit_per_dataset"] == 2
+    details = report["run"]["pipeline_details"]
+    assert (details["cache_hits"], details["cache_misses"]) == (0, 4)
+    assert details["spent_this_run_usd"] == pytest.approx(4 * 0.0041, rel=0.01)
+    assert details["answer_model"] == "gpt-6.1-terra" and details["k"] == 5
+    assert len(report["results"]) == 4 and FakeAnswerLLM.calls == 4
+    assert all(r["cost_usd"] > 0 and r["latency_seconds"] is not None for r in report["results"])
+    assert "0 reused from the cache, 4 generated now" in out and "pipeline cost:" in out
+    assert (tmp_path / "answer_cache.jsonl").exists()
+
+
+def test_each_dataset_searches_its_own_workspace(naive, tmp_path) -> None:
+    # Only the golden workspace holds a chunk of "docGolden"; only financebench holds "docFin".
+    naive.session.execute(delete(Chunk))
+    naive.session.commit()
+    store_chunks(
+        naive.session,
+        workspace="eval-golden",
+        document="docGolden",
+        model=EMBEDDING_MODEL,
+        chunks=[(unit(0), [1], "golden passage")],
+    )
+    store_chunks(
+        naive.session,
+        workspace="eval-financebench",
+        document="docFin",
+        model=EMBEDDING_MODEL,
+        chunks=[(unit(0), [1], "finance passage")],
+    )
+    assert main(naive_args(tmp_path, "--yes")) == 0
+    for result in newest_report(tmp_path)["results"]:
+        expected = "docGolden" if result["dataset"] == "golden" else "docFin"
+        assert {c["document"] for c in result["retrieved"]} == {expected}
+
+
+def test_a_second_run_costs_nothing_and_reports_the_same_costs(naive, tmp_path, capsys) -> None:
+    args = naive_args(tmp_path, "--yes")
+    assert main(args) == 0
+    first = newest_report(tmp_path)
+    capsys.readouterr()
+
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    second = newest_report(tmp_path)
+    assert FakeAnswerLLM.calls == 4  # no new model calls
+    details = second["run"]["pipeline_details"]
+    assert (details["cache_hits"], details["cache_misses"], details["spent_this_run_usd"]) == (
+        4,
+        0,
+        0.0,
+    )
+    assert second["summary"]["total_cost_usd"] == pytest.approx(first["summary"]["total_cost_usd"])
+    assert "4 reused from the cache, 0 generated now" in out
+
+
+def test_the_judge_checks_faithfulness_against_the_stored_passages(naive, tmp_path) -> None:
+    invoke = FakeInvoke()
+    naive.monkeypatch.setattr(
+        run_module, "make_openai_judge", lambda model, effort, key: LLMJudge(model, invoke)
+    )
+    assert main(naive_args(tmp_path, "--yes", "--judge")) == 0
+    report = newest_report(tmp_path)
+    assert report["summary"]["n_faithfulness_checks"] == 4
+    assert report["summary"]["faithfulness_rate"] == 1.0  # the fake judge says "supported"
+    asked = [user for _, user in invoke.prompts if "<passage" in user]
+    assert len(asked) == 4 and all(PASSAGE_A in user for user in asked)
+
+
+def test_saved_files_and_the_console_never_contain_passage_or_question_text(
+    naive, tmp_path, capsys
+) -> None:
+    naive.monkeypatch.setattr(
+        run_module, "make_openai_judge", lambda model, effort, key: LLMJudge(model, FakeInvoke())
+    )
+    assert main(naive_args(tmp_path, "--yes", "--judge")) == 0
+    printed = capsys.readouterr().out
+    saved = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("*.json*"))
+    asked = select_questions(load_datasets(["golden", "financebench"]), 2)
+    for text in (PASSAGE_A, PASSAGE_B):
+        assert text not in printed and text not in saved
+    for q in asked:
+        assert q.question not in printed and q.question not in saved
+
+
+def test_the_cap_stops_a_run_and_a_rerun_finishes_it(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path, "--yes", "--max-cost-usd", "0.005")) == 2
+    out = capsys.readouterr().out
+    assert "stopped" in out and "no score file was written" in out
+    assert list(tmp_path.glob("*_naive.json")) == []
+    assert FakeAnswerLLM.calls == 2  # the golden questions finished; financebench was refused
+
+    assert main(naive_args(tmp_path, "--yes", "--max-cost-usd", "1")) == 0
+    assert FakeAnswerLLM.calls == 4  # only the two missing answers were paid for
+    details = newest_report(tmp_path)["run"]["pipeline_details"]
+    assert (details["cache_hits"], details["cache_misses"]) == (2, 2)
+
+
+def test_an_empty_workspace_is_reported_before_anything_is_spent(naive, tmp_path, capsys) -> None:
+    naive.session.execute(delete(Chunk).where(Chunk.workspace_id == "eval-financebench"))
+    naive.session.commit()
+    assert main(naive_args(tmp_path, "--yes")) == 2
+    assert "No documents are stored in workspace 'eval-financebench'" in capsys.readouterr().out
+    assert FakeAnswerLLM.calls == 0
+
+
+def test_a_missing_openai_key_is_reported(naive, tmp_path, capsys) -> None:
+    no_key = Settings(_env_file=None, openai_api_key=None)
+    naive.monkeypatch.setattr(run_module, "get_settings", lambda: no_key)
+    assert main(naive_args(tmp_path, "--yes")) == 2
+    assert "OPENAI_API_KEY" in capsys.readouterr().out
+
+
+# --- the dry run ------------------------------------------------------------------------------
+
+
+def test_a_dry_run_estimates_the_cost_and_generates_nothing(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path, "--dry-run")) == 0
+    out = capsys.readouterr().out
+    assert "dry run for the naive pipeline" in out and "answers to generate: 4" in out
+    assert "estimated total: $" in out and "no score file was written" in out
+    assert FakeAnswerLLM.instances == 0 and FakeAnswerLLM.calls == 0
+    assert list(tmp_path.iterdir()) == []  # no score file, and no pretend answers saved
+
+
+def test_a_dry_run_finds_answers_that_are_already_saved(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path, "--yes")) == 0
+    capsys.readouterr()
+    assert main(naive_args(tmp_path, "--dry-run")) == 0
+    out = capsys.readouterr().out
+    assert "answers already cached (free): 4" in out and "answers to generate: 0" in out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--pipeline", "stub"],
+        ["--pipeline", "naive", "--judge"],
+        ["--pipeline", "naive", "--judge-dry-run"],
+    ],
+)
+def test_the_dry_run_flag_is_only_for_the_paid_pipeline_on_its_own(tmp_path, extra) -> None:
+    with pytest.raises(SystemExit):
+        main([*extra, "--dry-run", "--out-dir", str(tmp_path)])
 
 
 def test_command_can_run_on_one_dataset(tmp_path: Path) -> None:
