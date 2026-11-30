@@ -187,3 +187,46 @@ Docling's headings and whole tables only matter with a chunker that uses them, a
 3. MRR, the table questions on their own, speed and memory do not decide it. They are reported next to the verdict.
 
 The test is run once. Chunker settings are not tuned on its results.
+
+## Result of the structure-aware test
+
+Run once, on 2026-11-30, with the code of commit `ddd73bd`. Docling's saved parses, cut by `chunk_structured`, against pypdf and Docling with fixed chunks, on the same 81 answerable questions. All three arms were searched with the same question vectors. The chunker was not changed after seeing any result, and small sections are not merged.
+
+recall@5:
+
+| arm | All (81) | Golden (39) | FinanceBench (42) | Table questions (30) | Text questions (51) |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks | 0.815 | 1.000 | 0.643 | 0.667 | 0.902 |
+| Docling, fixed chunks | 0.778 | 0.949 | 0.619 | 0.700 | 0.824 |
+| Docling, structure-aware chunks | 0.724 | 0.979 | 0.488 | 0.633 | 0.778 |
+
+MRR:
+
+| arm | All (81) | Golden (39) | FinanceBench (42) | Table questions (30) | Text questions (51) |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks | 0.588 | 0.753 | 0.435 | 0.515 | 0.631 |
+| Docling, fixed chunks | 0.610 | 0.784 | 0.449 | 0.615 | 0.608 |
+| Docling, structure-aware chunks | 0.598 | 0.861 | 0.353 | 0.501 | 0.654 |
+
+Questions with at least one gold page in the top 5:
+
+| arm | All (81) | Golden (39) | FinanceBench (42) | Table questions (30) | Text questions (51) |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks | 66 of 81 | 39 of 39 | 27 of 42 | 20 of 30 | 46 of 51 |
+| Docling, fixed chunks | 63 of 81 | 37 of 39 | 26 of 42 | 21 of 30 | 42 of 51 |
+| Docling, structure-aware chunks | 60 of 81 | 39 of 39 | 21 of 42 | 19 of 30 | 41 of 51 |
+
+Question by question, how often the first arm found more of the gold pages than the second:
+
+| pair (A vs B) | A better | B better | same |
+| --- | --- | --- | --- |
+| structure-aware Docling vs pypdf | 1 | 10 | 70 |
+| structure-aware Docling vs docling | 4 | 10 | 67 |
+
+**Decision rule applied, as written above:** overall recall@5 -9.1 points against pypdf (needs at least +5): no; golden recall@5 -2.1 points (needs at least 0): no. VERDICT: "no gain, dropped": pypdf is kept for now.
+
+What was cut: 2,797 chunks from 15 documents (762,626 tokens; fixed chunks of the same documents are 1,084), 704 of them under 100 tokens, 607 tables (69 over the limit and cut between rows, 0 single rows cut by tokens), and 0 characters of the pages' text missing from the chunks.
+
+Spend: $0.0153 of embeddings (cap $0.15).
+
+What the test does and does not show: it measures this chunker as built (a new chunk at every heading, tables kept whole, no merging of small sections), once, on 15 documents and 81 questions. It does not measure other ways of cutting Docling's text.

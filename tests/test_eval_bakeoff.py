@@ -1351,3 +1351,92 @@ def test_the_report_ends_with_exactly_one_newline_and_has_no_trailing_spaces() -
     text = render_report(fake_results())
     assert text.endswith("\n") and not text.endswith("\n\n")
     assert all(line == line.rstrip() for line in text.splitlines())
+
+
+# --- the result of the structure-aware test in the report -----------------------------------------
+
+
+def fake_structure_test() -> dict:
+    from eval.bakeoff import adoption_verdict, summarize_rows
+
+    def arm(recall, golden_recall):
+        rows = [
+            row("g1", "golden", True, golden_recall, golden_recall),
+            row("g2", "golden", False, golden_recall, golden_recall),
+            row("f1", "financebench", True, recall, recall),
+            row("f2", "financebench", False, recall, recall),
+        ]
+        return {"retrieval": summarize_rows(rows), "rows": rows}
+
+    arms = {"pypdf": arm(0.8, 1.0), "docling": arm(0.7, 0.9), "docling-structure": arm(0.6, 0.9)}
+    return {
+        "created": "2026-11-30T12:00:00+00:00",
+        "code": {"commit": "abc1234", "uncommitted_changes": False},
+        "questions": {"answerable": 4, "table": 2},
+        "arms": arms,
+        "verdict": adoption_verdict(
+            arms["docling-structure"]["retrieval"], arms["pypdf"]["retrieval"]
+        ),
+        "paired": {
+            "docling-structure vs pypdf": {"a_better": 0, "b_better": 3, "same": 1},
+            "docling-structure vs docling": {"a_better": 1, "b_better": 2, "same": 1},
+        },  # fmt: skip
+        "chunks": {
+            "documents": 15,
+            "chunks": 2797,
+            "tokens": 762626,
+            "small": 704,
+            "tables": 607,
+            "tables_split": 69,
+            "rows_split": 0,
+            "missing_characters": 0,
+        },  # fmt: skip
+        "spent_usd": 0.01529312,
+        "max_cost_usd": 0.15,
+    }
+
+
+def test_the_report_shows_the_structure_test_with_the_verdict_exactly_as_the_rule_gives_it() -> (
+    None
+):
+    from eval.bakeoff import adoption_verdict, format_verdict, render_report
+
+    results = fake_results()
+    results["structure_test"] = fake_structure_test()
+    text = render_report(results)
+    assert "## Result of the structure-aware test" in text
+    assert "| Docling, structure-aware chunks | 0.750 | 0.900 | 0.600 |" in text  # recall@5 row
+    assert "| pypdf, fixed chunks | 1.000 | 1.000 |" not in text  # not mixed up with another arm
+    verdict = fake_structure_test()["verdict"]
+    assert verdict["adopt"] is False
+    assert format_verdict(verdict) in text
+    assert 'VERDICT: "no gain, dropped": pypdf is kept for now.' in text
+    assert "| structure-aware Docling vs pypdf | 0 | 3 | 1 |" in text
+    assert (
+        "2,797 chunks from 15 documents (762,626 tokens" in text and "704 of them under 100" in text
+    )
+    assert "Spend: $0.0153 of embeddings (cap $0.15)" in text
+    assert text.index("Next test and its decision rule") < text.index(
+        "Result of the structure-aware"
+    )
+    assert adoption_verdict is not None
+
+
+def test_the_report_has_no_structure_result_before_the_test_was_run() -> None:
+    from eval.bakeoff import render_report
+
+    assert "Result of the structure-aware test" not in render_report(fake_results())
+
+
+def test_the_saved_structure_result_is_added_to_the_written_report(tmp_path, monkeypatch) -> None:
+    import json
+
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps(fake_results()), encoding="utf-8")
+    structure = tmp_path / "structure.json"
+    structure.write_text(json.dumps(fake_structure_test()), encoding="utf-8")
+    monkeypatch.setattr(bakeoff, "RESULTS_FILE", results)
+    monkeypatch.setattr(bakeoff, "STRUCTURE_FILE", structure)
+    out = tmp_path / "bakeoff.md"
+    assert main(["report", "--out", str(out)]) == 0
+    assert "Result of the structure-aware test" in out.read_text(encoding="utf-8")

@@ -1610,6 +1610,82 @@ def timing_rows(results: dict) -> list[list[str]]:
     return rows
 
 
+STRUCTURE_ARMS = (
+    ("pypdf", "pypdf, fixed chunks"),
+    ("docling", "Docling, fixed chunks"),
+    (STRUCTURE_PARSER, "Docling, structure-aware chunks"),
+)
+
+
+def structure_result_section(results: dict) -> list[str]:
+    """The result of the structure-aware test and the verdict of the rule, once it has been run."""
+    test = results.get("structure_test")
+    if not test:
+        return []
+    groups = [
+        ("All", "all"),
+        ("Golden", "golden"),
+        ("FinanceBench", "financebench"),
+        ("Table questions", "table"),
+        ("Text questions", "text"),
+    ]
+    first = test["arms"]["pypdf"]["retrieval"]
+    header = [f"{label} ({first[key]['n']})" for label, key in groups]
+
+    def table(metric: str) -> str:
+        rows = [
+            [label] + [_n(test["arms"][name]["retrieval"][key][metric]) for _, key in groups]
+            for name, label in STRUCTURE_ARMS
+        ]
+        return _table(["arm"] + header, rows)
+
+    hits = [
+        [label]
+        + [
+            f"{test['arms'][name]['retrieval'][key]['hits']} of "
+            f"{test['arms'][name]['retrieval'][key]['n']}"
+            for _, key in groups
+        ]
+        for name, label in STRUCTURE_ARMS
+    ]
+    paired = [
+        [pair.replace(STRUCTURE_PARSER, "structure-aware Docling"), str(c["a_better"]),
+         str(c["b_better"]), str(c["same"])]
+        for pair, c in test["paired"].items()
+    ]  # fmt: skip
+    chunks = test["chunks"]
+    code = test["code"]
+    return [
+        "## Result of the structure-aware test\n",
+        f"Run once, on {test['created'][:10]}, with the code of commit `{code['commit']}`"
+        + (" plus uncommitted changes" if code["uncommitted_changes"] else "")
+        + f". Docling's saved parses, cut by `chunk_structured`, against pypdf and Docling with "
+        f"fixed chunks, on the same {test['questions']['answerable']} answerable questions. All "
+        "three arms were searched with the same question vectors. The chunker was not changed "
+        "after seeing any result, and small sections are not merged.\n",
+        "recall@5:\n",
+        table("recall") + "\n",
+        "MRR:\n",
+        table("mrr") + "\n",
+        "Questions with at least one gold page in the top 5:\n",
+        _table(["arm"] + header, hits) + "\n",
+        "Question by question, how often the first arm found more of the gold pages than the "
+        "second:\n",
+        _table(["pair (A vs B)", "A better", "B better", "same"], paired) + "\n",
+        f"**Decision rule applied, as written above:** {format_verdict(test['verdict'])}\n",
+        f"What was cut: {chunks['chunks']:,} chunks from {chunks['documents']} documents "
+        f"({chunks['tokens']:,} tokens; fixed chunks of the same documents are 1,084), "
+        f"{chunks['small']} of them under {SMALL_CHUNK_TOKENS} tokens, {chunks['tables']} tables "
+        f"({chunks['tables_split']} over the limit and cut between rows, {chunks['rows_split']} "
+        f"single rows cut by tokens), and {chunks['missing_characters']} characters of the pages' "
+        "text missing from the chunks.\n",
+        f"Spend: ${test['spent_usd']:.4f} of embeddings (cap ${test['max_cost_usd']:.2f}).\n",
+        "What the test does and does not show: it measures this chunker as built (a new chunk at "
+        "every heading, tables kept whole, no merging of small sections), once, on 15 documents "
+        "and 81 questions. It does not measure other ways of cutting Docling's text.\n",
+    ]
+
+
 def render_report(results: dict) -> str:
     """The text of eval/bakeoff.md, from a saved run. Facts only: the choice is made elsewhere."""
     parsers = results["parsers"]
@@ -1932,6 +2008,8 @@ def render_report(results: dict) -> str:
         add(f"- {line}")
     for line in decision_rule_section(results):
         add(line)
+    for line in structure_result_section(results):
+        add(line)
     return "\n".join(out).rstrip("\n") + "\n"  # exactly one newline at the end
 
 
@@ -1941,6 +2019,8 @@ def run_report(out_path: Path) -> int:
     except (OSError, ValueError):
         print(f"no results yet: run `run` first ({RESULTS_FILE})")
         return 2
+    if STRUCTURE_FILE.exists():
+        results["structure_test"] = json.loads(STRUCTURE_FILE.read_text(encoding="utf-8"))
     out_path.write_text(render_report(results), encoding="utf-8")
     print(f"wrote {out_path}")
     return 0
