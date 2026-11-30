@@ -2,7 +2,8 @@
 
 One row per change. Every row uses the same 197 questions and the same judge, so the only
 thing that differs between rows is the change named in the first column. The exceptions say so:
-rows 2 and 3 were tested on a smaller set and then dropped (see "Rows 2 and 3" below).
+rows 2, 3 and 4 were tested on a smaller set and then dropped (see "Rows 2 and 3" and "Row 4"
+below).
 
 ## Summary
 
@@ -11,7 +12,7 @@ rows 2 and 3 were tested on a smaller set and then dropped (see "Rows 2 and 3" b
 | 1. Naive baseline | Fixed chunks, vector search, one LLM call | 0.503 | 0.331 | 0.487 | 0.647 | 1.000 (8 of 8) | 0.370 | 1.41 s | $0.0043 |
 | 2. Parser change | Docling instead of pypdf, same fixed chunks. **No gain, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 3. Structure-aware chunks | Chunks split on headings, tables kept whole, on Docling's text. **Worse, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
-| 4. Parent/child chunks | Search small pieces of each page, read the whole page. **Pilot designed, not yet run** (design and decision rule below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| 4. Parent/child chunks | Search small pieces of each page, read the whole page. **No gain, dropped**: pilot on 15 documents and 81 questions, not the 197 (design, rule and result below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 
 How to read the columns:
 
@@ -168,7 +169,9 @@ Later rows are compared with row 1 on the full 197 questions.
 
 ## Row 4: parent/child chunks (pilot design and decision rule, fixed before the pilot)
 
-**Status: designed, not yet run. Nothing in this section is changed after the pilot is run.**
+**Status: the pilot was run once; the result is at the end of this section. The design and the
+rule were committed before the run and are unchanged: only this line and the result were added
+after it.**
 
 **The change.** Search small pieces, read whole pages. Every page of a PDF (pypdf's text) is a
 *parent*. It is cut into *children* of about 250 tokens. Only the children are embedded and
@@ -233,3 +236,54 @@ $0.014, against a cap of $0.15, after a free dry run (`uv run python -m eval.par
 it passes, the full run needs a schema change (a `parents` table and `chunks.parent_id`, as a
 reversible migration), embedding the children of all 87 documents (about 10 million tokens, about
 $0.20), and the 197-question answer and judge run (about $0.9 to $1.0): roughly $1.2 in total.
+
+### Result of the pilot
+
+Run once on 2026-11-30, with the 15 documents and 81 answerable questions of
+[`bakeoff.md`](bakeoff.md), and both arms searched with the same question vectors. The design and
+the rule above are exactly as committed (`e505cc1`). The code that runs the pilot was written
+after that commit and adds nothing to the design.
+
+recall@5:
+
+| arm | All (81) | Golden (39) | FinanceBench (42) | Table questions (30) | Text questions (51) |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks | 0.815 | 1.000 | 0.643 | 0.667 | 0.902 |
+| Parent/child (parent = page) | 0.728 | 0.987 | 0.488 | 0.667 | 0.765 |
+
+MRR:
+
+| arm | All (81) | Golden (39) | FinanceBench (42) | Table questions (30) | Text questions (51) |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks | 0.588 | 0.753 | 0.435 | 0.515 | 0.631 |
+| Parent/child (parent = page) | 0.533 | 0.756 | 0.325 | 0.486 | 0.560 |
+
+Questions with at least one gold page among the results: 66 of 81 for fixed chunks and 60 of 81
+for parent/child (golden 39 of 39 for both, FinanceBench 27 against 21 of 42, table questions 20
+against 20 of 30, text questions 46 against 40 of 51).
+
+**The rule applied, as written above:** recall@5 over all questions 0.728 (needs at least 0.865):
+no; golden recall@5 0.987 (needs at least 0.974): yes. VERDICT: "no gain, dropped": pypdf with
+fixed chunks is kept.
+
+Question by question, parent/child found more of the gold pages on 1 question, fixed chunks on
+9, and the two were the same on 71. The nine where parent/child lost: `nist-03` (1.00 to 0.50),
+`fb-01912` (1.00 to 0.50), and seven questions that fell from 1.00 to 0.00: `fb-01981`,
+`fb-01902`, `fb-00724`, and `fb-00601`, `fb-00603`, `fb-00605`, `fb-00606`. Four of the nine are
+on one 9-page document (`ULTABEAUTY_2023Q4_EARNINGS`). The one win is `fb-00476` (0.00 to 1.00).
+
+Tokens handed to the model per question:
+
+| arm | mean | 95th percentile | largest |
+| --- | --- | --- | --- |
+| pypdf, fixed chunks | 3,976 | 4,000 | 4,002 |
+| Parent/child (parent = page) | 3,734 | 5,048 | 5,553 |
+
+Every question found 5 distinct pages, and the largest context stayed well under the 7,500-token
+cap. Spend: $0.0142 of embeddings (cap $0.15).
+
+What the pilot does and does not show. It tested one design: 250-token children, the page as the
+parent, the 25 closest children, 5 pages. It does not measure other piece sizes or a parent of
+two or three pages. It also changed two things at once: the unit that is read (a page instead of
+a chunk), and the overlap (fixed chunks overlap by 100 tokens, children do not). Both rows count
+pages in the same way, but a fixed chunk can cover two pages and a parent covers one.

@@ -201,7 +201,91 @@ def test_the_dry_run_is_free_and_prints_counts_context_sizes_cost_and_the_rule(
     assert "plenty of ordinary words" not in out  # counts only, never page text
 
 
-def test_the_module_cannot_spend_money() -> None:
-    """The paid pilot is not built: nothing here can embed, store or read the API key."""
-    for name in ("OpenAIEmbedder", "get_settings", "ingest", "store_document", "embed_texts"):
-        assert not hasattr(parent_child, name)
+def test_the_dry_run_never_touches_the_key_or_the_embedder(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    path = write_pdf(tmp_path / "one.pdf", ["one page with plenty of ordinary words in it"])
+    docs = [CorpusDocument("ws", "one", path)]
+    monkeypatch.setattr(parent_child, "load_corpus", lambda *a, **k: docs)
+    monkeypatch.setattr(parent_child, "BAKEOFF_DOCUMENTS", ["one"])
+    monkeypatch.setattr(parent_child, "load_datasets", lambda names: [])
+    monkeypatch.setattr(parent_child, "get_settings", lambda: pytest.fail("no key in a dry run"))
+    monkeypatch.setattr(parent_child, "OpenAIEmbedder", lambda key: pytest.fail("no embedding"))
+    monkeypatch.setattr(parent_child, "ingest", lambda *a, **k: pytest.fail("nothing is stored"))
+    assert main(["--cache-dir", str(tmp_path / "cache")]) == 0
+    assert "DRY RUN" in capsys.readouterr().out
+
+
+# --- the paid pilot: its safeguards and its small pure parts --------------------------------------
+
+
+def test_the_paid_pilot_needs_a_key_and_runs_only_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(parent_child, "get_settings", lambda: SimpleNamespace(openai_api_key=None))
+    assert main(["--yes"]) == 2
+    assert "OPENAI_API_KEY" in capsys.readouterr().out
+
+    done = tmp_path / "parent_child.json"
+    done.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(parent_child, "PILOT_FILE", done)
+    monkeypatch.setattr(
+        parent_child, "get_settings", lambda: SimpleNamespace(openai_api_key=SecretStr("sk-x"))
+    )
+    assert main(["--yes"]) == 2
+    out = capsys.readouterr().out
+    assert "already been run" in out and "--rerun" in out
+
+
+def test_a_bad_cost_cap_is_refused() -> None:
+    with pytest.raises(SystemExit):
+        main(["--yes", "--max-cost-usd", "0"])
+
+
+def test_the_default_cost_cap_is_fifteen_cents() -> None:
+    assert parent_child.DEFAULT_MAX_COST_USD == 0.15
+
+
+def test_the_95th_percentile_uses_the_nearest_rank() -> None:
+    from eval.parent_child import percentile
+
+    values = list(range(1, 101))  # 1 to 100
+    assert percentile(values, 0.95) == 95
+    assert percentile([5, 1, 3], 0.95) == 5  # unsorted input, the largest of three
+    assert percentile([7], 0.95) == 7 and percentile([], 0.95) == 0.0
+
+
+def test_context_stats_give_mean_95th_percentile_and_largest() -> None:
+    from eval.parent_child import context_stats
+
+    stats = context_stats([1000] * 19 + [3000])
+    assert stats == {"questions": 20, "mean": 1100.0, "p95": 1000, "largest": 3000}
+    assert context_stats([])["questions"] == 0
+
+
+def test_differences_list_only_questions_where_the_arms_disagree_and_who_won() -> None:
+    from eval.parent_child import differences
+
+    def row(id, recall):
+        return {"id": id, "document": "D", "dataset": "golden", "table": False, "recall": recall}
+
+    parent = [row("a", 1.0), row("b", 0.5), row("c", 0.0), row("d", 1.0)]
+    fixed = [row("a", 1.0), row("b", 1.0), row("c", 0.5), row("d", 0.0)]
+    result = differences(parent, fixed)
+    assert [(d["id"], d["winner"]) for d in result] == [
+        ("b", "fixed"), ("c", "fixed"), ("d", "parent/child")]  # fmt: skip
+    assert result[2]["fixed_recall"] == 0.0 and result[2]["parent_child_recall"] == 1.0
+
+
+def test_the_pilot_uses_the_children_chunker_in_its_own_workspaces() -> None:
+    import inspect
+
+    from eval.bakeoff import workspace_name
+
+    source = inspect.getsource(parent_child.run_pilot)
+    assert "chunker=chunk_children" in source
+    assert workspace_name(parent_child.PILOT_LABEL, "golden") == "bakeoff-pypdf-children-golden"

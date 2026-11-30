@@ -8,8 +8,9 @@ naive question-answering pipeline (fixed chunks, vector search, one LLM call, "I
 when unsure), and it has been scored on 197 questions. Every later change is judged against
 those numbers, one change at a time, and a change that does not help is dropped and written
 up. So far in Phase 2: three PDF parsers were compared and pypdf was kept, and structure-aware
-chunks were tried and dropped (see [`eval/bakeoff.md`](eval/bakeoff.md)). The ablation table
-(one row per change) is in [`eval/ablation.md`](eval/ablation.md).
+chunks and parent/child chunks were tried and dropped (see [`eval/bakeoff.md`](eval/bakeoff.md)
+and [`eval/ablation.md`](eval/ablation.md)). The ablation table (one row per change) is in
+[`eval/ablation.md`](eval/ablation.md).
 
 The work goes in phases, each one ending with measured rows in the ablation table: 0, the
 evaluation harness; 1, the naive baseline; 2, real ingestion (parsing and chunking); 3, better
@@ -38,7 +39,7 @@ several sections are mostly missed (15.8% correct).
 Faithfulness is low, and the judge has not yet been compared with a person's labels, so read
 it as a first estimate. The setup, costs and caveats are in `eval/ablation.md`.
 
-### Phase 2: three parsers, and structure-aware chunks (15 documents, 81 questions)
+### Phase 2: three parsers, structure-aware chunks, parent/child chunks (15 documents, 81 questions)
 
 Retrieval only (no answer model, no judge), on 15 of the documents. These numbers compare with
 each other only: they are **not** comparable with the 0.503 above, because here a question
@@ -49,8 +50,11 @@ searches 12 filings, not 84. With 81 questions, gaps under about 5 points are wi
 | pypdf, fixed chunks | 0.815 | 1.000 | 0.643 | 0.05 | kept |
 | Docling, fixed chunks | 0.778 | 0.949 | 0.619 | 4.46 | no gain, dropped |
 | Docling, structure-aware chunks | 0.724 | 0.979 | 0.488 | 4.46 | worse, dropped |
+| pypdf, parent/child (search 250-token pieces, read the page) | 0.728 | 0.987 | 0.488 | 0.05 | no gain, dropped |
 
 PyMuPDF4LLM scored 0.778 and did not match the right page for 7 of 90 evidence items. The
+parent/child test ran once under a rule written and committed before it (`eval/ablation.md`,
+row 4): fixed chunks found more of the right pages on 9 questions, parent/child on 1. The
 parsers, the page-number checks, the timings (all taken while other programs used some of the
 CPU, so they are upper bounds) and the decision rule that was written before the
 structure-aware test are in [`eval/bakeoff.md`](eval/bakeoff.md).
@@ -190,9 +194,11 @@ What was tried, what was measured, and what was dropped. The numbers are in
 - **Parent/child chunks: tested with the page as the parent.** The first idea tied the parent to
   a document's sections, which needed Docling's structure. Without Docling the parent is the PDF
   page and the children are small pieces of it: the search runs over the pieces and the model
-  reads the whole page. It is first tried on the 15 documents, with the decision rule written
-  down and committed before the test (`eval/ablation.md`, row 4). Only if it passes is it tried
-  on all 197 questions.
+  reads the whole page. It was tried on the 15 documents, with the decision rule written down
+  and committed before the test (`eval/ablation.md`, row 4), and dropped: recall@5 0.728
+  against 0.815 for fixed chunks, with fixed chunks finding more of the right pages on 9
+  questions and parent/child on 1. Only one design was tried (250-token pieces, the page as the
+  parent), so other piece sizes and bigger parents remain untested.
 - **How these decisions are made.** Each change is scored against the last kept row, on the same
   questions. Where a result could be argued either way, the rule for accepting it is written
   down before the test is run. A change that does not help is dropped and recorded, not hidden.
