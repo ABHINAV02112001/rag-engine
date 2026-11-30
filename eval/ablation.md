@@ -1,13 +1,17 @@
 # Ablation table
 
 One row per change. Every row uses the same 197 questions and the same judge, so the only
-thing that differs between rows is the change named in the first column.
+thing that differs between rows is the change named in the first column. The exceptions say so:
+rows 2 and 3 were tested on a smaller set and then dropped (see "Rows 2 and 3" below).
 
 ## Summary
 
 | Row | Change | recall@5 | MRR | Correct | Faithfulness | Abstains on unanswerable | Wrongly abstains | Latency / question | Cost / question |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1. Naive baseline | Fixed chunks, vector search, one LLM call | 0.503 | 0.331 | 0.487 | 0.647 | 1.000 (8 of 8) | 0.370 | 1.41 s | $0.0043 |
+| 2. Parser change | Docling instead of pypdf, same fixed chunks. **No gain, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| 3. Structure-aware chunks | Chunks split on headings, tables kept whole, on Docling's text. **Worse, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| 4. Parent/child chunks | Search small pieces of each page, read the whole page. **Pilot designed, not yet run** (design and decision rule below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 
 How to read the columns:
 
@@ -117,3 +121,115 @@ uv run python -m eval.run --pipeline naive --yes --judge    # about $0.85 to $1.
 The source documents must be downloaded and stored first (see `eval/sources.md`). Embedding
 the filings is a one-time cost of about $0.23 (11,294,185 tokens at $0.02 per million), on top
 of the $0.85 to $1.00 for the run.
+
+## Rows 2 and 3: the parser and structure-aware chunks (15 documents)
+
+These two rows were measured on a smaller test than the others, and for retrieval only. The
+test uses 15 documents (3 from the golden set and 12 FinanceBench filings, 972 pages) and the 81
+answerable questions that fall on them, out of the 197. There is no answer model and no judge,
+so correctness and faithfulness were not measured. The scores are comparable with each other
+only. They are **not** comparable with row 1: a question here searches 12 filings, not 84, which
+is an easier search. Everything below, with the per-parser timings and the page-number checks,
+is in [`bakeoff.md`](bakeoff.md).
+
+| Arm (all searched with the same question vectors) | recall@5, all (81) | Golden (39) | FinanceBench (42) | MRR, all | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| pypdf, fixed chunks (the kept baseline) | 0.815 | 1.000 | 0.643 | 0.588 | kept |
+| Row 2: Docling instead of pypdf, same fixed chunks | 0.778 | 0.949 | 0.619 | 0.610 | no gain, dropped |
+| Row 3: structure-aware chunks on Docling's text | 0.724 | 0.979 | 0.488 | 0.598 | worse, dropped |
+
+How each row was judged:
+
+- **Row 2 (parser change): no gain, dropped.** Docling's recall@5 is 3.7 points below pypdf's,
+  which is within the noise of 81 questions (pypdf found more of the gold pages on 6 questions,
+  Docling on 3, and the other 72 were the same). It was also about 90 times slower (4.46 seconds
+  a page against 0.05) and needed about 2.5 GB of memory with batching. A full parse of the 87
+  documents would take roughly 15 hours. PyMuPDF4LLM, the third parser, scored the same recall@5
+  as Docling (0.778), did not match the right page for 7 of 90 evidence items in the
+  page-number check (for 5 of them the evidence text was not found at all), and is
+  AGPL-licensed, so it was not adopted either.
+- **Row 3 (structure-aware chunks): worse, dropped.** Against the row above it (Docling with
+  fixed chunks) recall@5 fell 5.4 points (4 questions better, 10 worse). Against pypdf it fell
+  9.1 points (1 question better, 10 worse). The rule was written and committed before the test:
+  adopt Docling only if recall@5 over all 81 questions is at least 5 points above pypdf's and
+  the golden set is not lower. Both conditions failed, so the verdict is "no gain, dropped".
+- **What row 3 does not show.** It was run once, as built: a new chunk at every heading, tables
+  kept whole, small sections not merged (704 of 2,797 chunks are under 100 tokens), and it was
+  tested only on Docling's text, because pypdf's plain text has no headings or tables to split
+  on. It does not measure other ways of cutting Docling's text. The chunker stays in the code
+  for Markdown, HTML and DOCX files, where the structure is explicit.
+
+Cost: $0.0507 of embeddings for the parser comparison and $0.0153 for the structure-aware test.
+Parse time per page, recorded for the Phase 2 exit criterion: pypdf 0.05 seconds (0.01 to 0.16
+by document), PyMuPDF4LLM 0.36, Docling 4.46 (every Docling timing was taken while other
+programs used some of the CPU, so it is an upper bound; see `bakeoff.md`).
+
+Later rows are compared with row 1 on the full 197 questions.
+
+## Row 4: parent/child chunks (pilot design and decision rule, fixed before the pilot)
+
+**Status: designed, not yet run. Nothing in this section is changed after the pilot is run.**
+
+**The change.** Search small pieces, read whole pages. Every page of a PDF (pypdf's text) is a
+*parent*. It is cut into *children* of about 250 tokens. Only the children are embedded and
+searched. Once the best children are found, the model would read the pages they belong to, not
+the pieces. Everything else is as in row 1: the same embedding model, vector search and one
+answer call. The pilot tests retrieval only.
+
+**How the children are cut.** Consecutive windows of 250 tokens inside one page. A child never
+crosses a page and there is no overlap. If the last window of a page is under 50 tokens, it is
+joined to the one before it (so a child has at most 299 tokens). A page under 250 tokens is one
+child. A page with no text gives none. On the 15 pilot documents this gives 3,110 children
+(706,330 tokens), against 1,014 fixed chunks (806,178 tokens: the fixed chunks overlap by 100).
+
+**How the best 5 distinct pages are chosen.**
+
+1. The question is embedded and the **25 closest children** are taken from the question's
+   workspace (vector search, cosine distance). Golden questions search the golden documents
+   and FinanceBench questions search the 12 filings, as in the bake-off.
+2. The children are walked from the closest. The first time a (document, page) appears, that
+   page becomes the next parent. Any later child of the same page is dropped, not counted
+   again. The walk stops at **5 parents**.
+3. If the 25 children cover fewer than 5 pages, fewer parents are used. The list is never
+   padded.
+4. A parent's rank (1 to 5) is the position of its best child among the distinct pages.
+
+**Tokens handed to the model.** A parent is the text of its page, capped at **1,500 tokens**: a
+longer page is cut to a window of whole children around its best child, so the matching text
+stays in. With at most 5 parents, a question gets at most **7,500 tokens**. Today's 5 fixed
+chunks are at most 4,000. On the 15 documents a page averages 730 tokens (90th percentile 1,114,
+largest 2,415, and 2 of 967 pages are over the cap), so a typical question would get about
+3,650 tokens, a little less than today's 3,975. The pilot reports the real context size of every
+question.
+
+**How recall@5 and MRR are counted on pages.** With the same functions as every other row
+(`eval/metrics.py`). Each parent is one retrieved item with exactly one page.
+
+- recall@5 is the share of the question's gold pages that are among the 5 parents' pages,
+  averaged over the questions. Parents from another document never count.
+- MRR is 1 divided by the rank (1 to 5) of the first parent whose page is a gold page, or 0 if
+  none is, averaged over the questions.
+- A fixed chunk can cover two pages and a parent covers one, so the two kinds of row are not
+  counted over identical things. The pilot reports both, and the rule below uses recall@5.
+
+**The pilot's test set.** The 15 documents and the 81 answerable questions of
+[`bakeoff.md`](bakeoff.md), searched with the same question vectors as the pypdf fixed-chunk arm.
+That arm is re-scored in the same run (0.815 over all questions and 1.000 on the golden set in
+the bake-off), so the comparison is paired.
+
+**The decision rule, written before the pilot is run:**
+
+1. Proceed to the full 197-question run only if **both** hold: (a) recall@5 over all 81
+   questions is **at least 0.865** (5 points above pypdf's 0.815), and (b) recall@5 on the
+   golden set is **at least 0.974** (at most one lost page: 38 of 39 single-page questions).
+2. Otherwise row 4 is recorded as **"no gain, dropped"** and pypdf with fixed chunks is kept.
+3. MRR, the FinanceBench and table-versus-text splits, the context size and the cost do not
+   decide it. They are reported next to the verdict.
+4. The pilot is run once. The numbers 250, 25, 5 and 1,500 are not tuned after seeing its
+   results. Passing only allows the full run, which needs its own approval.
+
+**Cost.** The pilot embeds about 706,000 tokens of children and 2,000 of questions: about
+$0.014, against a cap of $0.15, after a free dry run (`uv run python -m eval.parent_child`). If
+it passes, the full run needs a schema change (a `parents` table and `chunks.parent_id`, as a
+reversible migration), embedding the children of all 87 documents (about 10 million tokens, about
+$0.20), and the 197-question answer and judge run (about $0.9 to $1.0): roughly $1.2 in total.

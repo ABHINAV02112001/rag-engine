@@ -305,3 +305,54 @@ def test_fixed_chunks_have_no_section_and_structured_chunks_can_be_swapped_in() 
     assert fixed[0].section == ()
     chunker: Chunker = chunk_pages  # the same call shape: (pages, encoder)
     assert chunker([(1, words(0, 5))], WordEncoder())[0].pages == (1,)
+
+
+# --- children: small pieces of a page ----------------------------------------------------------
+
+
+def children(pages, size=250, min_last=50):
+    from src.ingestion.chunking import chunk_children
+
+    return chunk_children(pages, WordEncoder(), size, min_last)
+
+
+def test_a_page_is_cut_into_windows_of_the_child_size() -> None:
+    chunks = children([(4, words(0, 600))])
+    assert [c.token_count for c in chunks] == [250, 250, 100]
+    assert [c.text for c in chunks] == [words(0, 250), words(250, 250), words(500, 100)]
+    assert all(c.pages == (4,) for c in chunks)  # a child has exactly one page
+
+
+def test_a_last_window_under_the_minimum_is_joined_to_the_one_before() -> None:
+    chunks = children([(1, words(0, 520))])  # 250, 250 and a last window of 20
+    assert [c.token_count for c in chunks] == [250, 270]
+    assert children([(1, words(0, 549))])[-1].token_count == 299  # the longest a child can be
+    assert [c.token_count for c in children([(1, words(0, 550))])] == [250, 250, 50]  # 50 stays
+
+
+def test_a_page_shorter_than_a_child_is_one_child_even_if_very_short() -> None:
+    assert [c.token_count for c in children([(1, words(0, 120))])] == [120]
+    assert [c.token_count for c in children([(1, words(0, 3))])] == [3]
+
+
+def test_children_never_cross_a_page_and_have_no_overlap() -> None:
+    chunks = children([(1, words(0, 300)), (2, words(300, 300))])
+    assert [(c.pages, c.token_count) for c in chunks] == [
+        ((1,), 250), ((1,), 50), ((2,), 250), ((2,), 50)]  # fmt: skip
+    assert chunks[1].text == words(250, 50) and chunks[2].text == words(300, 250)
+
+
+def test_pages_without_text_give_no_children_and_numbers_come_from_the_input() -> None:
+    chunks = children([(3, ""), (9, words(0, 40)), (12, "   \n ")])
+    assert [(c.index, c.pages) for c in chunks] == [(0, (9,))]
+
+
+def test_every_word_of_a_page_is_in_exactly_one_child() -> None:
+    chunks = children([(1, words(0, 777)), (2, words(777, 130))])
+    assert " ".join(c.text for c in chunks) == words(0, 907)
+    assert [c.index for c in chunks] == list(range(len(chunks)))
+
+
+def test_a_child_size_below_one_is_refused() -> None:
+    with pytest.raises(ValueError):
+        children([(1, "x")], size=0)

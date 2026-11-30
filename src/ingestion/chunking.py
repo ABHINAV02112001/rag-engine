@@ -7,6 +7,8 @@ Two ways to cut:
   * ``chunk_structured`` (Phase 2): cuts along the structure of Markdown text, such as Docling's.
     A heading starts a new chunk, a table is kept whole, and every chunk records the path of
     headings it sits under. See its docstring for the rules.
+  * ``chunk_children`` (Phase 2, parent/child): small pieces of a page, for searching. The page
+    is their parent: it is what a model would read once a piece has been found.
 """
 
 import re
@@ -19,6 +21,8 @@ import tiktoken
 EMBEDDING_MODEL = "text-embedding-3-small"
 CHUNK_TOKENS = 800
 OVERLAP_TOKENS = 100
+CHILD_TOKENS = 250  # the size of a child piece of a page
+CHILD_MIN_LAST_TOKENS = 50  # a shorter piece at the end of a page is joined to the one before
 
 
 class Encoder(Protocol):
@@ -375,3 +379,40 @@ def chunk_structured(
 # Anything that cuts pages into chunks can be handed to the ingest command in place of the
 # fixed-size chunker: it takes (page number, text) pairs and a tokenizer.
 Chunker = Callable[[Sequence[tuple[int, str]], Encoder], list[Chunk]]
+
+
+def chunk_children(
+    pages: Sequence[tuple[int, str]],
+    encoder: Encoder,
+    size: int = CHILD_TOKENS,
+    min_last: int = CHILD_MIN_LAST_TOKENS,
+) -> list[Chunk]:
+    """Cut every page into children: consecutive windows of ``size`` tokens.
+
+    A child never crosses a page, so its page is exactly one page and the page is its parent.
+    There is no overlap. A page shorter than ``size`` is one child. If the last window of a page
+    is shorter than ``min_last`` tokens it is joined to the window before it (so a child can have
+    up to ``size + min_last - 1`` tokens). Pages with no text give no children.
+    """
+    if size < 1:
+        raise ValueError("size must be at least 1")
+    chunks: list[Chunk] = []
+    for page, text in pages:
+        if not text.strip():
+            continue
+        ids = encoder.encode(text)
+        windows = [ids[start : start + size] for start in range(0, len(ids), size)]
+        if len(windows) > 1 and len(windows[-1]) < min_last:
+            short_last = windows.pop()
+            windows[-1] = windows[-1] + short_last
+        for window in windows:
+            piece = encoder.decode(window)
+            chunks.append(
+                Chunk(
+                    index=len(chunks),
+                    text=piece,
+                    token_count=len(encoder.encode(piece)),
+                    pages=(page,),
+                )
+            )
+    return chunks
