@@ -33,6 +33,7 @@ from src.common.models import Chunk, Document
 from src.ingestion.cache import file_sha256
 from src.ingestion.chunking import (
     EMBEDDING_MODEL,
+    Chunker,
     Encoder,
     TiktokenEncoder,
     chunk_pages,
@@ -99,7 +100,10 @@ def storable_problem(text: str) -> str | None:
 
 
 def prepare_document(
-    doc: CorpusDocument, encoder: Encoder, parser: Parser | None = None
+    doc: CorpusDocument,
+    encoder: Encoder,
+    parser: Parser | None = None,
+    chunker: Chunker | None = None,
 ) -> PreparedDocument:
     """Read, check and chunk one PDF. Problems are returned in ``error``, not raised."""
     parser = parser or PypdfParser()
@@ -117,7 +121,8 @@ def prepare_document(
         return prepared
     prepared.report = read.report
     prepared.page_count = read.report.page_count
-    prepared.chunks = chunk_pages([(p.page, p.text) for p in read.pages], encoder)
+    cut = chunker or chunk_pages  # fixed-size chunks unless another way of cutting is given
+    prepared.chunks = cut([(p.page, p.text) for p in read.pages], encoder)
     if not prepared.chunks:
         prepared.error = "no extractable text"
     else:
@@ -133,11 +138,13 @@ def prepare_document(
 _worker_encoder: TiktokenEncoder | None = None
 
 
-def _prepare_in_worker(doc: CorpusDocument, parser: Parser) -> PreparedDocument:
+def _prepare_in_worker(
+    doc: CorpusDocument, parser: Parser, chunker: Chunker | None
+) -> PreparedDocument:
     global _worker_encoder
     if _worker_encoder is None:
         _worker_encoder = TiktokenEncoder()
-    return prepare_document(doc, _worker_encoder, parser)
+    return prepare_document(doc, _worker_encoder, parser, chunker)
 
 
 def prepared_documents(
@@ -146,17 +153,18 @@ def prepared_documents(
     workers: int,
     encoder: Encoder | None,
     parser: Parser | None = None,
+    chunker: Chunker | None = None,
 ) -> Iterator[PreparedDocument]:
     """Prepare documents one after another, or several at once in worker processes."""
     parser = parser or PypdfParser()
     if encoder is not None or workers <= 1:
         enc = encoder or TiktokenEncoder()
         for doc in docs:
-            yield prepare_document(doc, enc, parser)
+            yield prepare_document(doc, enc, parser, chunker)
         return
     pool = ProcessPoolExecutor(max_workers=workers)
     try:
-        futures = [pool.submit(_prepare_in_worker, doc, parser) for doc in docs]
+        futures = [pool.submit(_prepare_in_worker, doc, parser, chunker) for doc in docs]
         for future in as_completed(futures):
             yield future.result()
     finally:
@@ -290,6 +298,7 @@ def ingest(
     workers: int = 1,
     encoder: Encoder | None = None,
     parser: Parser | None = None,
+    chunker: Chunker | None = None,
     max_cost_usd: float = DEFAULT_MAX_COST_USD,
     limit_docs: int | None = None,
     model: str = EMBEDDING_MODEL,
@@ -331,7 +340,10 @@ def ingest(
             summary.wasted_tokens += tokens
 
     for done, prepared in enumerate(
-        prepared_documents(pending, workers=workers, encoder=encoder, parser=parser), start=1
+        prepared_documents(
+            pending, workers=workers, encoder=encoder, parser=parser, chunker=chunker
+        ),
+        start=1,
     ):
         summary = summaries[prepared.workspace]
         if prepared.error:

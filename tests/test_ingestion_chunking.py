@@ -132,3 +132,176 @@ def test_real_chunks_stay_close_to_800_tokens(real_encoder: TiktokenEncoder) -> 
     assert len(chunks) > 1
     assert all(c.token_count <= 802 for c in chunks)  # decoding can shift a boundary slightly
     assert chunks[0].token_count >= 798
+
+
+# --- structure-aware chunks ------------------------------------------------------------------
+
+
+def structured(pages, cap=800):
+    from src.ingestion.chunking import chunk_structured
+
+    return chunk_structured(pages, WordEncoder(), cap)
+
+
+def table(rows: int, columns: int = 3, start: int = 0) -> str:
+    """A Markdown table with a header row and numbered cells: one token per word."""
+    header = "| " + " | ".join(f"col{c}" for c in range(columns)) + " |"
+    separator = "| " + " | ".join("---" for _ in range(columns)) + " |"
+    body = [
+        "| " + " | ".join(f"r{start + r}c{c}" for c in range(columns)) + " |" for r in range(rows)
+    ]
+    return "\n".join([header, separator, *body])
+
+
+def test_a_heading_starts_a_new_chunk_and_the_chunk_records_its_section() -> None:
+    chunks = structured([(1, "# Alpha\n\nfirst words here\n\n# Beta\n\nsecond words here")])
+    assert [c.text for c in chunks] == [
+        "# Alpha\n\nfirst words here",
+        "# Beta\n\nsecond words here",
+    ]
+    assert [c.section for c in chunks] == [("Alpha",), ("Beta",)]
+    assert [c.index for c in chunks] == [0, 1]
+
+
+def test_the_section_path_follows_the_heading_levels() -> None:
+    page = "# A\n\n## B\n\ntext b\n\n## C\n\ntext c\n\n### D\n\ntext d\n\n# E\n\ntext e"
+    sections = [c.section for c in structured([(1, page)])]
+    assert sections == [("A", "B"), ("A", "C"), ("A", "C", "D"), ("E",)]
+
+
+def test_a_heading_with_nothing_under_it_is_carried_into_the_next_chunk() -> None:
+    chunks = structured([(1, "# Part\n\n## Section\n\nbody words")])
+    assert len(chunks) == 1  # no chunk is a bare heading
+    assert chunks[0].text == "# Part\n\n## Section\n\nbody words"
+    assert chunks[0].section == ("Part", "Section")
+
+
+def test_paragraphs_are_packed_up_to_the_limit_and_the_next_chunk_keeps_the_section() -> None:
+    page = f"# Heading\n\n{words(0, 300)}\n\n{words(300, 300)}\n\n{words(600, 300)}"
+    chunks = structured([(1, page)])
+    assert [c.token_count for c in chunks] == [602, 300]  # "# Heading" is two tokens
+    assert chunks[1].text == words(600, 300)  # the heading is not repeated in the text
+    assert [c.section for c in chunks] == [("Heading",), ("Heading",)]
+
+
+def test_every_chunk_is_within_the_limit() -> None:
+    page = "# H\n\n" + "\n\n".join(words(i * 90, 90) for i in range(30))
+    assert all(c.token_count <= 800 for c in structured([(1, page)]))
+
+
+def test_a_section_that_runs_over_several_pages_lists_every_page() -> None:
+    chunks = structured([(3, f"# S\n\n{words(0, 50)}"), (4, words(50, 50)), (5, words(100, 50))])
+    assert len(chunks) == 1 and chunks[0].pages == (3, 4, 5)
+
+
+def test_structured_page_numbers_come_from_the_input_not_from_position() -> None:
+    chunks = structured([(17, "# A\n\nalpha text"), (42, "# B\n\nbeta text")])
+    assert [c.pages for c in chunks] == [(17,), (42,)]
+
+
+def test_a_table_is_one_chunk_apart_from_the_text_around_it() -> None:
+    # more than a caption's length above the table, so it is text of its own
+    page = f"# Results\n\nbefore {words(0, 60)}\n\n{table(10)}\n\nafter {words(60, 20)}"
+    chunks = structured([(1, page)])
+    assert len(chunks) == 3
+    assert chunks[1].text == table(10)  # the whole table, nothing else
+    assert chunks[0].text.endswith(words(0, 60)) and chunks[2].text.endswith(words(60, 20))
+    assert all(c.section == ("Results",) for c in chunks)
+
+
+def test_a_short_line_above_a_table_is_its_caption_and_stays_with_it() -> None:
+    page = f"# R\n\nTable 4. Net income by year\n\n{table(5)}"
+    [chunk] = structured([(1, page)])
+    assert chunk.text == f"# R\n\nTable 4. Net income by year\n{table(5)}"
+
+
+def test_a_long_paragraph_above_a_table_is_not_a_caption() -> None:
+    page = f"# R\n\n{words(0, 40)}\n\n{table(5)}"
+    chunks = structured([(1, page)])
+    assert [c.text for c in chunks] == [f"# R\n\n{words(0, 40)}", table(5)]
+
+
+def test_a_table_over_the_limit_is_cut_between_rows_with_its_header_on_every_piece() -> None:
+    from src.ingestion.chunking import chunk_structured_with_stats
+
+    big = table(100)  # 3 header words + 300 cells: far over a limit of 40
+    chunks, stats = chunk_structured_with_stats(
+        [(2, f"# T\n\nTable 1. Sales\n\n{big}")], WordEncoder(), 40
+    )
+    pieces = [c for c in chunks if "(table, part" in c.text]
+    n = len(pieces)
+    assert n > 2 and stats.tables == 1 and stats.tables_split == 1 and stats.table_pieces == n
+    for k, chunk in enumerate(pieces, start=1):
+        lines = chunk.text.split("\n")
+        assert lines[0] == f"(table, part {k} of {n})"  # the label
+        assert lines[1] == "Table 1. Sales"  # the caption, repeated
+        assert lines[2:4] == ["| col0 | col1 | col2 |", "| --- | --- | --- |"]  # the header
+        assert chunk.token_count <= 40
+        assert chunk.pages == (2,) and chunk.section == ("T",)
+    rows = [line for c in pieces for line in c.text.split("\n")[4:]]
+    assert rows == big.split("\n")[2:]  # every row once, in order, none cut
+
+
+def test_a_row_that_is_too_big_alone_is_cut_by_tokens_and_counted() -> None:
+    from src.ingestion.chunking import chunk_structured_with_stats
+
+    huge_row = "| " + " | ".join(f"w{i}" for i in range(100)) + " |"
+    text = f"| h1 | h2 |\n| --- | --- |\n| a | b |\n{huge_row}\n| c | d |"
+    chunks, stats = chunk_structured_with_stats([(1, text)], WordEncoder(), 30)
+    assert stats.rows_split == 1 and stats.tables_split == 1
+    assert all(c.token_count <= 30 for c in chunks)
+    joined = " ".join(c.text for c in chunks)
+    assert all(f"w{i}" in joined for i in range(100))  # no word of the row was lost
+    assert "| a | b |" in joined and "| c | d |" in joined
+
+
+def test_a_paragraph_over_the_limit_is_cut_at_sentence_ends() -> None:
+    from src.ingestion.chunking import chunk_structured_with_stats
+
+    sentences = [f"{words(i * 10, 10)}." for i in range(12)]  # 120 tokens, 12 sentences
+    chunks, stats = chunk_structured_with_stats([(1, " ".join(sentences))], WordEncoder(), 50)
+    assert stats.paragraphs_split == 1 and len(chunks) == 3
+    assert all(c.token_count <= 50 for c in chunks)
+    assert all(c.text.endswith(".") for c in chunks)  # cut at sentence ends, not mid-sentence
+    assert " ".join(c.text for c in chunks) == " ".join(sentences)
+
+
+def test_a_table_that_continues_on_the_next_page_is_two_tables() -> None:
+    chunks = structured([(1, table(4)), (2, table(4, start=4))])
+    assert [c.pages for c in chunks] == [(1,), (2,)]
+
+
+def test_no_word_of_the_page_text_is_lost() -> None:
+    from collections import Counter
+
+    page = (
+        f"# One\n\nintro {words(0, 30)}\n\n## Two\n\n{words(30, 500)}\n\n{words(530, 500)}\n\n"
+        f"Table 2. Costs\n\n{table(60)}\n\n# Three\n\n- item a\n- item b\n\ntail words"
+    )
+    chunks = structured([(1, page)], cap=100)
+    in_chunks = Counter(w for c in chunks for w in c.text.split())
+    in_page = Counter(page.split())
+    assert all(in_chunks[w] >= n for w, n in in_page.items())  # every word is there
+
+
+def test_the_token_count_of_a_chunk_is_the_real_count_of_its_text() -> None:
+    chunks = structured([(1, f"# H\n\n{words(0, 77)}\n\n{table(6)}")])
+    assert all(c.token_count == len(WordEncoder().encode(c.text)) for c in chunks)
+
+
+def test_pages_without_text_give_no_chunks() -> None:
+    assert structured([(1, ""), (2, "  \n \n")]) == [] and structured([]) == []
+
+
+def test_a_limit_below_one_is_refused() -> None:
+    with pytest.raises(ValueError):
+        structured([(1, "text")], cap=0)
+
+
+def test_fixed_chunks_have_no_section_and_structured_chunks_can_be_swapped_in() -> None:
+    from src.ingestion.chunking import Chunker, chunk_pages
+
+    fixed = chunk_pages([(1, words(0, 30))], WordEncoder())
+    assert fixed[0].section == ()
+    chunker: Chunker = chunk_pages  # the same call shape: (pages, encoder)
+    assert chunker([(1, words(0, 5))], WordEncoder())[0].pages == (1,)

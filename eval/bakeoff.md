@@ -176,3 +176,14 @@ Possible follow-up if Docling wins: split each paragraph across the pages it cov
 - 81 questions: a parser that is better on a few questions looks the same as a parser that is better in general. See the question-by-question counts.
 - Docling ran with its defaults (accurate tables, 4 threads). A faster setting may change both its speed and its text. That would be a separate measured row.
 - Speeds are for one laptop on CPU, one document at a time.
+## Next test and its decision rule (fixed before the test was run)
+
+Docling's headings and whole tables only matter with a chunker that uses them, and the full Docling parse of the 87 documents takes about 15 hours. So before paying for it, one cheaper test: **structure-aware Docling** against **pypdf with fixed chunks**, on the same 15 documents and the same 81 answerable questions, scored in the same way (top 5, recall@5). It uses the Docling parses already saved, so nothing is parsed again. The structure-aware chunker splits on headings, keeps each table whole (a table over the size limit is split between rows, with its caption and header row repeated on each piece), and records the page numbers and the section path of every chunk.
+
+**The rule, written before the test was run and not to be changed after seeing its results:**
+
+1. Docling is adopted for the full parse only if **both** hold: (a) its recall@5 over all 81 questions is at least 5 points higher than pypdf's (0.815 above, so at least 0.865); and (b) its recall@5 on the golden set is not lower than pypdf's (1.000 above).
+2. Otherwise row 2 of the ablation table is recorded as **"no gain, dropped"** and pypdf is kept for now.
+3. MRR, the table questions on their own, speed and memory do not decide it. They are reported next to the verdict.
+
+The test is run once. Chunker settings are not tuned on its results.

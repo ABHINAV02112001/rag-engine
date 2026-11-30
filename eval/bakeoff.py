@@ -27,10 +27,15 @@ answerable question is then searched (top 5) and scored with the same recall@5 a
 main harness. Retrieval only: there is no answer model and no judge. ``report`` writes the
 results as eval/bakeoff.md.
 
+Structure-aware test (``structure``): Docling's saved parses, cut along their headings and tables
+by ``chunk_structured``, against pypdf with fixed chunks, under a decision rule fixed in advance
+(see ``ADOPTION_MIN_GAIN``). By default it is a free dry run; the paid run needs ``--yes``.
+
 Only counts are printed: never page text, evidence text or questions.
 """
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -50,9 +55,16 @@ from eval.metrics import recall_at_k, reciprocal_rank
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Parser
-from src.common.types import PageText
+from src.common.types import PageText, ParsedDocument
 from src.ingestion.cache import CachedParser, ParseCache, file_sha256
-from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder, chunk_pages
+from src.ingestion.chunking import (
+    EMBEDDING_MODEL,
+    Chunk,
+    TiktokenEncoder,
+    chunk_pages,
+    chunk_structured,
+    chunk_structured_with_stats,
+)
 from src.ingestion.corpus import CORPORA, REPO_ROOT, CorpusDocument, load_corpus
 from src.ingestion.embedder import EMBEDDING_PRICE_PER_MILLION, OpenAIEmbedder, cost_usd
 from src.ingestion.ingest import ingest
@@ -104,6 +116,9 @@ BAKEOFF_DOCUMENTS = [
 RESULTS_DIR = REPO_ROOT / "eval" / "results" / "bakeoff"  # ignored by git
 RESULTS_FILE = RESULTS_DIR / "results.json"
 TIMING_FILE = RESULTS_DIR / "timing.json"
+STRUCTURE_FILE = RESULTS_DIR / "structure.json"
+STRUCTURE_PARSER = "docling-structure"  # label of the workspaces: Docling's text, cut by structure
+SMALL_CHUNK_TOKENS = 100  # the dry run counts chunks smaller than this
 BATCH_CHECK_FILE = RESULTS_DIR / "batch_check.json"
 # The first identity check, made before batches overlapped by a page: it is the evidence for
 # Docling's page-break behaviour described in the report.
@@ -1041,6 +1056,281 @@ def cleanup_bakeoff() -> int:
     return 0
 
 
+# --- the structure-aware test -------------------------------------------------------------------
+
+
+class CacheOnlyParser:
+    """Docling's saved parse of a file. It never parses: a file without one is an error."""
+
+    def __init__(self, cache: ParseCache) -> None:
+        self.cache = cache
+        self.name = DoclingParser().name
+
+    def parse(self, path: Path) -> ParsedDocument:
+        entry = self.cache.get(file_sha256(path), self.name)
+        if entry is None:
+            raise ExtractionError("no saved Docling parse for this file (this test never parses)")
+        return entry.document
+
+
+def size_summary(token_counts: Sequence[int]) -> dict:
+    """How big the chunks are, in tokens."""
+    if not token_counts:
+        return {"chunks": 0, "median": None, "p90": None, "largest": None, "small": 0}
+    ordered = sorted(token_counts)
+    return {
+        "chunks": len(ordered),
+        "median": statistics.median(ordered),
+        "p90": ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))],
+        "largest": ordered[-1],
+        "small": sum(t < SMALL_CHUNK_TOKENS for t in ordered),
+    }
+
+
+def coverage(pages: Sequence[PageText], chunks: Sequence[Chunk]) -> dict:
+    """Is all the text of the pages still in the chunks? ``missing`` is the characters of words
+    that are on the pages and in no chunk; ``added`` is characters of words that the chunks
+    repeat or add (a table's caption and header on each piece, "part 2 of 4" labels)."""
+    on_pages = word_counts("\n".join(p.text for p in pages))
+    in_chunks = word_counts("\n".join(c.text for c in chunks))
+    return {
+        "missing": lacks(on_pages, in_chunks),
+        "added": lacks(in_chunks, on_pages),
+        "of": characters(on_pages),
+    }
+
+
+def structure_overview(pages: Sequence[PageText], encoder: TiktokenEncoder) -> dict:
+    """What the structure-aware chunker does to one document, and the fixed chunker for contrast."""
+    pairs = [(p.page, p.text) for p in pages]
+    chunks, stats = chunk_structured_with_stats(pairs, encoder)
+    fixed = chunk_pages(pairs, encoder)
+    return {
+        "pages": len(pages),
+        "fixed_chunks": len(fixed),
+        "fixed_tokens": sum(c.token_count for c in fixed),
+        "tokens": sum(c.token_count for c in chunks),
+        "sizes": size_summary([c.token_count for c in chunks]),
+        "stats": dataclasses.asdict(stats),
+        "coverage": coverage(pages, chunks),
+        "with_section": sum(bool(c.section) for c in chunks),
+    }
+
+
+def _docling_pages(cache: ParseCache, document: CorpusDocument) -> list[PageText]:
+    return read_document(CacheOnlyParser(cache), document.path).pages
+
+
+def run_structure_plan(cache_dir: Path | None) -> int:
+    """The free dry run: no parser, no OpenAI call, nothing stored."""
+    corpus = {d.document: d for d in load_corpus()}
+    docs = [corpus[name] for name in BAKEOFF_DOCUMENTS]
+    cache = ParseCache(cache_dir) if cache_dir else ParseCache()
+    encoder = TiktokenEncoder()
+    print("STRUCTURE-AWARE TEST, DRY RUN: nothing is parsed, embedded, stored or paid for\n")
+    print(
+        f"{'document':<42}{'pages':>6}{'chunks':>14}{'tokens':>20}{'tables':>8}{'split':>6}"
+        f"{'<100':>6}"
+    )
+    totals = Counter()
+    sizes: list[int] = []
+    overviews = {}
+    for doc in docs:
+        try:
+            pages = _docling_pages(cache, doc)
+        except (ExtractionError, ScannedPdfError) as exc:
+            print(f"{doc.document}: {exc}")
+            return 2
+        overview = structure_overview(pages, encoder)
+        overviews[doc.document] = overview
+        stats, size = overview["stats"], overview["sizes"]
+        chunks = f"{overview['fixed_chunks']} -> {size['chunks']}"
+        tokens = f"{overview['fixed_tokens']:,} -> {overview['tokens']:,}"
+        print(
+            f"{doc.document:<42}{overview['pages']:>6}{chunks:>14}{tokens:>20}"
+            f"{stats['tables']:>8}{stats['tables_split']:>6}{size['small']:>6}"
+        )
+        totals.update(
+            pages=overview["pages"],
+            fixed_chunks=overview["fixed_chunks"],
+            chunks=size["chunks"],
+            fixed_tokens=overview["fixed_tokens"],
+            tokens=overview["tokens"],
+            small=size["small"],
+            with_section=overview["with_section"],
+            missing=overview["coverage"]["missing"],
+            added=overview["coverage"]["added"],
+            of=overview["coverage"]["of"],
+            **{k: v for k, v in stats.items()},
+        )
+        sizes.extend(
+            c.token_count for c in chunk_structured([(p.page, p.text) for p in pages], encoder)
+        )
+    print(
+        f"{'TOTAL':<42}{totals['pages']:>6}"
+        f"{str(totals['fixed_chunks']) + ' -> ' + str(totals['chunks']):>14}"
+        f"{format(totals['fixed_tokens'], ',') + ' -> ' + format(totals['tokens'], ','):>20}"
+        f"{totals['tables']:>8}{totals['tables_split']:>6}{totals['small']:>6}"
+    )
+    size = size_summary(sizes)
+    print(
+        f"\nchunk sizes (tokens): median {size['median']:.0f}, 90th percentile {size['p90']}, "
+        f"largest {size['largest']}; {size['small']} chunks under {SMALL_CHUNK_TOKENS} tokens"
+    )
+    print(
+        f"headings {totals['headings']}, tables {totals['tables']} "
+        f"({totals['tables_split']} over the limit, cut into {totals['table_pieces']} pieces; "
+        f"{totals['rows_split']} single rows cut by tokens), paragraphs cut at sentence ends: "
+        f"{totals['paragraphs_split']}"
+    )
+    print(
+        f"chunks with a section path: {totals['with_section']} of {totals['chunks']}; text of the "
+        f"pages missing from the chunks: {totals['missing']:,} characters of {totals['of']:,}; "
+        f"added by the chunks (repeated table headers and part labels): {totals['added']:,}"
+    )
+    question_tokens = sum(
+        len(encoder.encode(q.question))
+        for q in load_datasets(["golden", "financebench"])
+        if q.document in BAKEOFF_DOCUMENTS and not q.is_unanswerable
+    )
+    cost = cost_usd(totals["tokens"] + question_tokens)
+    print(
+        f"\nthe paid run would embed {totals['tokens']:,} tokens of chunks and "
+        f"{question_tokens:,} of questions: about ${cost:.4f} "
+        f"(${EMBEDDING_PRICE_PER_MILLION} per million tokens; cap ${DEFAULT_MAX_COST_USD:.2f})"
+    )
+    print(
+        f"decision rule: adopt Docling only if recall@5 over all questions is at least "
+        f"{int(ADOPTION_MIN_GAIN * 100)} points above pypdf's and the golden set is not below it"
+    )
+    return 0
+
+
+def format_verdict(verdict: dict) -> str:
+    return (
+        f"overall recall@5 {verdict['gain_all'] * 100:+.1f} points against pypdf "
+        f"(needs at least +{ADOPTION_MIN_GAIN * 100:.0f}): "
+        f"{'yes' if verdict['big_enough'] else 'no'}; "
+        f"golden recall@5 {verdict['gain_golden'] * 100:+.1f} points "
+        f"(needs at least 0): {'yes' if verdict['golden_kept'] else 'no'}. "
+        + (
+            "VERDICT: Docling is adopted for the full parse."
+            if verdict["adopt"]
+            else 'VERDICT: "no gain, dropped": pypdf is kept for now.'
+        )
+    )
+
+
+def run_structure(max_cost_usd: float, cache_dir: Path | None, rerun: bool) -> int:
+    """The paid run: embed the structure-aware chunks, score them, and apply the decision rule."""
+    key = get_settings().openai_api_key
+    if key is None:
+        print("OPENAI_API_KEY is not set in .env")
+        return 2
+    if STRUCTURE_FILE.exists() and not rerun:
+        print(
+            "The structure-aware test has already been run (its results are saved). It is run "
+            "once: use --rerun only to repeat it on purpose."
+        )
+        return 2
+    corpus = {d.document: d for d in load_corpus()}
+    docs = [corpus[name] for name in BAKEOFF_DOCUMENTS]
+    cache = ParseCache(cache_dir) if cache_dir else ParseCache()
+    questions = [
+        q for q in load_datasets(["golden", "financebench"]) if q.document in BAKEOFF_DOCUMENTS
+    ]
+    answerable = [q for q in questions if not q.is_unanswerable]
+    table_ids = table_question_ids(answerable)
+    embedder = OpenAIEmbedder(key)
+    say = lambda message: print(message, flush=True)  # noqa: E731
+    encoder = TiktokenEncoder()
+
+    mine = [
+        CorpusDocument(
+            workspace_name(STRUCTURE_PARSER, d.workspace.removeprefix("eval-")), d.document, d.path
+        )
+        for d in docs
+    ]
+    say("=== embed and store the structure-aware chunks")
+    result = ingest(
+        mine,
+        session_factory=make_session_factory(make_engine()),
+        embedder=embedder,
+        dry_run=False,
+        workers=1,
+        parser=CacheOnlyParser(cache),
+        chunker=chunk_structured,
+        max_cost_usd=max_cost_usd,
+        progress=say,
+    )
+    spent_tokens = sum(w.billed_tokens for w in result.workspaces.values())
+    failed = [f"{d}: {reason}" for w in result.workspaces.values() for d, reason in w.failed]
+    if result.stopped_because or failed:
+        say(f"STOPPED: {result.stopped_because or '; '.join(failed)}")
+        return 1
+    question_tokens = sum(len(encoder.encode(q.question)) for q in answerable)
+    if cost_usd(spent_tokens + question_tokens) > max_cost_usd:
+        say("STOPPED: embedding the questions would pass the cost cap")
+        return 1
+    embedded = embedder.embed_batch([q.question for q in answerable])
+    spent_tokens += embedded.billed_tokens
+
+    say("=== scoring (all arms use the same question vectors)")
+    arms = {}
+    for name in ("pypdf", "docling", STRUCTURE_PARSER):
+        rows = score_rows(name, answerable, embedded.vectors, table_ids)
+        arms[name] = {"retrieval": summarize_rows(rows), "rows": rows}
+    verdict = adoption_verdict(arms[STRUCTURE_PARSER]["retrieval"], arms["pypdf"]["retrieval"])
+    overviews = [structure_overview(_docling_pages(cache, d), encoder) for d in docs]
+    out = {
+        "created": datetime.now(UTC).isoformat(timespec="seconds"),
+        "code": git_state(),
+        "questions": {
+            "answerable": len(answerable),
+            "table": len(table_ids & {q.id for q in answerable}),
+        },
+        "arms": arms,
+        "verdict": verdict,
+        "paired": {
+            f"{STRUCTURE_PARSER} vs {other}": compare_rows(
+                arms[STRUCTURE_PARSER]["rows"], arms[other]["rows"]
+            )
+            for other in ("pypdf", "docling")
+        },
+        "chunks": {
+            "documents": len(overviews),
+            "chunks": sum(o["sizes"]["chunks"] for o in overviews),
+            "tokens": sum(o["tokens"] for o in overviews),
+            "small": sum(o["sizes"]["small"] for o in overviews),
+            "tables": sum(o["stats"]["tables"] for o in overviews),
+            "tables_split": sum(o["stats"]["tables_split"] for o in overviews),
+            "rows_split": sum(o["stats"]["rows_split"] for o in overviews),
+            "missing_characters": sum(o["coverage"]["missing"] for o in overviews),
+        },
+        "spent_usd": cost_usd(spent_tokens),
+        "max_cost_usd": max_cost_usd,
+    }
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    STRUCTURE_FILE.write_text(json.dumps(out, indent=1), encoding="utf-8")
+    header = ["arm", "recall@5 all", "golden", "financebench", "table", "text", "MRR all"]
+    say("\n" + " | ".join(header))
+    for name, arm in arms.items():
+        r = arm["retrieval"]
+        say(
+            " | ".join(
+                [name]
+                + [
+                    f"{r[g]['recall']:.3f}"
+                    for g in ("all", "golden", "financebench", "table", "text")
+                ]
+                + [f"{r['all']['mrr']:.3f}"]
+            )
+        )
+    say(format_verdict(verdict))
+    say(f"spent ${out['spent_usd']:.4f} (cap ${max_cost_usd:.2f}); saved to {STRUCTURE_FILE}")
+    return 0
+
+
 # --- the batch identity check -------------------------------------------------------------------
 
 
@@ -1142,6 +1432,58 @@ def run_batchcheck(cache_dir: Path | None) -> int:
 # --- the report ---------------------------------------------------------------------------------
 
 FULL_CORPUS_PAGES = 12_155  # the 87 documents of the two question sets
+
+# The decision rule for the structure-aware test, fixed before the test was run. Docling is
+# adopted for the full parse only if structure-aware Docling beats pypdf with fixed chunks by at
+# least this much recall@5 over all answerable questions AND does not lose ground on the golden set.
+ADOPTION_MIN_GAIN = 0.05
+
+
+def adoption_verdict(structure: dict, baseline: dict) -> dict:
+    """Apply the decision rule. Both arguments are ``summarize_rows`` results.
+
+    Differences are compared after rounding to 6 decimals, so that exactly 5 points counts as 5.
+    """
+    gain_all = round(structure["all"]["recall"] - baseline["all"]["recall"], 6)
+    gain_golden = round(structure["golden"]["recall"] - baseline["golden"]["recall"], 6)
+    big_enough = gain_all >= ADOPTION_MIN_GAIN
+    golden_kept = gain_golden >= 0
+    return {
+        "adopt": big_enough and golden_kept,
+        "gain_all": gain_all,
+        "gain_golden": gain_golden,
+        "big_enough": big_enough,
+        "golden_kept": golden_kept,
+    }
+
+
+def decision_rule_section(results: dict) -> list[str]:
+    """The rule, written into the report before the test it governs is run."""
+    base = results["parsers"]["pypdf"]["retrieval"]
+    all_recall, golden_recall = base["all"]["recall"], base["golden"]["recall"]
+    return [
+        "## Next test and its decision rule (fixed before the test was run)\n",
+        "Docling's headings and whole tables only matter with a chunker that uses them, and the "
+        "full Docling parse of the 87 documents takes about 15 hours. So before paying for it, "
+        "one cheaper test: **structure-aware Docling** against **pypdf with fixed chunks**, on "
+        "the same 15 documents and the same 81 answerable questions, scored in the same way "
+        f"(top {results['top_k']}, recall@5). It uses the Docling parses already saved, so "
+        "nothing is parsed again. The structure-aware chunker splits on headings, keeps each "
+        "table whole (a table over the size limit is split between rows, with its caption and "
+        "header row repeated on each piece), and records the page numbers and the section path "
+        "of every chunk.\n",
+        "**The rule, written before the test was run and not to be changed after seeing its "
+        "results:**\n",
+        f"1. Docling is adopted for the full parse only if **both** hold: (a) its recall@5 over "
+        f"all 81 questions is at least {int(ADOPTION_MIN_GAIN * 100)} points higher than pypdf's "
+        f"({all_recall:.3f} above, so at least {all_recall + ADOPTION_MIN_GAIN:.3f}); and (b) "
+        f"its recall@5 on the golden set is not lower than pypdf's ({golden_recall:.3f} above).",
+        '2. Otherwise row 2 of the ablation table is recorded as **"no gain, dropped"** and '
+        "pypdf is kept for now.",
+        "3. MRR, the table questions on their own, speed and memory do not decide it. They are "
+        "reported next to the verdict.\n",
+        "The test is run once. Chunker settings are not tuned on its results.\n",
+    ]
 
 
 def _n(value: float | None, digits: int = 3) -> str:
@@ -1588,7 +1930,9 @@ def render_report(results: dict) -> str:
         "Speeds are for one laptop on CPU, one document at a time.",
     ):
         add(f"- {line}")
-    return "\n".join(out) + "\n"
+    for line in decision_rule_section(results):
+        add(line)
+    return "\n".join(out).rstrip("\n") + "\n"  # exactly one newline at the end
 
 
 def run_report(out_path: Path) -> int:
@@ -1695,6 +2039,18 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cache-dir", type=Path, default=None, help="default: data/cache/parsed")
     report = commands.add_parser("report", help="write the saved results as eval/bakeoff.md")
     report.add_argument("--out", type=Path, default=REPORT_FILE)
+    structure = commands.add_parser(
+        "structure",
+        help="structure-aware Docling against pypdf: a free dry run, or the paid run with --yes",
+    )
+    structure.add_argument("--yes", action="store_true", help="the paid run (costs money)")
+    structure.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
+    structure.add_argument(
+        "--rerun", action="store_true", help="repeat a test that was already run"
+    )
+    structure.add_argument(
+        "--cache-dir", type=Path, default=None, help="default: data/cache/parsed"
+    )
     batch = commands.add_parser(
         "batchcheck", help="check that Docling in batches of pages gives the same text"
     )
@@ -1710,6 +2066,12 @@ def main(argv: list[str] | None = None) -> int:
             print("This would spend money. Run `plan` first, then add --yes to go ahead.")
             return 2
         return run_bakeoff(args.max_cost_usd, args.cache_dir, args.reset, args.retime)
+    if args.command == "structure":
+        if args.max_cost_usd <= 0:
+            parser.error("--max-cost-usd must be positive")
+        if not args.yes:
+            return run_structure_plan(args.cache_dir)
+        return run_structure(args.max_cost_usd, args.cache_dir, args.rerun)
     if args.command == "batchcheck":
         return run_batchcheck(args.cache_dir)
     if args.command == "report":

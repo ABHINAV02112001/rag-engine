@@ -671,3 +671,44 @@ def test_another_parser_can_be_used_and_its_name_is_stored(tmp_path, factory) ->
         chunk = s.scalar(select(Chunk))
     assert stored.parser == "fake-parser 0.1" and stored.page_count == 2
     assert chunk.pages == [1, 2] and chunk.token_count == 40
+
+
+# --- another way of cutting the text -------------------------------------------------------
+
+
+def test_another_chunker_can_be_used_and_it_decides_what_is_stored(tmp_path, factory) -> None:
+    from src.ingestion.chunking import Chunk as TextChunk
+
+    def two_chunks(pages, encoder):
+        return [
+            TextChunk(0, "custom one", 2, (1,), ("Section",)),
+            TextChunk(1, "custom two", 2, (1, 2)),
+        ]
+
+    doc = make_doc(tmp_path, "a", [words(0, 30), words(30, 30)])
+    result = run([doc], factory, FakeEmbedder(), chunker=two_chunks)
+    assert result.ok and result.workspaces["ws"].stored_now == 1
+    with factory() as s:
+        rows = s.execute(
+            select(Chunk.chunk_index, Chunk.text, Chunk.pages).order_by(Chunk.chunk_index)
+        ).all()
+    assert [tuple(r) for r in rows] == [(0, "custom one", [1]), (1, "custom two", [1, 2])]
+
+
+def test_a_dry_run_counts_the_tokens_of_the_other_chunker(tmp_path, factory) -> None:
+    from src.ingestion.chunking import Chunk as TextChunk
+
+    def one_chunk(pages, encoder):
+        return [TextChunk(0, "four words in total", 4, (1,))]
+
+    doc = make_doc(tmp_path, "a", [words(0, 30)])
+    result = run([doc], factory, None, dry_run=True, chunker=one_chunk)
+    summary = result.workspaces["ws"]
+    assert (summary.chunks, summary.estimated_tokens) == (1, 4)
+
+
+def test_without_a_chunker_the_fixed_size_chunks_are_still_used(tmp_path, factory) -> None:
+    run([make_doc(tmp_path, "long", [words(0, 2000)])], factory, FakeEmbedder())
+    with factory() as s:
+        counts_ = s.execute(select(Chunk.token_count).order_by(Chunk.chunk_index)).scalars().all()
+    assert counts_ == [800, 800, 600]  # the 800-token windows with 100 overlap, as before

@@ -19,6 +19,8 @@ from src.common.types import PageText
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.parsers import DoclingParser
 from src.ingestion.pdf_text import ExtractionError
+from tests.test_ingestion_chunking import WordEncoder, table
+from tests.test_ingestion_chunking import words as numbered_words
 
 PAGES = [
     PageText(1, "Annual report. Table of Contents. The company sells shoes and bags."),
@@ -1154,3 +1156,198 @@ def test_the_per_document_table_gives_speed_for_each_parser_and_flags_disturbed_
     text = render_report(results)
     assert "| `D1` | 10 | 0.10 | 0.50 | 5.00 | 17.5 / 40.0 (disturbed) | no |" in text
     assert "Docling in batches" in text
+
+
+# --- the decision rule for the structure-aware test --------------------------------------------
+
+
+def scores(all_recall, golden_recall):
+    return {"all": {"recall": all_recall}, "golden": {"recall": golden_recall}}
+
+
+def test_the_rule_adopts_docling_only_with_a_five_point_gain_and_no_loss_on_the_golden_set() -> (
+    None
+):
+    from eval.bakeoff import adoption_verdict
+
+    baseline = scores(0.815, 1.0)
+    assert adoption_verdict(scores(0.870, 1.0), baseline)["adopt"] is True
+    assert adoption_verdict(scores(0.870, 0.990), baseline)["adopt"] is False  # lost ground
+    assert (
+        adoption_verdict(scores(0.860, 1.0), baseline)["adopt"] is False
+    )  # 4.5 points: not enough
+    assert adoption_verdict(scores(0.700, 1.0), baseline)["adopt"] is False  # worse overall
+
+
+def test_exactly_five_points_counts_and_the_verdict_says_why() -> None:
+    from eval.bakeoff import adoption_verdict
+
+    verdict = adoption_verdict(scores(0.8, 0.9), scores(0.75, 0.9))  # a float trap: 0.8 - 0.75
+    assert verdict["adopt"] is True and verdict["gain_all"] == 0.05 and verdict["gain_golden"] == 0
+    missed = adoption_verdict(scores(0.79, 0.95), scores(0.75, 0.9))
+    assert missed["big_enough"] is False and missed["golden_kept"] is True
+    assert missed["adopt"] is False
+
+
+def test_the_report_states_the_rule_with_the_measured_thresholds() -> None:
+    from eval.bakeoff import ADOPTION_MIN_GAIN, render_report
+
+    assert ADOPTION_MIN_GAIN == 0.05
+    text = render_report(fake_results())  # pypdf recall 0.5 everywhere in the fake results
+    assert "## Next test and its decision rule (fixed before the test was run)" in text
+    assert "at least 5 points higher than pypdf's (0.500 above, so at least 0.550)" in text
+    assert "on the golden set is not lower than pypdf's (0.500 above)" in text
+    assert 'recorded as **"no gain, dropped"**' in text and "pypdf is kept for now" in text
+    assert "MRR, the table questions on their own, speed and memory do not decide it" in text
+    assert "nothing is parsed again" in text
+
+
+# --- the structure-aware test ------------------------------------------------------------------
+
+
+def test_chunk_sizes_are_summarised() -> None:
+    from eval.bakeoff import size_summary
+
+    summary = size_summary([50, 150, 200, 300, 800] + [400] * 5)
+    assert summary == {"chunks": 10, "median": 400.0, "p90": 800, "largest": 800, "small": 1}
+    assert size_summary([]) == {
+        "chunks": 0,
+        "median": None,
+        "p90": None,
+        "largest": None,
+        "small": 0,
+    }
+
+
+def test_coverage_counts_words_lost_and_words_added() -> None:
+    from eval.bakeoff import coverage
+    from src.ingestion.chunking import Chunk
+
+    pages = [PageText(1, "alpha beta gamma"), PageText(2, "delta")]
+    chunks = [Chunk(0, "alpha beta", 2, (1,)), Chunk(1, "delta part label", 3, (2,))]
+    result = coverage(pages, chunks)
+    assert result == {"missing": 5, "added": 9, "of": 19}  # "gamma" lost; "part label" added
+
+
+def test_the_saved_parse_reader_never_parses(tmp_path) -> None:
+    from eval.bakeoff import CacheOnlyParser
+    from src.common.types import ParsedDocument
+    from src.ingestion.cache import ParseCache, file_sha256
+
+    docs = fake_documents(tmp_path, ["one", "two"])
+    cache = ParseCache(tmp_path / "cache")
+    reader = CacheOnlyParser(cache)
+    saved = ParsedDocument(pages=[PageText(1, "# Heading\n\nsome words here")])
+    cache.put(file_sha256(docs[0].path), reader.name, saved, seconds=1.0)
+
+    assert reader.parse(docs[0].path) == saved
+    with pytest.raises(ExtractionError) as info:
+        reader.parse(docs[1].path)  # nothing saved for it: an error, never a parse
+    assert "never parses" in str(info.value)
+    assert reader.name == DoclingParser().name  # it finds the entries the real parser saved
+
+
+def test_a_document_overview_has_counts_coverage_and_the_fixed_chunks_for_contrast() -> None:
+    from eval.bakeoff import structure_overview
+
+    pages = [
+        PageText(
+            1,
+            f"# One\n\n{numbered_words(0, 30)}\n\n# Two\n\n{numbered_words(30, 30)}\n\n{table(5)}",
+        )
+    ]
+    overview = structure_overview(pages, WordEncoder())  # type: ignore[arg-type]
+    assert overview["sizes"]["chunks"] == 3 and overview["fixed_chunks"] == 1
+    assert overview["stats"]["headings"] == 2 and overview["stats"]["tables"] == 1
+    assert overview["coverage"]["missing"] == 0 and overview["with_section"] == 3
+    assert overview["pages"] == 1
+
+
+def test_the_dry_run_is_free_and_prints_counts_cost_and_the_rule(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from eval.datasets import EvalQuestion
+    from src.common.types import ParsedDocument
+    from src.ingestion.cache import ParseCache, file_sha256
+
+    docs = fake_documents(tmp_path, ["one"])
+    cache = ParseCache(tmp_path / "cache")
+    page = "# Heading\n\nsome ordinary words in a paragraph of text here\n\n" + table(4)
+    cache.put(
+        file_sha256(docs[0].path),
+        DoclingParser().name,
+        ParsedDocument(pages=[PageText(1, page)]),
+        1.0,
+    )
+    question = EvalQuestion(id="q1", dataset="golden", document="one", question="what is it?",
+                            expected_answer="x", pages=[1], type="single_fact")  # fmt: skip
+    monkeypatch.setattr(bakeoff, "load_corpus", lambda *a, **k: docs)
+    monkeypatch.setattr(bakeoff, "BAKEOFF_DOCUMENTS", ["one"])
+    monkeypatch.setattr(bakeoff, "load_datasets", lambda names: [question])
+    monkeypatch.setattr(bakeoff, "get_settings", lambda: pytest.fail("the dry run needs no key"))
+    monkeypatch.setattr(bakeoff, "OpenAIEmbedder", lambda key: pytest.fail("nothing is embedded"))
+
+    assert main(["structure", "--cache-dir", str(tmp_path / "cache")]) == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN: nothing is parsed, embedded, stored or paid for" in out
+    assert "TOTAL" in out and "text of the pages missing from the chunks: 0 characters" in out
+    assert "the paid run would embed" in out and "cap $0.15" in out
+    assert "at least 5 points above pypdf's and the golden set is not below it" in out
+
+
+def test_the_dry_run_stops_if_a_document_has_no_saved_parse(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    docs = fake_documents(tmp_path, ["one"])
+    monkeypatch.setattr(bakeoff, "load_corpus", lambda *a, **k: docs)
+    monkeypatch.setattr(bakeoff, "BAKEOFF_DOCUMENTS", ["one"])
+    assert main(["structure", "--cache-dir", str(tmp_path / "empty")]) == 2
+    assert "no saved Docling parse" in capsys.readouterr().out  # it does not parse instead
+
+
+def test_the_paid_run_needs_a_key_and_runs_only_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(bakeoff, "get_settings", lambda: SimpleNamespace(openai_api_key=None))
+    assert main(["structure", "--yes"]) == 2
+    assert "OPENAI_API_KEY" in capsys.readouterr().out
+
+    done = tmp_path / "structure.json"
+    done.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(bakeoff, "STRUCTURE_FILE", done)
+    monkeypatch.setattr(
+        bakeoff, "get_settings", lambda: SimpleNamespace(openai_api_key=SecretStr("sk-not-real"))
+    )
+    assert main(["structure", "--yes"]) == 2
+    out = capsys.readouterr().out
+    assert "already been run" in out and "--rerun" in out
+
+
+def test_a_bad_cost_cap_is_refused_for_the_structure_test_too() -> None:
+    with pytest.raises(SystemExit):
+        main(["structure", "--max-cost-usd", "0"])
+
+
+def test_the_verdict_says_adopted_or_no_gain_dropped_with_the_numbers() -> None:
+    from eval.bakeoff import adoption_verdict, format_verdict
+
+    yes = format_verdict(adoption_verdict(scores(0.90, 1.0), scores(0.82, 1.0)))
+    assert "overall recall@5 +8.0 points against pypdf (needs at least +5): yes" in yes
+    assert "golden recall@5 +0.0 points (needs at least 0): yes" in yes
+    assert yes.endswith("VERDICT: Docling is adopted for the full parse.")
+    no = format_verdict(adoption_verdict(scores(0.84, 0.97), scores(0.82, 1.0)))
+    assert "+2.0 points" in no and ": no" in no and "-3.0 points" in no
+    assert no.endswith('VERDICT: "no gain, dropped": pypdf is kept for now.')
+
+
+def test_the_report_ends_with_exactly_one_newline_and_has_no_trailing_spaces() -> None:
+    """The pre-commit hooks reject a file that ends with a blank line or has trailing spaces."""
+    from eval.bakeoff import render_report
+
+    text = render_report(fake_results())
+    assert text.endswith("\n") and not text.endswith("\n\n")
+    assert all(line == line.rstrip() for line in text.splitlines())
