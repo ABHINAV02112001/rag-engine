@@ -29,7 +29,7 @@ from pathlib import Path
 from src.common.interfaces import Parser
 from src.common.types import PageText, ParsedDocument
 
-CACHE_FORMAT = 1  # raise this if the file layout below ever changes
+CACHE_FORMAT = 2  # raise this if the file layout below ever changes (2: added left_out)
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache" / "parsed"
 
 
@@ -70,7 +70,12 @@ class ParseCache:
             ):
                 return None
             pages = [
-                PageText(page=int(p["page"]), text=str(p["text"]), error=p["error"])
+                PageText(
+                    page=int(p["page"]),
+                    text=str(p["text"]),
+                    error=p["error"],
+                    left_out=str(p["left_out"]),
+                )
                 for p in raw["pages"]
             ]
             return CacheEntry(
@@ -91,7 +96,10 @@ class ParseCache:
             "parser": parser_name,
             "seconds": seconds,
             "encrypted": document.encrypted,
-            "pages": [{"page": p.page, "text": p.text, "error": p.error} for p in document.pages],
+            "pages": [
+                {"page": p.page, "text": p.text, "error": p.error, "left_out": p.left_out}
+                for p in document.pages
+            ],
         }
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         try:

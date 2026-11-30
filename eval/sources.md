@@ -96,3 +96,20 @@ https://arxiv.org/abs/2311.11944
 For all 189 evidence entries, the recorded page (zero-indexed in the original data, which we
 confirmed) was compared with the pages just before and after it, using the dataset's own copy of the
 page text. The recorded page was the best match every time, and none were off by one.
+
+# Parser bake-off documents
+
+The parser bake-off (`eval/bakeoff.md`) compares three parsers on these 15 documents. All of them
+are already described above: the 3 golden-set documents and 12 FinanceBench filings. They were
+chosen for variety (a two-column paper, a plain-text framework, a report with charts, earnings
+releases full of tables, an 8-K, 10-Qs and 10-Ks of different sizes) and so that every one has
+questions. They hold 972 pages and 89 of the 197 questions (81 answerable, 8 unanswerable).
+
+| Kind | Document ids |
+| --- | --- |
+| Golden set | `lost-in-the-middle`, `nist-ai-rmf-1-0`, `fed-mpr-2026-07` |
+| Earnings releases | `ULTABEAUTY_2023Q4_EARNINGS`, `MGMRESORTS_2022Q4_EARNINGS`, `AMCOR_2023Q4_EARNINGS`, `PEPSICO_2023Q1_EARNINGS` |
+| 8-K and 10-Qs | `JOHNSON_JOHNSON_2023_8K_dated-2023-08-30`, `BESTBUY_2024Q2_10Q`, `Pfizer_2023Q2_10Q`, `3M_2023Q2_10Q` |
+| 10-Ks | `BESTBUY_2023_10K`, `ADOBE_2022_10K`, `AMD_2022_10K`, `AMERICANEXPRESS_2022_10K` |
+
+Download each FinanceBench filing as described in the FinanceBench section above.

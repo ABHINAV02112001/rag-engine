@@ -8,7 +8,11 @@ from src.ingestion.cache import CachedParser, ParseCache, file_sha256
 
 DOCUMENT = ParsedDocument(
     pages=[
-        PageText(page=1, text="First page, with £ and 日本語 and a ligature ﬁ."),
+        PageText(
+            page=1,
+            text="First page, with £ and 日本語 and a ligature ﬁ.",
+            left_out="Running header 12",
+        ),
         PageText(page=2, text="", error="KeyError"),
         PageText(page=3, text="Third page\nwith a line break and a NUL \x00 inside."),
     ],
@@ -51,6 +55,12 @@ def test_an_entry_comes_back_exactly_as_it_was_saved(cache: ParseCache) -> None:
     assert entry.seconds == 12.5
 
 
+def test_left_out_text_is_saved_with_each_page(cache: ParseCache) -> None:
+    cache.put("abc", "p 1", DOCUMENT, seconds=1)
+    pages = cache.get("abc", "p 1").document.pages  # type: ignore[union-attr]
+    assert [p.left_out for p in pages] == ["Running header 12", "", ""]
+
+
 def test_nothing_is_found_in_an_empty_cache(cache: ParseCache) -> None:
     assert cache.get("abc", "p 1") is None
 
@@ -76,7 +86,8 @@ def test_an_entry_that_cannot_be_read_counts_as_missing(cache: ParseCache) -> No
 @pytest.mark.parametrize(
     "damage",
     [
-        lambda raw: raw.replace('"format": 1', '"format": 2'),  # an unknown layout
+        lambda raw: raw.replace('"format": 2', '"format": 3'),  # an unknown layout
+        lambda raw: raw.replace('"format": 2', '"format": 1'),  # an entry from before left_out
         lambda raw: raw.replace('"parser": "p 1"', '"parser": "other"'),  # filed under a wrong name
         lambda raw: raw.replace('"file_sha256": "abc"', '"file_sha256": "xyz"'),
         lambda raw: raw.replace('"pages"', '"leaves"'),  # a missing field

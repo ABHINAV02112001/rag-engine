@@ -12,6 +12,9 @@ class PageText:
     page: int  # 1-based position in the file
     text: str
     error: str | None = None  # type of the error if this page could not be read
+    # Text the parser read but deliberately left out of ``text``: Docling's page headers and
+    # footers. Kept so "text a parser lost" is told apart from "text it dropped on purpose".
+    left_out: str = ""
 
 
 @dataclass(frozen=True)

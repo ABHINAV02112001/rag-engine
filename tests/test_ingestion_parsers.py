@@ -65,6 +65,20 @@ def test_page_numbers_and_page_errors_survive_cleaning() -> None:
     assert [p.error for p in result.pages] == [None, "KeyError", None]
 
 
+def test_text_a_parser_left_out_on_purpose_is_kept_and_cleaned_but_not_counted() -> None:
+    parser = FakeParser([TEXT, TEXT])
+    parser.result = ParsedDocument(
+        pages=[
+            PageText(page=1, text=TEXT, left_out="Header\x00 text"),
+            PageText(page=2, text=TEXT),
+        ]
+    )
+    result = read_document(parser, Path("unused.pdf"))
+    assert [p.left_out for p in result.pages] == ["Header text", ""]  # NULs removed too
+    assert result.report.characters_parsed == 2 * len(TEXT)  # left-out text is not in the counts
+    assert result.report.characters_removed == 0
+
+
 def test_the_report_counts_pages_and_pages_without_text() -> None:
     report = read([TEXT, "", TEXT, "   \n "]).report
     assert (report.page_count, report.pages_without_text) == (4, 2)
@@ -284,6 +298,15 @@ def test_docling_reads_a_text_pdf_page_by_page(
     assert has_no_text(result.pages[1].text)
 
 
+def test_docling_gives_every_page_a_left_out_text_and_can_warm_up(
+    tmp_path: Path, docling_parser: DoclingParser
+) -> None:
+    docling_parser.warm_up()  # loads the models; a second call changes nothing
+    result = docling_parser.parse(write_pdf(tmp_path / "a.pdf", [TEXT, "", TEXT]))
+    assert all(isinstance(p.left_out, str) for p in result.pages)
+    assert TEXT not in result.pages[0].left_out  # body text is not "left out"
+
+
 def test_docling_does_not_ocr_a_picture_of_text(
     tmp_path: Path, docling_parser: DoclingParser
 ) -> None:
@@ -310,3 +333,20 @@ def test_docling_rejects_a_file_that_is_not_a_pdf(
     with pytest.raises(ExtractionError) as info:
         docling_parser.parse(path)
     assert "SECRET" not in str(info.value)
+
+
+def test_docling_in_small_batches_gives_the_same_pages_as_all_at_once(
+    tmp_path: Path, docling_parser: DoclingParser
+) -> None:
+    pages = [f"Page {n} has its own ordinary visible text number {n * 7}." for n in range(1, 6)]
+    path = write_pdf(tmp_path / "five.pdf", pages)
+    original = docling_parser.batch_pages
+    try:
+        docling_parser.batch_pages = None
+        whole = docling_parser.parse(path)
+        docling_parser.batch_pages = 2  # batches of 2, 2 and 1 page
+        batched = docling_parser.parse(path)
+    finally:
+        docling_parser.batch_pages = original
+    assert [p.page for p in batched.pages] == [1, 2, 3, 4, 5]
+    assert batched == whole  # every page: text, left-out text and error

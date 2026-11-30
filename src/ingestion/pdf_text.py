@@ -51,5 +51,18 @@ class PypdfParser:
 
     name = f"pypdf {importlib.metadata.version('pypdf')}"
 
+    def warm_up(self) -> None:
+        """Read one tiny page, so the first real document is not timed with first-use costs."""
+        import io
+
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        writer.add_blank_page(72, 72)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        buffer.seek(0)
+        PdfReader(buffer).pages[0].extract_text()
+
     def parse(self, path: Path) -> ParsedDocument:
         return extract_pdf(path)
