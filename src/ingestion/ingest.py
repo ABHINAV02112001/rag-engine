@@ -16,14 +16,12 @@ The console shows counts and document names only: never document text, and never
 """
 
 import argparse
-import hashlib
 import os
 import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from sqlalchemy import func, insert, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -32,6 +30,7 @@ from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Parser
 from src.common.models import Chunk, Document
+from src.ingestion.cache import file_sha256
 from src.ingestion.chunking import (
     EMBEDDING_MODEL,
     Encoder,
@@ -81,14 +80,6 @@ class PreparedDocument:
     @property
     def estimated_tokens(self) -> int:
         return sum(c.token_count for c in self.chunks)
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def storable_problem(text: str) -> str | None:

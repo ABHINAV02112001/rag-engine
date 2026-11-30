@@ -11,15 +11,26 @@
 What a parser misses compared with a second parser is a different count. It needs two parsers,
 so it arrives with the parser bake-off.
 
+Also here: the parsers that need the "bakeoff" dependency group (``uv sync --group bakeoff``).
+Their libraries are imported only when a parser runs, so the rest of the project works without
+them. PyMuPDF4LLM is licensed AGPL-3.0 (or commercially from Artifex): it is a bake-off
+comparison only, and nothing else in the project may import it.
+
 Only counts leave this module. Page text is never printed or logged.
 """
 
+import contextlib
+import importlib.metadata
+import io
+import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from src.common.interfaces import Parser
 from src.common.text import remove_nul_characters
-from src.common.types import PageText
+from src.common.types import PageText, ParsedDocument
+from src.ingestion.pdf_text import ExtractionError
 
 # A page with fewer visible (non-space) characters than this has no usable text layer.
 # Measured on the 87 eval PDFs (12,155 pages): all but 4 of the pages below 20 are also below 5,
@@ -108,3 +119,124 @@ def read_document(parser: Parser, path: Path) -> ReadDocument:
         characters_removed=removed_total,
     )
     return ReadDocument(pages=pages, report=report)
+
+
+# --- parsers from the "bakeoff" dependency group ---------------------------------------------
+
+DOCLING_MODELS_DIR = Path.home() / ".cache" / "docling" / "models"
+
+
+def _version(distribution: str) -> str:
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+
+class DoclingParser:
+    """Docling with OCR off: layout, headings and tables as Markdown, one string per page.
+
+    OCR (reading text out of page images) is OFF, always: Docling turns it on by default, and a
+    scanned PDF must come out with no text so that the scanned-PDF check can reject it. The
+    models are read from a local folder (download them once with
+    ``docling.utils.model_downloader.download_models``), so parsing never needs the network.
+
+    The name carries the version and the settings, so the parse cache keeps a separate entry
+    for every combination.
+    """
+
+    def __init__(self, models_dir: Path | None = None, table_mode: str = "accurate") -> None:
+        self.models_dir = Path(models_dir) if models_dir else DOCLING_MODELS_DIR
+        self.table_mode = table_mode
+        self._converter: Any = None  # built on first use, never copied between processes
+
+    @property
+    def name(self) -> str:
+        return f"docling {_version('docling-slim')} ocr=off tables={self.table_mode}"
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {**self.__dict__, "_converter": None}
+
+    def pipeline_options(self) -> Any:
+        from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
+
+        options = PdfPipelineOptions(do_ocr=False, artifacts_path=self.models_dir)
+        options.table_structure_options.mode = TableFormerMode(self.table_mode)
+        return options
+
+    def _get_converter(self) -> Any:
+        if self._converter is None:
+            from docling.datamodel.base_models import InputFormat
+            from docling.document_converter import DocumentConverter, PdfFormatOption
+
+            # Docling's warnings describe table cells. Keep only real errors, as with pypdf.
+            for logger in ("docling", "docling_ibm_models", "docling_core"):
+                logging.getLogger(logger).setLevel(logging.ERROR)
+            self._converter = DocumentConverter(
+                format_options={
+                    InputFormat.PDF: PdfFormatOption(pipeline_options=self.pipeline_options())
+                }
+            )
+        return self._converter
+
+    def parse(self, path: Path) -> ParsedDocument:
+        converter = self._get_converter()
+        try:
+            result = converter.convert(path)
+        except Exception as exc:
+            raise ExtractionError(
+                f"Docling could not read the file: {type(exc).__name__}"
+            ) from None
+        document = result.document
+        total = max(getattr(result.input, "page_count", 0), max(document.pages, default=0))
+        pages = []
+        for number in range(1, total + 1):
+            if number in document.pages:
+                # image_placeholder="" keeps Docling's "<!-- image -->" markers out of the text
+                text = document.export_to_markdown(page_no=number, image_placeholder="")
+                pages.append(PageText(page=number, text=text))
+            else:
+                pages.append(PageText(page=number, text="", error="missing from Docling output"))
+        return ParsedDocument(pages=pages)
+
+
+class PyMuPDF4LLMParser:
+    """PyMuPDF4LLM (AGPL-3.0, bake-off only): Markdown with tables, one string per page.
+
+    Version 0.2.4 with pymupdf 1.26.7 is used because newer versions need ``pymupdf-layout``,
+    whose licence could not be verified.
+    """
+
+    @property
+    def name(self) -> str:
+        return f"pymupdf4llm {_version('pymupdf4llm')} (pymupdf {_version('pymupdf')})"
+
+    def parse(self, path: Path) -> ParsedDocument:
+        # The library prints an advertisement for another package when it loads. Drop all output.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            import pymupdf
+            import pymupdf4llm
+
+            try:
+                document = pymupdf.open(str(path))
+            except Exception as exc:
+                raise ExtractionError(f"cannot open PDF: {type(exc).__name__}") from None
+            try:
+                if document.needs_pass:
+                    raise ExtractionError("cannot open PDF: a password is needed")
+                # is_encrypted turns False once the empty password has opened the file,
+                # so ask the file's own metadata instead
+                encrypted = bool((document.metadata or {}).get("encryption"))
+                count = document.page_count
+                chunks = pymupdf4llm.to_markdown(document, page_chunks=True, show_progress=False)
+            except ExtractionError:
+                raise
+            except Exception as exc:
+                raise ExtractionError(
+                    f"pymupdf4llm could not read the file: {type(exc).__name__}"
+                ) from None
+            finally:
+                document.close()
+        by_page = {int(c["metadata"]["page"]): str(c["text"]) for c in chunks}
+        pages = [PageText(page=n, text=by_page.get(n, "")) for n in range(1, count + 1)]
+        return ParsedDocument(pages=pages, encrypted=encrypted)

@@ -21,6 +21,12 @@ dependencies = [
 package = false
 
 [dependency-groups]
+bakeoff = [
+    "docling-slim[convert-core,format-docx,format-pdf-docling,models-local]>=2.154.0,<3",
+    "opencv-python-headless>=4.10",
+    "pymupdf==1.26.7",
+    "pymupdf4llm==0.2.4",
+]
 dev = [
     "pre-commit>=4.7.0",
     "pre-commit-uv>=4.4.3",
