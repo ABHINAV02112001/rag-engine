@@ -7,7 +7,13 @@ from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from src.common.db import make_engine
-from src.common.models import EMBEDDING_DIMENSIONS, Base, Chunk, Document
+from src.common.models import (
+    EMBEDDING_DIMENSIONS,
+    Base,
+    Chunk,
+    Document,
+    EmbeddingCacheEntry,
+)
 from tests.conftest import alembic_config, temporary_database
 
 VECTOR = [0.0] * EMBEDDING_DIMENSIONS
@@ -313,3 +319,154 @@ def test_counts_within_the_rules_are_stored(session: Session) -> None:
         10,
         3,
     )
+
+
+# --- migration 0003: the embedding cache, a new table and nothing else ----------------------
+
+HASH_A = "a" * 64
+HASH_B = "b" * 64
+
+
+@pytest.fixture
+def cache_session(session: Session) -> Session:
+    session.execute(text("TRUNCATE embedding_cache"))
+    session.commit()
+    return session
+
+
+def cache_entry(**overrides) -> EmbeddingCacheEntry:
+    values = {
+        "workspace_id": "w1",
+        "embedding_model": "model-a",
+        "text_sha256": HASH_A,
+        "embedding": VECTOR,
+        "token_count": 5,
+    }
+    values.update(overrides)
+    return EmbeddingCacheEntry(**values)
+
+
+def test_migration_0003_adds_only_the_cache_table_and_leaves_every_row_untouched() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0002")
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join(f"{i / EMBEDDING_DIMENSIONS:.6f}" for i in range(1536)) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser) VALUES ('w1', 'doc', 'abc', 3, 'pypdf 7.2.0')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model) VALUES "
+                        "('w1', 1, 0, 'some text', 2, '{1,2}', :v, 'model-a')"
+                    ),
+                    {"v": vector},
+                )
+
+            def snapshot():
+                with engine.connect() as conn:
+                    documents = [tuple(r) for r in conn.execute(text(DOCUMENT_ROWS))]
+                    chunks = [tuple(r) for r in conn.execute(text(CHUNK_ROWS))]
+                return documents, chunks
+
+            before = snapshot()
+            tables_before = set(inspect(engine).get_table_names())
+            columns_before = {
+                t: repr(inspect(engine).get_columns(t)) for t in ("documents", "chunks")
+            }
+            assert "embedding_cache" not in tables_before
+
+            command.upgrade(config, "0003")
+            assert snapshot() == before
+            assert set(inspect(engine).get_table_names()) == tables_before | {"embedding_cache"}
+            for table, columns in columns_before.items():
+                assert repr(inspect(engine).get_columns(table)) == columns
+
+            command.downgrade(config, "0002")
+            assert snapshot() == before
+            assert set(inspect(engine).get_table_names()) == tables_before
+
+            command.upgrade(config, "0003")  # and forward again
+            assert snapshot() == before
+        finally:
+            engine.dispose()
+
+
+def test_the_cache_table_has_a_1536_number_vector_and_no_nullable_columns(engine) -> None:
+    columns = {c["name"]: c for c in inspect(engine).get_columns("embedding_cache")}
+    assert set(columns) == {
+        "workspace_id",
+        "embedding_model",
+        "text_sha256",
+        "embedding",
+        "token_count",
+        "created_at",
+    }
+    assert not any(c["nullable"] for c in columns.values())
+    with engine.connect() as conn:
+        column_type = conn.execute(
+            text(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid = 'embedding_cache'::regclass AND attname = 'embedding'"
+            )
+        ).scalar_one()
+    assert column_type == "vector(1536)"
+
+
+def test_the_cache_stores_no_document_text(engine) -> None:
+    names = {c["name"] for c in inspect(engine).get_columns("embedding_cache")}
+    assert not {"text", "content", "chunk_text"} & names
+
+
+def test_the_same_key_cannot_be_stored_twice(cache_session: Session) -> None:
+    cache_session.add(cache_entry())
+    cache_session.flush()
+    cache_session.add(cache_entry())
+    with pytest.raises(IntegrityError):
+        cache_session.flush()
+
+
+def test_the_same_text_hash_is_fine_for_another_model_or_workspace(
+    cache_session: Session,
+) -> None:
+    cache_session.add_all(
+        [
+            cache_entry(),
+            cache_entry(embedding_model="model-b"),
+            cache_entry(workspace_id="w2"),
+            cache_entry(text_sha256=HASH_B),
+        ]
+    )
+    cache_session.commit()
+    assert cache_session.query(EmbeddingCacheEntry).count() == 4
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"workspace_id": ""},
+        {"embedding_model": ""},
+        {"text_sha256": "abc"},  # not a SHA-256
+        {"text_sha256": "A" * 64},  # upper case: we always store lower case
+        {"token_count": -1},
+    ],
+)
+def test_the_cache_refuses_bad_rows(cache_session: Session, overrides: dict) -> None:
+    cache_session.add(cache_entry(**overrides))
+    with pytest.raises(IntegrityError):
+        cache_session.flush()
+
+
+def test_cached_vectors_outlive_the_document_they_were_made_for(cache_session: Session) -> None:
+    document = add_document(cache_session)
+    cache_session.add(cache_entry())
+    cache_session.commit()
+    cache_session.delete(document)
+    cache_session.commit()
+    assert cache_session.query(EmbeddingCacheEntry).count() == 1

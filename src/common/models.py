@@ -5,6 +5,8 @@ Rules the tables enforce, not just the code:
   * A chunk's workspace must be its document's workspace (a composite foreign key).
   * Every vector is stored with the name of the embedding model that made it.
   * Deleting a document deletes its chunks.
+  * The embedding cache is keyed by workspace, model name and text hash, so a vector is never
+    reused for a different model or another workspace. It holds no document text.
 
 Change the tables only through a new Alembic migration in migrations/versions/.
 """
@@ -19,6 +21,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
     func,
@@ -99,4 +102,27 @@ class Chunk(Base):
         CheckConstraint("cardinality(pages) > 0", name="ck_chunks_pages_not_empty"),
         # Searches always filter on these two first.
         Index("ix_chunks_workspace_model", "workspace_id", "embedding_model"),
+    )
+
+
+class EmbeddingCacheEntry(Base):
+    """A vector that was paid for once, found again by the hash of the exact text embedded."""
+
+    __tablename__ = "embedding_cache"
+
+    workspace_id: Mapped[str] = mapped_column(Text)
+    embedding_model: Mapped[str] = mapped_column(Text)
+    text_sha256: Mapped[str] = mapped_column(Text)  # SHA-256 (hex) of the text sent, as UTF-8
+    embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
+    token_count: Mapped[int] = mapped_column(Integer)  # to report how many tokens a hit saved
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "workspace_id", "embedding_model", "text_sha256", name="pk_embedding_cache"
+        ),
+        CheckConstraint("workspace_id <> ''", name="ck_embedding_cache_workspace_not_empty"),
+        CheckConstraint("embedding_model <> ''", name="ck_embedding_cache_model_not_empty"),
+        CheckConstraint("text_sha256 ~ '^[0-9a-f]{64}$'", name="ck_embedding_cache_sha256"),
+        CheckConstraint("token_count >= 0", name="ck_embedding_cache_tokens"),
     )
