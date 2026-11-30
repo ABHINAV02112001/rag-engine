@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from src.common.db import make_engine
 from src.common.models import (
     EMBEDDING_DIMENSIONS,
+    SOURCE_FORMAT_RULE,
+    SOURCE_FORMATS,
     Base,
     Chunk,
     Document,
@@ -470,3 +472,184 @@ def test_cached_vectors_outlive_the_document_they_were_made_for(cache_session: S
     cache_session.delete(document)
     cache_session.commit()
     assert cache_session.query(EmbeddingCacheEntry).count() == 1
+
+
+# --- migration 0004: file format and section path, two columns and nothing else -------------
+
+
+def test_migration_0004_leaves_every_existing_row_untouched_and_is_fully_reversible() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0003")
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join(f"{i / EMBEDDING_DIMENSIONS:.6f}" for i in range(1536)) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser) VALUES ('w1', 'doc', 'abc', 3, 'pypdf 7.2.0')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model) VALUES "
+                        "('w1', 1, 0, 'some text', 2, '{1,2}', :v, 'model-a')"
+                    ),
+                    {"v": vector},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO embedding_cache (workspace_id, embedding_model, text_sha256, "
+                        "embedding, token_count) VALUES ('w1', 'model-a', :h, :v, 2)"
+                    ),
+                    {"h": "a" * 64, "v": vector},
+                )
+
+            def snapshot():
+                with engine.connect() as conn:
+                    documents = [tuple(r) for r in conn.execute(text(DOCUMENT_ROWS))]
+                    chunks = [tuple(r) for r in conn.execute(text(CHUNK_ROWS))]
+                    cache = [
+                        tuple(r)
+                        for r in conn.execute(
+                            text("SELECT ctid::text, * FROM embedding_cache ORDER BY text_sha256")
+                        )
+                    ]
+                return documents, chunks, cache
+
+            def columns(table: str) -> set[str]:
+                return {c["name"] for c in inspect(engine).get_columns(table)}
+
+            before = snapshot()
+            documents_before, chunks_before = columns("documents"), columns("chunks")
+            tables_before = set(inspect(engine).get_table_names())
+
+            command.upgrade(config, "0004")
+            assert snapshot() == before  # no row was rewritten or changed
+            assert columns("documents") == documents_before | {"source_format"}
+            assert columns("chunks") == chunks_before | {"section"}
+            assert set(inspect(engine).get_table_names()) == tables_before
+            with engine.connect() as conn:
+                added = (
+                    conn.execute(text("SELECT source_format FROM documents")).scalar_one(),
+                    conn.execute(text("SELECT section FROM chunks")).scalar_one(),
+                )
+            assert added == ("pdf", None)  # existing documents are PDFs, chunks have no section
+
+            command.downgrade(config, "0003")
+            assert snapshot() == before
+            assert columns("documents") == documents_before
+            assert columns("chunks") == chunks_before
+            constraints = {c["name"] for c in inspect(engine).get_check_constraints("documents")}
+            assert "ck_documents_source_format" not in constraints
+
+            command.upgrade(config, "0004")  # and forward again
+            assert snapshot() == before
+        finally:
+            engine.dispose()
+
+
+def test_migration_0004_downgrade_drops_the_section_paths_of_other_formats_and_nothing_else() -> (
+    None
+):
+    with temporary_database() as url:
+        config = alembic_config(url)
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join("0" for _ in range(1536)) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser, source_format) VALUES ('w1', 'notes', 'abc', 1, 'docx', 'docx')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model, section) VALUES "
+                        "('w1', 1, 0, 'body', 1, '{1}', :v, 'model-a', '{Report,Results}')"
+                    ),
+                    {"v": vector},
+                )
+            command.downgrade(config, "0003")
+            with engine.connect() as conn:
+                row = conn.execute(text("SELECT text, pages, embedding_model FROM chunks")).one()
+            assert tuple(row) == ("body", [1], "model-a")  # the chunk itself is intact
+        finally:
+            engine.dispose()
+
+
+def test_a_document_is_a_pdf_unless_it_says_otherwise(session: Session) -> None:
+    document = add_document(session)
+    session.commit()
+    assert session.query(Document.source_format).filter_by(id=document.id).scalar() == "pdf"
+
+
+@pytest.mark.parametrize("source_format", SOURCE_FORMATS)
+def test_every_listed_format_can_be_stored(session: Session, source_format: str) -> None:
+    session.add(
+        Document(
+            workspace_id="w1",
+            name="d",
+            file_sha256="abc",
+            page_count=1,
+            parser="p",
+            source_format=source_format,
+        )
+    )
+    session.commit()
+    assert session.query(Document.source_format).scalar() == source_format
+
+
+@pytest.mark.parametrize("source_format", ["rtf", "", "PDF", "pdf "])
+def test_an_unknown_format_is_refused(session: Session, source_format: str) -> None:
+    session.add(
+        Document(
+            workspace_id="w1",
+            name="d",
+            file_sha256="abc",
+            page_count=1,
+            parser="p",
+            source_format=source_format,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_a_document_must_have_a_format(session: Session) -> None:
+    session.execute(text("SELECT 1"))
+    with pytest.raises(IntegrityError):
+        session.execute(
+            text(
+                "INSERT INTO documents (workspace_id, name, file_sha256, page_count, parser, "
+                "source_format) VALUES ('w1', 'd', 'abc', 1, 'p', NULL)"
+            )
+        )
+
+
+def test_the_format_list_in_the_models_matches_the_migration() -> None:
+    assert SOURCE_FORMATS == ("pdf", "markdown", "text", "html", "docx")
+    rule = SOURCE_FORMAT_RULE
+    assert rule == "source_format IN ('pdf', 'markdown', 'text', 'html', 'docx')"
+
+
+def test_a_chunk_section_is_stored_in_order_and_may_be_empty_or_missing(session: Session) -> None:
+    document = add_document(session)
+    session.add_all(
+        [
+            make_chunk(document, chunk_index=0, section=["Annual report", "Résultats 日本語"]),
+            make_chunk(document, chunk_index=1, section=[]),
+            make_chunk(document, chunk_index=2),  # no section given: NULL
+        ]
+    )
+    session.commit()
+    rows = session.query(Chunk.chunk_index, Chunk.section).order_by(Chunk.chunk_index).all()
+    assert [tuple(r) for r in rows] == [
+        (0, ["Annual report", "Résultats 日本語"]),
+        (1, []),
+        (2, None),
+    ]

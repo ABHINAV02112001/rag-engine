@@ -41,6 +41,11 @@ TEXT_COUNTS_RULE = (
 )
 
 
+# The file formats a document can come from. Only PDFs have real pages.
+SOURCE_FORMATS = ("pdf", "markdown", "text", "html", "docx")
+SOURCE_FORMAT_RULE = "source_format IN (" + ", ".join(f"'{f}'" for f in SOURCE_FORMATS) + ")"
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -61,6 +66,8 @@ class Document(Base):
     characters_parsed: Mapped[int | None] = mapped_column(Integer)  # before cleaning
     characters_removed: Mapped[int | None] = mapped_column(Integer)  # by our cleaning
     pages_without_text: Mapped[int | None] = mapped_column(Integer)
+    # The kind of file: PDFs are cited by page, the other formats by section.
+    source_format: Mapped[str] = mapped_column(Text, server_default="pdf")
 
     __table_args__ = (
         UniqueConstraint("workspace_id", "name", name="uq_documents_workspace_name"),
@@ -68,6 +75,7 @@ class Document(Base):
         UniqueConstraint("id", "workspace_id", name="uq_documents_id_workspace"),
         CheckConstraint("workspace_id <> ''", name="ck_documents_workspace_not_empty"),
         CheckConstraint(TEXT_COUNTS_RULE, name="ck_documents_text_counts"),
+        CheckConstraint(SOURCE_FORMAT_RULE, name="ck_documents_source_format"),
     )
 
 
@@ -83,6 +91,9 @@ class Chunk(Base):
     text: Mapped[str] = mapped_column(Text)
     token_count: Mapped[int] = mapped_column(Integer)
     pages: Mapped[list[int]] = mapped_column(ARRAY(Integer))  # 1-based PDF pages, ascending
+    # The headings this chunk sits under, outermost first. NULL for PDF chunks and for chunks
+    # stored before this column existed; the other formats are cited by it.
+    section: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
     embedding_model: Mapped[str] = mapped_column(Text)  # the model that made ``embedding``
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
