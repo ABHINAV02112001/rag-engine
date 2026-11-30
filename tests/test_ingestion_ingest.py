@@ -2,16 +2,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic import command as alembic_command
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 import src.ingestion.ingest as ingest_module
 import src.ingestion.parsers as parsers
 import src.ingestion.pdf_text as pdf_text
 from src.common.config import Settings
+from src.common.db import make_engine
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.common.types import PageText, ParsedDocument
+from src.ingestion.cache import EmbeddingCache
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
@@ -25,6 +28,7 @@ from src.ingestion.ingest import (
     storable_problem,
     store_document,
 )
+from tests.conftest import alembic_config, temporary_database
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 from tests.test_ingestion_chunking import WordEncoder, words
 
@@ -34,9 +38,8 @@ pytestmark = pytest.mark.usefixtures("session")  # gives every test empty tables
 class FakeEmbedder:
     """Embeds without a network. Billed tokens equal the number of words (our fake tokens)."""
 
-    model = EMBEDDING_MODEL
-
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, model: str = EMBEDDING_MODEL) -> None:
+        self.model = model
         self.error = error
         self.requests: list[list[str]] = []
 
@@ -62,6 +65,13 @@ class ForbiddenEmbedder:
 @pytest.fixture
 def factory(engine) -> sessionmaker[Session]:
     return sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.fixture(autouse=True)
+def empty_embedding_cache(engine) -> None:
+    """Vectors cached by one test must not be found by the next."""
+    with engine.begin() as connection:
+        connection.execute(text("TRUNCATE embedding_cache"))
 
 
 def make_doc(
@@ -200,10 +210,10 @@ def test_a_file_that_changed_is_reported_and_never_overwritten(tmp_path, factory
 
 def test_a_document_row_without_vectors_for_this_model_is_embedded(tmp_path, factory) -> None:
     doc = make_doc(tmp_path, "a", [words(0, 40)])
-    run([doc], factory, FakeEmbedder(), model="model-one")
+    run([doc], factory, FakeEmbedder(model="model-one"), model="model-one")
     plan = plan_documents([doc], factory, "model-two")
     assert plan[0].state == "pending"
-    run([doc], factory, FakeEmbedder(), model="model-two")
+    run([doc], factory, FakeEmbedder(model="model-two"), model="model-two")
     assert counts(factory) == (1, 2)  # one document, one vector set per model
 
 
@@ -241,7 +251,7 @@ def test_an_embedding_error_stops_the_run_and_stores_nothing_for_that_document(
     first = make_doc(tmp_path, "first", [words(0, 30)])
     embedder = FakeEmbedder()
     run([first], factory, embedder)
-    second = make_doc(tmp_path, "second", [words(0, 30)])
+    second = make_doc(tmp_path, "second", [words(30, 30)])
     broken = FakeEmbedder(error=EmbeddingError("embedding request failed: APIError (status 500)"))
 
     result = run([first, second], factory, broken)
@@ -518,7 +528,7 @@ def test_money_spent_on_a_document_that_could_not_be_stored_is_counted(
 
 def test_wasted_spend_counts_toward_the_cost_cap(tmp_path, factory, monkeypatch) -> None:
     fail_storing(monkeypatch, "a")
-    docs = [make_doc(tmp_path, "a", [words(0, 100)]), make_doc(tmp_path, "b", [words(0, 100)])]
+    docs = [make_doc(tmp_path, "a", [words(0, 100)]), make_doc(tmp_path, "b", [words(100, 100)])]
     embedder = FakeEmbedder()
     # The cap allows 150 tokens. Document "a" uses 100 of them, even though it is not stored,
     # so document "b" (another 100) must be refused. If wasted spend were ignored it would run.
@@ -712,3 +722,182 @@ def test_without_a_chunker_the_fixed_size_chunks_are_still_used(tmp_path, factor
     with factory() as s:
         counts_ = s.execute(select(Chunk.token_count).order_by(Chunk.chunk_index)).scalars().all()
     assert counts_ == [800, 800, 600]  # the 800-token windows with 100 overlap, as before
+
+
+# --- the embedding cache -------------------------------------------------------------------
+
+
+def stored_vectors(factory) -> list[list[float]]:
+    with factory() as s:
+        rows = s.scalars(select(Chunk.embedding).order_by(Chunk.document_id, Chunk.chunk_index))
+        return [[float(x) for x in v] for v in rows]
+
+
+def forget_documents(factory) -> None:
+    """Delete every document (and its chunks) but keep the cached vectors."""
+    with factory() as s, s.begin():
+        s.execute(text("DELETE FROM documents"))
+
+
+def cache_row_count(factory) -> int:
+    with factory() as s:
+        return s.scalar(text("SELECT count(*) FROM embedding_cache"))
+
+
+def test_a_real_run_fills_the_cache_with_one_row_per_distinct_chunk(tmp_path, factory) -> None:
+    run([make_doc(tmp_path, "a", [words(0, 2000)])], factory, FakeEmbedder())  # 3 chunks
+    assert cache_row_count(factory) == 3
+
+
+def test_a_document_embedded_but_not_stored_costs_nothing_the_second_time(
+    tmp_path, factory, monkeypatch
+) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 100)])
+    real_store = ingest_module.store_document
+    monkeypatch.setattr(ingest_module, "store_document", lambda *args: 1 / 0)
+    first = run([doc], factory, FakeEmbedder())
+    assert first.workspaces["ws"].billed_tokens == 100 and counts(factory) == (0, 0)
+
+    monkeypatch.setattr(ingest_module, "store_document", real_store)
+    embedder = FakeEmbedder()
+    second = run([doc], factory, embedder)
+    assert embedder.requests == []  # the vectors were paid for in the first run
+    summary = second.workspaces["ws"]
+    assert summary.billed_tokens == 0 and summary.stored_now == 1
+    assert summary.reused_chunks == 1 and summary.saved_tokens == 100
+    assert counts(factory) == (1, 1)
+
+
+def test_when_everything_is_cached_even_a_tiny_cost_cap_is_not_reached(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 2000)]), make_doc(tmp_path, "b", [words(0, 50)])]
+    run(docs, factory, FakeEmbedder())
+    before = stored_vectors(factory)
+    forget_documents(factory)
+
+    result = run(docs, factory, ForbiddenEmbedder(), max_cost_usd=1e-12)
+    assert result.ok and result.stopped_because is None
+    assert result.workspaces["ws"].billed_tokens == 0 and counts(factory) == (2, 4)
+    assert stored_vectors(factory) == before  # the same vectors, on the same chunks
+
+
+def test_a_run_stopped_by_the_cap_keeps_paid_vectors_for_the_next_run(tmp_path, factory) -> None:
+    small = make_doc(tmp_path, "small", [words(0, 100)])
+    big = make_doc(tmp_path, "big", [words(0, 3000)])
+    first = run([small, big], factory, FakeEmbedder(), max_cost_usd=0.00001)
+    assert "cost cap" in first.stopped_because
+    assert cache_row_count(factory) == 1  # only "small" was ever sent
+
+    embedder = FakeEmbedder()
+    run([small, big], factory, embedder, max_cost_usd=1.0)
+    assert sum(len(r) for r in embedder.requests) == 5  # only the big document chunks
+
+
+def test_a_failed_request_keeps_the_earlier_documents_vectors(tmp_path, factory) -> None:
+    first = make_doc(tmp_path, "first", [words(0, 30)])
+    second = make_doc(tmp_path, "second", [words(30, 30)])
+    broken = FakeEmbedder(error=EmbeddingError("embedding request failed: APIError (status 500)"))
+    run([first], factory, FakeEmbedder())
+    forget_documents(factory)
+    result = run([first, second], factory, broken)
+    assert "status 500" in result.stopped_because
+    assert broken.requests == [[words(30, 30)]]  # "first" came from the cache; only "second" sent
+    assert counts(factory) == (1, 1)
+
+
+def test_the_same_text_in_another_workspace_is_embedded_again(tmp_path, factory) -> None:
+    run([make_doc(tmp_path, "a", [words(0, 40)], workspace="ws1")], factory, FakeEmbedder())
+    embedder = FakeEmbedder()
+    run([make_doc(tmp_path, "a", [words(0, 40)], workspace="ws2")], factory, embedder)
+    assert sum(len(r) for r in embedder.requests) == 1
+    assert cache_row_count(factory) == 2
+
+
+def test_a_text_repeated_in_two_documents_of_one_workspace_is_sent_once(tmp_path, factory) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 40)]), make_doc(tmp_path, "b", [words(0, 40)])]
+    embedder = FakeEmbedder()
+    result = run(docs, factory, embedder)
+    assert sum(len(r) for r in embedder.requests) == 1
+    summary = result.workspaces["ws"]
+    assert summary.billed_tokens == 40 and summary.reused_chunks == 1 and summary.saved_tokens == 40
+    assert counts(factory) == (2, 2)
+
+
+def test_a_dry_run_reads_the_cache_and_writes_nothing(tmp_path, factory, capsys) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 2000)]), make_doc(tmp_path, "b", [words(0, 50)])]
+    run([docs[0]], factory, FakeEmbedder())  # document a: 3 chunks, 2,200 tokens
+    rows_before = cache_row_count(factory)
+    forget_documents(factory)
+
+    result = run(docs, factory, None, dry_run=True)
+    summary = result.workspaces["ws"]
+    assert summary.chunks == 4 and summary.reused_chunks == 3  # the three chunks of a are cached
+    assert summary.saved_tokens == 2200 and summary.billed_tokens == 0
+    assert cache_row_count(factory) == rows_before and counts(factory) == (0, 0)
+
+    print_result(result, dry_run=True, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "embedding cache: 3 of 4 chunks reused, 1 to send" in out
+    assert "tokens saved by the cache: 2,200" in out and "still to send: 50 tokens" in out
+
+
+def test_an_empty_cache_dry_run_estimates_the_full_cost(tmp_path, factory, capsys) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 50)])], factory, None, dry_run=True)
+    summary = result.workspaces["ws"]
+    assert summary.reused_chunks == 0 and summary.saved_tokens == 0
+    print_result(result, dry_run=True, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "embedding cache: 0 of 1 chunks reused, 1 to send" in out
+    assert "tokens saved by the cache: 0" in out and "still to send: 50 tokens" in out
+
+
+def test_a_real_run_report_shows_the_cache_lines(tmp_path, factory, capsys) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 50)])
+    run([doc], factory, FakeEmbedder())
+    forget_documents(factory)
+    result = run([doc], factory, ForbiddenEmbedder())
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "embedding cache: 1 of 1 chunks reused, 0 to send" in out
+    assert "tokens saved by the cache: 50" in out and "billed tokens: 0" in out
+
+
+def test_a_cache_that_cannot_be_written_is_reported_but_the_document_is_stored(
+    tmp_path, factory, monkeypatch, capsys
+) -> None:
+    broken = EmbeddingCache(factory)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("SECRET-DETAIL the database said no")
+
+    monkeypatch.setattr(broken, "store", refuse)
+    result = run(
+        [make_doc(tmp_path, "a", [words(0, 40)])], factory, FakeEmbedder(), embedding_cache=broken
+    )
+    assert result.ok and counts(factory) == (1, 1)
+    assert result.workspaces["ws"].cache_write_failures == 1
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    out = capsys.readouterr().out
+    assert "WARNING: 1 requests could not be saved to the cache" in out
+    assert "SECRET-DETAIL" not in out
+
+
+def test_an_embedder_for_another_model_than_the_one_stored_is_refused(tmp_path, factory) -> None:
+    doc = make_doc(tmp_path, "a", [words(0, 40)])
+    result = run([doc], factory, FakeEmbedder(model="model-b"), model="model-a")
+    summary = result.workspaces["ws"]
+    assert summary.failed == [("a", "could not embed: ValueError")]
+    assert counts(factory) == (0, 0) and cache_row_count(factory) == 0
+
+
+def test_the_command_says_so_when_the_cache_table_is_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    with temporary_database(migrate=False) as url:
+        alembic_command.upgrade(alembic_config(url), "0002")  # a database from before this step
+        old_engine = make_engine(url)
+        try:
+            monkeypatch.setattr(ingest_module, "make_engine", lambda: old_engine)
+            assert main(["--dry-run"]) == 2
+        finally:
+            old_engine.dispose()
+    assert "embedding cache table is missing" in capsys.readouterr().out

@@ -11,6 +11,9 @@ Safety:
   * Documents already stored (same name, same file hash, vectors from this model) are skipped,
     so rerunning never pays twice. A stored document whose file changed is reported, not touched.
   * ``--max-cost-usd`` stops the run before spending past the cap. Finished documents stay stored.
+  * Vectors already paid for are reused (the embedding cache, src/ingestion/cache.py): only
+    chunks never embedded before, for this workspace and model, are sent to OpenAI. A dry run
+    reads the cache too, so its estimate is what a real run would spend.
 
 The console shows counts and document names only: never document text, and never a key.
 """
@@ -23,14 +26,14 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import func, insert, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Parser
 from src.common.models import Chunk, Document
-from src.ingestion.cache import file_sha256
+from src.ingestion.cache import EmbeddingCache, embed_with_cache, file_sha256
 from src.ingestion.chunking import (
     EMBEDDING_MODEL,
     Chunker,
@@ -274,6 +277,9 @@ class WorkspaceSummary:
     estimated_tokens: int = 0  # tokens counted by our tokenizer
     billed_tokens: int = 0  # tokens OpenAI says it charged for (real runs only)
     wasted_tokens: int = 0  # part of billed_tokens that bought nothing we could store
+    reused_chunks: int = 0  # chunks that needed no request (cached, or a repeat)
+    saved_tokens: int = 0  # the token counts of those chunks
+    cache_write_failures: int = 0  # requests whose vectors could not be saved to the cache
 
 
 @dataclass
@@ -303,6 +309,7 @@ def ingest(
     limit_docs: int | None = None,
     model: str = EMBEDDING_MODEL,
     progress: Callable[[str], None] | None = None,
+    embedding_cache: EmbeddingCache | None = None,
 ) -> IngestResult:
     """Embed and store the documents (or, with dry_run, only count what that would take)."""
     if not dry_run and embedder is None:
@@ -310,6 +317,7 @@ def ingest(
     started = time.perf_counter()
     summaries = {w: WorkspaceSummary(w) for w in dict.fromkeys(d.workspace for d in docs)}
     say = progress or (lambda message: None)
+    vector_cache = embedding_cache or EmbeddingCache(session_factory)
 
     pending: list[CorpusDocument] = []
     for planned in plan_documents(docs, session_factory, model):
@@ -357,9 +365,18 @@ def ingest(
         if prepared.report is not None and prepared.report.flagged:
             summary.flagged.append((prepared.name, prepared.report.describe()))
         if dry_run:
+            plan = vector_cache.plan(
+                prepared.workspace,
+                model,
+                [c.text for c in prepared.chunks],
+                [c.token_count for c in prepared.chunks],
+            )
+            summary.reused_chunks += plan.reused_chunks
+            summary.saved_tokens += plan.saved_tokens
             say(
                 f"[{done}/{len(pending)}] {prepared.workspace}/{prepared.name}: "
                 f"{len(prepared.chunks)} chunks, {prepared.estimated_tokens:,} tokens"
+                f"{reuse_note(plan.reused_chunks, plan.saved_tokens)}"
                 f"{text_notes(prepared.report)}"
             )
             continue
@@ -370,11 +387,15 @@ def ingest(
 
         label = f"{prepared.workspace}/{prepared.name}"
         try:
-            embedded = embed_texts(
+            embedded = embed_with_cache(
                 embedder,  # type: ignore[arg-type]  # checked above: real runs have an embedder
+                vector_cache,
+                prepared.workspace,
+                model,
                 [c.text for c in prepared.chunks],
                 [c.token_count for c in prepared.chunks],
                 before_request=guard,
+                embed=embed_texts,
             )
         except (BudgetExceeded, EmbeddingError) as exc:
             # Requests that succeeded before the failure were still charged for.
@@ -393,6 +414,9 @@ def ingest(
 
         # The money is spent the moment the embedding comes back, whatever happens next.
         pay(summary, embedded.billed_tokens)
+        summary.reused_chunks += embedded.reused_chunks
+        summary.saved_tokens += embedded.saved_tokens
+        summary.cache_write_failures += embedded.cache_write_failures
         try:
             store_document(session_factory, prepared, embedded.vectors, model)
         except Exception as exc:  # report the type only and carry on
@@ -410,6 +434,8 @@ def ingest(
         say(
             f"[{done}/{len(pending)}] {label}: stored {len(prepared.chunks)} chunks, "
             f"{embedded.billed_tokens:,} tokens billed (total ${cost_usd(billed_total):.4f})"
+            f"{reuse_note(embedded.reused_chunks, embedded.saved_tokens)}"
+            f"{cache_write_note(embedded.cache_write_failures)}"
             f"{text_notes(prepared.report)}"
         )
     result.seconds = time.perf_counter() - started
@@ -417,6 +443,18 @@ def ingest(
 
 
 # --- printing --------------------------------------------------------------------------------
+
+
+def reuse_note(reused_chunks: int, saved_tokens: int) -> str:
+    if not reused_chunks:
+        return ""
+    return f"; {reused_chunks} chunks reused from the cache ({saved_tokens:,} tokens)"
+
+
+def cache_write_note(failures: int) -> str:
+    if not failures:
+        return ""
+    return f"; WARNING: {failures} requests could not be saved to the cache"
 
 
 def text_notes(report: TextReport | None) -> str:
@@ -446,6 +484,9 @@ def _total(result: IngestResult) -> WorkspaceSummary:
         total.estimated_tokens += s.estimated_tokens
         total.billed_tokens += s.billed_tokens
         total.wasted_tokens += s.wasted_tokens
+        total.reused_chunks += s.reused_chunks
+        total.saved_tokens += s.saved_tokens
+        total.cache_write_failures += s.cache_write_failures
     return total
 
 
@@ -465,6 +506,19 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
     print(
         f"price: ${EMBEDDING_PRICE_PER_MILLION} per million tokens   cost cap: ${max_cost_usd:.2f}"
     )
+    cached = _total(result)
+    print(
+        f"embedding cache: {cached.reused_chunks:,} of {cached.chunks:,} chunks reused, "
+        f"{cached.chunks - cached.reused_chunks:,} to send"
+    )
+    still_to_send = cached.estimated_tokens - cached.saved_tokens
+    print(
+        f"tokens saved by the cache: {cached.saved_tokens:,} "
+        f"(${cost_usd(cached.saved_tokens):.4f}); still to send: {still_to_send:,} tokens "
+        f"(${cost_usd(still_to_send):.4f})"
+    )
+    if cached.cache_write_failures:
+        print(f"WARNING: {cached.cache_write_failures} requests could not be saved to the cache")
     if not dry_run:
         total = _total(result)
         print(
@@ -523,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
         )
+        return 2
+    if not inspect(engine).has_table("embedding_cache"):
+        print("the embedding cache table is missing: run  uv run alembic upgrade head  first")
         return 2
 
     embedder: Embedder | None = None

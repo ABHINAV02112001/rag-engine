@@ -1,10 +1,22 @@
+import hashlib
 import pickle
 from pathlib import Path
 
 import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import sessionmaker
 
+from src.common.models import EMBEDDING_DIMENSIONS, EmbeddingCacheEntry
 from src.common.types import PageText, ParsedDocument
-from src.ingestion.cache import CachedParser, ParseCache, file_sha256
+from src.ingestion.cache import (
+    CachedParser,
+    EmbeddingCache,
+    ParseCache,
+    embed_with_cache,
+    file_sha256,
+    text_sha256,
+)
+from src.ingestion.embedder import EmbeddingError, EmbeddingResult
 
 DOCUMENT = ParsedDocument(
     pages=[
@@ -233,3 +245,257 @@ def test_a_cached_parser_can_be_sent_to_a_worker_process(cache: ParseCache) -> N
     parser = CachedParser(CountingParser(), cache)
     copy = pickle.loads(pickle.dumps(parser))  # what a process pool does
     assert copy.name == parser.name and copy.cache.root == parser.cache.root
+
+
+# --- the embedding cache -----------------------------------------------------------------------
+
+MODEL = "model-a"
+
+
+def vector_for(text_: str) -> list[float]:
+    """A vector that depends only on the text, so a wrong vector can always be spotted."""
+    v = [0.0] * EMBEDDING_DIMENSIONS
+    v[int(hashlib.sha256(text_.encode()).hexdigest(), 16) % EMBEDDING_DIMENSIONS] = 1.0
+    return v
+
+
+class FakeEmbedder:
+    """Embeds without a network. Billed tokens are the number of words."""
+
+    def __init__(self, model: str = MODEL, fail_on_request: int | None = None) -> None:
+        self.model = model
+        self.fail_on_request = fail_on_request
+        self.requests: list[list[str]] = []
+
+    @property
+    def sent(self) -> list[str]:
+        return [t for request in self.requests for t in request]
+
+    def embed_batch(self, texts) -> EmbeddingResult:
+        self.requests.append(list(texts))
+        if self.fail_on_request == len(self.requests):
+            raise EmbeddingError("embedding request failed: APIError (status 500)")
+        return EmbeddingResult(
+            vectors=[vector_for(t) for t in texts],
+            billed_tokens=sum(len(t.split()) for t in texts),
+        )
+
+
+@pytest.fixture
+def ecache(engine) -> EmbeddingCache:
+    with engine.begin() as connection:
+        connection.execute(text("TRUNCATE embedding_cache"))
+    return EmbeddingCache(sessionmaker(engine, expire_on_commit=False))
+
+
+def counts_of(texts: list[str]) -> list[int]:
+    return [len(t.split()) for t in texts]
+
+
+def embed(ecache, embedder, texts, workspace="w1", **kwargs):
+    return embed_with_cache(embedder, ecache, workspace, MODEL, texts, counts_of(texts), **kwargs)
+
+
+def cache_rows(ecache: EmbeddingCache) -> int:
+    with ecache.session_factory() as session:
+        return session.scalar(select(func.count()).select_from(EmbeddingCacheEntry))
+
+
+def test_the_text_hash_is_of_the_exact_text() -> None:
+    assert text_sha256("a b") == hashlib.sha256(b"a b").hexdigest()
+    assert text_sha256("a b") != text_sha256("a  b")  # not normalised: it must be what is sent
+    assert text_sha256("a b") != text_sha256("a b ")
+    assert text_sha256("é") == hashlib.sha256("é".encode()).hexdigest()
+
+
+def test_the_second_time_the_same_texts_are_free(ecache) -> None:
+    first = embed(ecache, FakeEmbedder(), ["one two", "three"])
+    assert first.billed_tokens == 3 and first.reused_chunks == 0
+
+    again = FakeEmbedder()
+    second = embed(ecache, again, ["one two", "three"])
+    assert again.requests == []
+    assert second.billed_tokens == 0 and second.reused_chunks == 2 and second.saved_tokens == 3
+    assert [list(v) for v in second.vectors] == [vector_for("one two"), vector_for("three")]
+
+
+def test_the_same_text_with_a_different_model_does_not_hit_the_cache(ecache) -> None:
+    embed(ecache, FakeEmbedder(model="model-a"), ["same text here"])
+    other = FakeEmbedder(model="model-b")
+    result = embed_with_cache(other, ecache, "w1", "model-b", ["same text here"], [3])
+    assert other.sent == ["same text here"]  # the embedder was called: a miss
+    assert result.reused_chunks == 0 and result.billed_tokens == 3
+    assert cache_rows(ecache) == 2  # one row per model for the same text
+
+    # and each model still finds its own row
+    again = FakeEmbedder(model="model-a")
+    assert embed(ecache, again, ["same text here"]).reused_chunks == 1
+    assert again.requests == []
+
+
+def test_the_same_text_in_another_workspace_does_not_hit_the_cache(ecache) -> None:
+    embed(ecache, FakeEmbedder(), ["shared words"], workspace="w1")
+    other = FakeEmbedder()
+    result = embed(ecache, other, ["shared words"], workspace="w2")
+    assert other.sent == ["shared words"] and result.reused_chunks == 0
+    assert cache_rows(ecache) == 2
+
+
+def test_one_changed_character_is_a_miss(ecache) -> None:
+    embed(ecache, FakeEmbedder(), ["revenue grew 5 percent"])
+    other = FakeEmbedder()
+    embed(ecache, other, ["revenue grew 6 percent"])
+    assert other.sent == ["revenue grew 6 percent"]
+
+
+def test_hits_and_misses_mixed_keep_every_vector_on_its_own_text(ecache) -> None:
+    texts = [f"text number {i}" for i in range(9)]
+    embed(ecache, FakeEmbedder(), [texts[1], texts[4], texts[5], texts[8]])  # warm some
+
+    embedder = FakeEmbedder()
+    result = embed(ecache, embedder, texts)
+    assert embedder.sent == [texts[i] for i in (0, 2, 3, 6, 7)]  # only the misses, in order
+    assert len(result.vectors) == 9
+    for text_, vector in zip(texts, result.vectors, strict=True):
+        assert list(vector) == vector_for(text_)  # position i holds the vector of texts[i]
+    assert result.reused_chunks == 4 and result.billed_tokens == 15
+
+
+def test_a_text_that_repeats_is_sent_once(ecache) -> None:
+    texts = ["boiler plate", "other words", "boiler plate", "boiler plate"]
+    embedder = FakeEmbedder()
+    result = embed(ecache, embedder, texts)
+    assert embedder.sent == ["boiler plate", "other words"]
+    assert [list(v) for v in result.vectors] == [vector_for(t) for t in texts]
+    assert result.billed_tokens == 4 and result.reused_chunks == 2 and result.saved_tokens == 4
+
+
+# 25 texts of 8,000 tokens: the 100,000 token limit makes three requests of 12, 12 and 1 texts.
+BIG_TEXTS = [f"chunk {i}" for i in range(25)]
+BIG_COUNTS = [8_000] * 25
+
+
+def embed_big(ecache, embedder, **kwargs):
+    return embed_with_cache(embedder, ecache, "w1", MODEL, BIG_TEXTS, BIG_COUNTS, **kwargs)
+
+
+def test_a_failure_part_way_keeps_what_was_already_paid_for(ecache) -> None:
+    broken = FakeEmbedder(fail_on_request=2)
+    with pytest.raises(EmbeddingError) as raised:
+        embed_big(ecache, broken)
+    assert raised.value.billed_tokens == 24  # request 1 was charged: 12 texts of 2 words
+    assert cache_rows(ecache) == 12
+
+    rerun = FakeEmbedder()
+    result = embed_big(ecache, rerun)
+    assert rerun.sent == BIG_TEXTS[12:]  # request 1 is not paid for again
+    assert result.reused_chunks == 12 and result.billed_tokens == 26
+    assert [list(v) for v in result.vectors] == [vector_for(t) for t in BIG_TEXTS]
+
+
+class Stop(Exception):
+    pass
+
+
+def test_a_cost_cap_stop_part_way_keeps_what_was_already_paid_for(ecache) -> None:
+    def guard(tokens: int) -> None:
+        if tokens > 195_000:  # allows requests 1 and 2 (96,000 and 192,000), refuses the third
+            raise Stop
+
+    embedder = FakeEmbedder()
+    with pytest.raises(Stop) as raised:
+        embed_big(ecache, embedder, before_request=guard)
+    assert raised.value.billed_tokens == 48 and len(embedder.requests) == 2
+    assert cache_rows(ecache) == 24
+
+    rerun = FakeEmbedder()
+    embed_big(ecache, rerun)
+    assert rerun.sent == BIG_TEXTS[24:]
+
+
+def test_the_guard_counts_only_the_tokens_that_will_be_sent(ecache) -> None:
+    embed(ecache, FakeEmbedder(), ["cached one", "cached two"])
+    seen: list[int] = []
+    texts = ["cached one", "brand new text", "cached two"]
+    embed(ecache, FakeEmbedder(), texts, before_request=seen.append)
+    assert seen == [3]  # only "brand new text"
+
+
+def test_when_everything_is_cached_the_guard_is_never_called(ecache) -> None:
+    texts = ["first chunk", "second chunk"]
+    embed(ecache, FakeEmbedder(), texts)
+
+    def guard(tokens: int) -> None:
+        raise AssertionError("nothing is sent, so there is nothing to guard")
+
+    embedder = FakeEmbedder()
+    result = embed(ecache, embedder, texts, before_request=guard)
+    assert embedder.requests == [] and result.billed_tokens == 0
+
+
+def test_an_empty_text_is_refused_before_anything_is_spent_or_cached(ecache) -> None:
+    embedder = FakeEmbedder()
+    with pytest.raises(ValueError):
+        embed(ecache, embedder, ["fine text", "  "])
+    assert embedder.requests == [] and cache_rows(ecache) == 0
+
+
+def test_an_embedder_for_another_model_is_refused(ecache) -> None:
+    embedder = FakeEmbedder(model="model-b")
+    with pytest.raises(ValueError):  # its vectors must never be filed under model-a
+        embed_with_cache(embedder, ecache, "w1", "model-a", ["some text"], [2])
+    assert embedder.requests == [] and cache_rows(ecache) == 0
+
+
+def test_storing_the_same_key_twice_keeps_the_first_vector(ecache) -> None:
+    key = text_sha256("same text")
+    first, second = vector_for("one"), vector_for("two")
+    ecache.store("w1", MODEL, [(key, first, 2)])
+    ecache.store("w1", MODEL, [(key, second, 2)])  # a second run wrote it too: no error
+    found = ecache.lookup("w1", MODEL, [key])
+    assert list(found[key][0]) == first and cache_rows(ecache) == 1
+
+
+def test_a_cache_that_cannot_be_written_does_not_stop_the_run(ecache, monkeypatch) -> None:
+    def broken(*args, **kwargs):
+        raise RuntimeError("SECRET-DETAIL the database said no")
+
+    monkeypatch.setattr(ecache, "store", broken)
+    result = embed(ecache, FakeEmbedder(), ["some words", "more words"])
+    assert result.cache_write_failures == 1  # one request, one failed write
+    assert [list(v) for v in result.vectors] == [vector_for("some words"), vector_for("more words")]
+
+
+def test_a_cache_that_cannot_be_read_fails_before_anything_is_spent(ecache, monkeypatch) -> None:
+    def broken(*args, **kwargs):
+        raise RuntimeError("the table is missing")
+
+    monkeypatch.setattr(ecache, "lookup", broken)
+    embedder = FakeEmbedder()
+    with pytest.raises(RuntimeError):
+        embed(ecache, embedder, ["some words"])
+    assert embedder.requests == []
+
+
+def test_the_plan_counts_reuse_without_sending_or_writing_anything(ecache) -> None:
+    embed(ecache, FakeEmbedder(), ["known words"])
+    texts = ["known words", "new words", "new words"]
+    plan = ecache.plan("w1", MODEL, texts, counts_of(texts))
+    assert (plan.reused_chunks, plan.saved_tokens) == (2, 4)
+    assert cache_rows(ecache) == 1
+
+
+def test_lookups_are_filtered_by_workspace_and_model_in_code(ecache) -> None:
+    key = text_sha256("x y")
+    ecache.store("w1", MODEL, [(key, vector_for("x y"), 2)])
+    assert key in ecache.lookup("w1", MODEL, [key])
+    assert ecache.lookup("w2", MODEL, [key]) == {}
+    assert ecache.lookup("w1", "model-b", [key]) == {}
+    assert ecache.lookup("w1", MODEL, []) == {}
+
+
+def test_a_big_lookup_is_split_into_several_queries(ecache) -> None:
+    texts = [f"word{i} filler" for i in range(2500)]
+    ecache.store("w1", MODEL, [(text_sha256(t), vector_for("v"), 2) for t in texts])
+    found = ecache.lookup("w1", MODEL, [text_sha256(t) for t in texts])
+    assert len(found) == 2500
