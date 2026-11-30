@@ -281,6 +281,23 @@ class WorkspaceSummary:
     saved_tokens: int = 0  # the token counts of those chunks
     cache_write_failures: int = 0  # requests whose vectors could not be saved to the cache
 
+    @property
+    def tokens_to_send(self) -> int:
+        """Estimated tokens that still have to be sent to OpenAI after the cache."""
+        return self.estimated_tokens - self.saved_tokens
+
+
+def dollars(amount: float) -> str:
+    """Money for display: at least 2 decimals, up to 4, so a $0.001 cap does not read $0.00."""
+    for places in (4, 8):  # 8 only when 4 decimals would change the value (e.g. $0.00005)
+        text = f"{amount:.{places}f}".rstrip("0")
+        if float(text) == amount:
+            break
+    if amount != 0 and float(text) == 0:
+        return f"${amount:g}"  # too small even for 8 decimals: never show it as zero
+    whole, _, decimals = text.partition(".")
+    return f"${whole}.{decimals.ljust(2, '0')}"
+
 
 @dataclass
 class IngestResult:
@@ -402,7 +419,7 @@ def ingest(
             pay(summary, getattr(exc, "billed_tokens", 0), wasted=True)
             if isinstance(exc, BudgetExceeded):
                 result.stopped_because = (
-                    f"the next request would pass the ${max_cost_usd:.2f} cost cap"
+                    f"the next request would pass the {dollars(max_cost_usd)} cost cap"
                 )
             else:
                 result.stopped_because = str(exc)
@@ -501,21 +518,21 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
         print(
             f"{s.workspace:<19}{s.documents:>5}{s.already_stored:>8}{len(s.changed):>9}"
             f"{len(s.failed) + len(s.missing):>8}{s.to_embed:>10}{s.chunks:>9,}"
-            f"{s.estimated_tokens:>13,}{'$' + format(cost_usd(s.estimated_tokens), '.4f'):>11}"
+            f"{s.estimated_tokens:>13,}{'$' + format(cost_usd(s.tokens_to_send), '.4f'):>11}"
         )
     print(
-        f"price: ${EMBEDDING_PRICE_PER_MILLION} per million tokens   cost cap: ${max_cost_usd:.2f}"
+        f"price: ${EMBEDDING_PRICE_PER_MILLION} per million tokens   "
+        f"cost cap: {dollars(max_cost_usd)}   (est. cost = what is still to be sent)"
     )
     cached = _total(result)
     print(
         f"embedding cache: {cached.reused_chunks:,} of {cached.chunks:,} chunks reused, "
         f"{cached.chunks - cached.reused_chunks:,} to send"
     )
-    still_to_send = cached.estimated_tokens - cached.saved_tokens
     print(
         f"tokens saved by the cache: {cached.saved_tokens:,} "
-        f"(${cost_usd(cached.saved_tokens):.4f}); still to send: {still_to_send:,} tokens "
-        f"(${cost_usd(still_to_send):.4f})"
+        f"(${cost_usd(cached.saved_tokens):.4f}); still to send: {cached.tokens_to_send:,} "
+        f"tokens (${cost_usd(cached.tokens_to_send):.4f})"
     )
     if cached.cache_write_failures:
         print(f"WARNING: {cached.cache_write_failures} requests could not be saved to the cache")

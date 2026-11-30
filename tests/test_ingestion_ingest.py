@@ -21,6 +21,8 @@ from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
 from src.ingestion.ingest import (
     PARSER,
     IngestResult,
+    WorkspaceSummary,
+    dollars,
     ingest,
     main,
     plan_documents,
@@ -901,3 +903,54 @@ def test_the_command_says_so_when_the_cache_table_is_missing(
         finally:
             old_engine.dispose()
     assert "embedding cache table is missing" in capsys.readouterr().out
+
+
+# --- how the report shows money ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("amount", "shown"),
+    [
+        (0, "$0.00"),
+        (0.4, "$0.40"),
+        (0.01, "$0.01"),
+        (0.001, "$0.001"),
+        (0.0018, "$0.0018"),
+        (0.00005, "$0.00005"),
+        (0.00001, "$0.00001"),
+        (1e-12, "$1e-12"),
+        (12, "$12.00"),
+    ],
+)
+def test_money_is_shown_with_two_to_four_decimals_and_never_as_zero(amount, shown) -> None:
+    assert dollars(amount) == shown
+
+
+def test_est_cost_is_what_is_still_to_be_sent_and_the_saving_shows_at_full_price(capsys) -> None:
+    summary = WorkspaceSummary(
+        "ws", documents=1, to_embed=1, chunks=10, estimated_tokens=1_000_000, saved_tokens=750_000
+    )
+    print_result(IngestResult({"ws": summary}), dry_run=True, max_cost_usd=0.4)
+    lines = capsys.readouterr().out.splitlines()
+    row = next(line for line in lines if line.startswith("ws "))
+    assert row.split()[-2:] == ["1,000,000", "$0.0050"]  # 250,000 tokens still to send
+    saved = next(line for line in lines if line.startswith("tokens saved by the cache"))
+    assert "750,000 ($0.0150)" in saved  # the saving is at full price
+    assert "still to send: 250,000 tokens ($0.0050)" in saved
+
+
+def test_without_a_cache_the_est_cost_is_the_full_price(capsys) -> None:
+    summary = WorkspaceSummary("ws", documents=1, to_embed=1, chunks=10, estimated_tokens=1_000_000)
+    print_result(IngestResult({"ws": summary}), dry_run=True, max_cost_usd=0.4)
+    row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("ws "))
+    assert row.split()[-1] == "$0.0200"
+
+
+def test_a_small_cost_cap_is_not_shown_as_zero(tmp_path, factory, capsys) -> None:
+    result = run([make_doc(tmp_path, "a", [words(0, 50)])], factory, None, dry_run=True)
+    print_result(result, dry_run=True, max_cost_usd=0.001)
+    assert "cost cap: $0.001" in capsys.readouterr().out
+
+    big = make_doc(tmp_path, "big", [words(0, 3000)])
+    stopped = run([big], factory, FakeEmbedder(), max_cost_usd=0.00001)
+    assert "pass the $0.00001 cost cap" in stopped.stopped_because
