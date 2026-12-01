@@ -48,7 +48,8 @@ MAX_DOCX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # everything inside the zip, ad
 MAX_DOCX_ENTRIES = 10_000
 READER_VERSION = 1  # raise this if a reader's output changes, so cached parses are not reused
 
-# An HTML page that is nearly all links and shorter than this is a menu, not a document.
+# An HTML page that is nearly all links and has fewer visible characters than this (not counting
+# spaces) is a menu, not a document.
 MENU_ONLY_MAX_CHARACTERS = 200
 MENU_ONLY_LINK_SHARE = 0.9
 
@@ -283,8 +284,9 @@ class HtmlParser:
             _drop_keeping_tail(element)
 
         title = " ".join((tree.findtext(".//title") or "").split())
-        visible = " ".join(tree.text_content().split())
-        in_links = sum(len(" ".join(a.text_content().split())) for a in tree.iter("a"))
+        # Counted without spaces, so the gaps between two links do not count against the share.
+        visible = "".join(tree.text_content().split())
+        in_links = sum(len("".join(a.text_content().split())) for a in tree.iter("a"))
         if (
             visible
             and len(visible) < MENU_ONLY_MAX_CHARACTERS

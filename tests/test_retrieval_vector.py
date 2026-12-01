@@ -31,12 +31,22 @@ def store(
     document: str = "doc",
     chunks: list[tuple[list[float], list[int], str]],
     model: str = MODEL,
+    source_format: str = "pdf",
+    sections: list[list[str] | None] | None = None,
 ) -> None:
-    """Save a document with chunks given as (vector, pages, text)."""
+    """Save a document with chunks given as (vector, pages, text).
+
+    ``sections`` gives each chunk its section path (None for no section), for formats that are
+    cited by section instead of page."""
     row = session.query(Document).filter_by(workspace_id=workspace, name=document).one_or_none()
     if row is None:
         row = Document(
-            workspace_id=workspace, name=document, file_sha256="x", page_count=9, parser="test"
+            workspace_id=workspace,
+            name=document,
+            file_sha256="x",
+            page_count=9,
+            parser="test",
+            source_format=source_format,
         )
         session.add(row)
         session.flush()
@@ -52,6 +62,7 @@ def store(
                 pages=pages,
                 embedding=vector,
                 embedding_model=model,
+                section=sections[i - start] if sections else None,
             )
         )
     session.commit()
@@ -209,3 +220,107 @@ def test_the_converted_hits_work_with_the_recall_metric(session: Session) -> Non
     assert recall_at_k("d1", [7], retrieved, k=5) == 1.0
     assert reciprocal_rank("d1", [7], retrieved, k=5) == 1.0
     assert recall_at_k("other-doc", [7], retrieved, k=5) == 0.0
+
+
+# --- sources without pages: the section and the format come back with each hit -------------------
+
+
+def test_a_hit_from_a_pdf_has_no_section_and_says_it_is_a_pdf(session: Session) -> None:
+    store(session, document="REPORT_10K", chunks=[(unit(0), [4], "pdf text")])
+    (hit,) = query(session, unit(0))
+    assert hit.section == () and hit.source_format == "pdf"
+
+
+def test_a_hit_from_a_docx_carries_its_section_path_in_order(session: Session) -> None:
+    store(
+        session,
+        document="plan.docx",
+        source_format="docx",
+        chunks=[(unit(0), [1], "docx text")],
+        sections=[["Annual plan", "Résultats 日本語"]],
+    )
+    (hit,) = query(session, unit(0))
+    assert hit.section == ("Annual plan", "Résultats 日本語") and hit.source_format == "docx"
+    assert hit.pages == (1,)
+
+
+@pytest.mark.parametrize("stored", [None, []])
+def test_a_missing_or_empty_section_comes_back_as_no_section(session: Session, stored) -> None:
+    store(
+        session,
+        document="notes.md",
+        source_format="markdown",
+        chunks=[(unit(0), [1], "md text")],
+        sections=[stored],
+    )
+    (hit,) = query(session, unit(0))
+    assert hit.section == () and hit.source_format == "markdown"
+
+
+def test_each_hit_has_the_section_of_its_own_chunk(session: Session) -> None:
+    store(
+        session,
+        document="guide.html",
+        source_format="html",
+        chunks=[
+            (unit(0), [1], "first"),
+            (blend(0, 1, 0.8), [1], "second"),
+            (unit(2), [1], "third"),
+        ],
+        sections=[["Guide"], ["Guide", "Step two"], None],
+    )
+    assert [(h.text, h.section) for h in query(session, unit(0), k=3)] == [
+        ("first", ("Guide",)),
+        ("second", ("Guide", "Step two")),
+        ("third", ()),
+    ]
+
+
+def test_pdf_and_other_formats_are_found_together_in_one_workspace(session: Session) -> None:
+    store(session, document="REPORT_10K", chunks=[(unit(0), [9], "from the pdf")])
+    store(
+        session,
+        document="notes.md",
+        source_format="markdown",
+        chunks=[(blend(0, 1, 0.9), [1], "from the note")],
+        sections=[["Notes"]],
+    )
+    hits = query(session, unit(0))
+    assert [(h.document, h.source_format, h.section) for h in hits] == [
+        ("REPORT_10K", "pdf", ()),
+        ("notes.md", "markdown", ("Notes",)),
+    ]
+
+
+def test_the_workspace_filter_still_applies_to_sources_without_pages(session: Session) -> None:
+    for workspace in ("w1", "w2"):
+        store(
+            session,
+            workspace=workspace,
+            document="same.md",
+            source_format="markdown",
+            chunks=[(unit(0), [1], f"text in {workspace}")],
+            sections=[[f"Section of {workspace}"]],
+        )
+    (hit,) = query(session, unit(0), workspace_id="w2")
+    assert hit.text == "text in w2" and hit.section == ("Section of w2",)
+
+
+def test_converted_hits_keep_the_section_in_memory_but_not_in_dumps(session: Session) -> None:
+    store(
+        session,
+        document="plan.docx",
+        source_format="docx",
+        chunks=[(unit(0), [1], "passage")],
+        sections=[["SECRET-HEADING", "Detail"]],
+    )
+    (chunk,) = as_retrieved(query(session, unit(0)))
+    assert chunk.section == ["SECRET-HEADING", "Detail"]
+    assert "section" not in chunk.model_dump() and "SECRET-HEADING" not in chunk.model_dump_json()
+    assert "SECRET-HEADING" not in repr(chunk)
+
+
+def test_converted_pdf_hits_dump_exactly_as_before(session: Session) -> None:
+    store(session, document="d1", chunks=[(unit(0), [3, 4], "text")])
+    (chunk,) = as_retrieved(query(session, unit(0)))
+    assert set(chunk.model_dump()) == {"document", "pages", "rank", "chunk_id"}

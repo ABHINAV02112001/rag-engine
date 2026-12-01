@@ -1,8 +1,11 @@
+import io
 from pathlib import Path
 from types import SimpleNamespace
 
+import docx
 import pytest
 from alembic import command as alembic_command
+from PIL import Image
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -18,6 +21,7 @@ from src.ingestion.cache import EmbeddingCache
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
+from src.ingestion.formats import DocxParser, HtmlParser, MarkdownParser, TextParser
 from src.ingestion.ingest import (
     PARSER,
     IngestResult,
@@ -30,9 +34,11 @@ from src.ingestion.ingest import (
     storable_problem,
     store_document,
 )
+from src.retrieval.vector import search
 from tests.conftest import alembic_config, temporary_database
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 from tests.test_ingestion_chunking import WordEncoder, words
+from tests.test_ingestion_formats import FULL_PAGE
 
 pytestmark = pytest.mark.usefixtures("session")  # gives every test empty tables
 
@@ -954,3 +960,281 @@ def test_a_small_cost_cap_is_not_shown_as_zero(tmp_path, factory, capsys) -> Non
     big = make_doc(tmp_path, "big", [words(0, 3000)])
     stopped = run([big], factory, FakeEmbedder(), max_cost_usd=0.00001)
     assert "pass the $0.00001 cost cap" in stopped.stopped_because
+
+
+# --- other file types: markdown, plain text, HTML and DOCX ----------------------------------
+
+MARKDOWN = "# Report\n\nIntro words here.\n\n## Results\n\nFinding words here."
+
+
+def make_file(
+    tmp_path: Path, filename: str, content: str | bytes, *, workspace: str = "ws"
+) -> CorpusDocument:
+    path = tmp_path / filename
+    path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+    return CorpusDocument(workspace=workspace, document=filename, path=path)
+
+
+def make_docx_file(tmp_path: Path, filename: str = "plan.docx", *, workspace: str = "ws"):
+    document = docx.Document()
+    document.add_heading("Annual plan", level=1)
+    document.add_paragraph("Intro words for the plan.")
+    document.add_heading("Results", level=2)
+    document.add_paragraph("Finding words for the plan.")
+    path = tmp_path / filename
+    document.save(path)
+    return CorpusDocument(workspace=workspace, document=filename, path=path)
+
+
+def other_formats(tmp_path: Path, workspace: str = "ws") -> list[CorpusDocument]:
+    return [
+        make_file(tmp_path, "notes.md", MARKDOWN, workspace=workspace),
+        make_file(tmp_path, "page.html", FULL_PAGE, workspace=workspace),
+        make_docx_file(tmp_path, workspace=workspace),
+        make_file(tmp_path, "plain.txt", words(0, 30), workspace=workspace),
+    ]
+
+
+def stored_chunks(factory, name: str) -> list[Chunk]:
+    with factory() as s:
+        return list(
+            s.scalars(
+                select(Chunk)
+                .join(Document, Document.id == Chunk.document_id)
+                .where(Document.name == name)
+                .order_by(Chunk.chunk_index)
+            )
+        )
+
+
+def stored_document(factory, name: str) -> Document:
+    with factory() as s:
+        return s.scalar(select(Document).where(Document.name == name))
+
+
+def chunk_facts(factory) -> list[tuple]:
+    """Everything stored per chunk except the vector, in a fixed order."""
+    with factory() as s:
+        rows = s.execute(
+            select(Document.name, Chunk.chunk_index, Chunk.pages, Chunk.section, Chunk.token_count)
+            .join(Document, Document.id == Chunk.document_id)
+            .order_by(Document.name, Chunk.chunk_index)
+        )
+        return [tuple(r) for r in rows]
+
+
+def test_each_format_is_stored_with_its_source_format_reader_and_one_page(
+    tmp_path, factory
+) -> None:
+    result = run(other_formats(tmp_path), factory, FakeEmbedder())
+    assert result.ok and result.workspaces["ws"].stored_now == 4
+
+    expected = {
+        "notes.md": ("markdown", MarkdownParser.name),
+        "page.html": ("html", HtmlParser.name),
+        "plan.docx": ("docx", DocxParser.name),
+        "plain.txt": ("text", TextParser.name),
+    }
+    for name, (source_format, parser_name) in expected.items():
+        document = stored_document(factory, name)
+        assert document.source_format == source_format and document.parser == parser_name
+        assert document.page_count == 1 and document.workspace_id == "ws"
+        assert all(chunk.pages == [1] for chunk in stored_chunks(factory, name))
+
+
+def test_chunks_of_markdown_and_docx_are_stored_with_their_section_paths(tmp_path, factory) -> None:
+    run(other_formats(tmp_path), factory, FakeEmbedder())
+    assert [c.section for c in stored_chunks(factory, "notes.md")] == [
+        ["Report"],
+        ["Report", "Results"],
+    ]
+    assert [c.section for c in stored_chunks(factory, "plan.docx")] == [
+        ["Annual plan"],
+        ["Annual plan", "Results"],
+    ]
+
+
+def test_html_chunks_carry_the_heading_path_and_the_table_chunk_is_whole(tmp_path, factory) -> None:
+    run(other_formats(tmp_path), factory, FakeEmbedder())
+    chunks = stored_chunks(factory, "page.html")
+    assert ["Quarterly report", "Results by region"] in [c.section for c in chunks]
+    assert ["Quarterly report", "Outlook"] in [c.section for c in chunks]
+    table = [c for c in chunks if "| North" in c.text]
+    assert len(table) == 1 and "| West" in table[0].text
+    assert not any("MENU-" in c.text or "FOOTER-" in c.text for c in chunks)
+
+
+def test_plain_text_is_stored_without_a_section(tmp_path, factory) -> None:
+    run(other_formats(tmp_path), factory, FakeEmbedder())
+    chunks = stored_chunks(factory, "plain.txt")
+    assert chunks and all(c.section is None for c in chunks)
+
+
+def test_a_pdf_next_to_other_files_is_stored_exactly_as_before(tmp_path, factory) -> None:
+    pdf = make_doc(tmp_path, "a", [words(0, 30), words(30, 30)])
+    result = run([pdf, *other_formats(tmp_path)], factory, FakeEmbedder())
+    assert result.ok and result.workspaces["ws"].stored_now == 5
+    document = stored_document(factory, "a")
+    assert (document.source_format, document.parser, document.page_count) == ("pdf", PARSER, 2)
+    (chunk,) = stored_chunks(factory, "a")
+    assert chunk.pages == [1, 2] and chunk.section is None and chunk.token_count == 60
+
+
+def test_a_pdf_is_prepared_with_pypdf_fixed_chunks_and_the_pdf_format(tmp_path, factory) -> None:
+    prepared = ingest_module.prepare_document(
+        make_doc(tmp_path, "a", [words(0, 30)]), WordEncoder()
+    )
+    assert (prepared.source_format, prepared.parser, prepared.error) == ("pdf", PARSER, None)
+    assert all(chunk.section == () for chunk in prepared.chunks)
+
+
+def test_the_second_run_reuses_the_embedding_cache_for_every_format(tmp_path, factory) -> None:
+    docs = other_formats(tmp_path)
+    first = run(docs, factory, FakeEmbedder())
+    assert first.ok and first.workspaces["ws"].billed_tokens > 0
+    before_facts, before_vectors = chunk_facts(factory), stored_vectors(factory)
+    forget_documents(factory)
+
+    second = run(docs, factory, ForbiddenEmbedder(), max_cost_usd=1e-12)
+    summary = second.workspaces["ws"]
+    assert second.ok and summary.billed_tokens == 0 and summary.stored_now == 4
+    assert summary.reused_chunks == summary.chunks > 0
+    assert chunk_facts(factory) == before_facts  # same chunks, pages and section paths
+    assert stored_vectors(factory) == before_vectors
+
+
+def test_files_that_are_already_stored_are_skipped_whatever_their_format(tmp_path, factory) -> None:
+    docs = other_formats(tmp_path)
+    run(docs, factory, FakeEmbedder())
+    embedder = FakeEmbedder()
+    second = run(docs, factory, embedder)
+    assert second.workspaces["ws"].already_stored == 4 and embedder.requests == []
+
+
+def test_a_markdown_file_that_changed_on_disk_is_reported_not_overwritten(
+    tmp_path, factory
+) -> None:
+    (doc,) = [make_file(tmp_path, "notes.md", MARKDOWN)]
+    run([doc], factory, FakeEmbedder())
+    doc.path.write_text(MARKDOWN + "\n\nA new last paragraph.", encoding="utf-8")
+    assert plan_documents([doc], factory, EMBEDDING_MODEL)[0].state == "changed"
+
+
+def test_search_returns_the_section_and_format_of_ingested_files(tmp_path, factory) -> None:
+    run(other_formats(tmp_path), factory, FakeEmbedder())
+    with factory() as s:
+        row = s.execute(
+            select(Chunk.embedding, Chunk.text)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(Document.name == "plan.docx", Chunk.section == ["Annual plan", "Results"])
+        ).one()
+        (top, *_) = search(
+            s,
+            workspace_id="ws",
+            query_embedding=[float(x) for x in row.embedding],
+            embedding_model=EMBEDDING_MODEL,
+            k=3,
+        )
+    assert (top.document, top.source_format, top.section) == (
+        "plan.docx",
+        "docx",
+        ("Annual plan", "Results"),
+    )
+    assert top.text == row.text and top.pages == (1,)
+
+
+def test_a_file_type_that_is_not_supported_fails_alone_and_costs_nothing(tmp_path, factory) -> None:
+    docs = [
+        make_file(tmp_path, "old.rtf", "{\\rtf1 hello}"),
+        make_file(tmp_path, "old.doc", b"\xd0\xcf\x11\xe0 not a docx"),
+        make_file(tmp_path, "notes.md", MARKDOWN),
+    ]
+    embedder = FakeEmbedder()
+    result = run(docs, factory, embedder)
+    summary = result.workspaces["ws"]
+    assert sorted(summary.failed) == [
+        ("old.doc", "unsupported file type: .doc"),
+        ("old.rtf", "unsupported file type: .rtf"),
+    ]
+    assert summary.stored_now == 1 and counts(factory) == (1, 2)
+    assert all("old" not in text for request in embedder.requests for text in request)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "reason"),
+    [
+        ("empty.md", "", "no extractable text"),
+        ("blank.txt", " \n\n ", "no extractable text"),
+        ("empty.html", "<html><body></body></html>", "no extractable text"),
+        (
+            "menu.html",
+            "<html><body><a href='/'>Home</a> <a href='/b'>Blog</a></body></html>",
+            "links or a menu",
+        ),
+        ("broken.docx", b"this is not a zip file", "cannot open DOCX"),
+        ("front.md", "---\ntitle: Only front matter\n---\n", "front matter"),
+    ],
+)
+def test_a_file_with_nothing_to_embed_fails_before_any_money_is_spent(
+    tmp_path, factory, filename, content, reason
+) -> None:
+    embedder = FakeEmbedder()
+    result = run([make_file(tmp_path, filename, content)], factory, embedder)
+    ((name, message),) = result.workspaces["ws"].failed
+    assert name == filename and reason in message
+    assert embedder.requests == [] and counts(factory) == (0, 0)
+    assert result.workspaces["ws"].billed_tokens == 0
+
+
+def test_a_docx_with_only_pictures_says_so(tmp_path, factory) -> None:
+    buffer = io.BytesIO()
+    Image.new("RGB", (20, 20), (200, 30, 30)).save(buffer, "PNG")
+    buffer.seek(0)
+    document = docx.Document()
+    document.add_picture(buffer)
+    path = tmp_path / "scan.docx"
+    document.save(path)
+    result = run([CorpusDocument("ws", "scan.docx", path)], factory, FakeEmbedder())
+    ((_, message),) = result.workspaces["ws"].failed
+    assert "only has 1 pictures" in message
+
+
+def test_a_four_word_note_is_stored_and_not_called_scanned(tmp_path, factory) -> None:
+    result = run([make_file(tmp_path, "tiny.md", "Call Sam on Monday.")], factory, FakeEmbedder())
+    assert result.ok and result.workspaces["ws"].stored_now == 1
+    assert stored_document(factory, "tiny.md").source_format == "markdown"
+
+
+def test_a_dry_run_counts_other_formats_and_stores_nothing(tmp_path, factory) -> None:
+    result = run(other_formats(tmp_path), factory, None, dry_run=True)
+    summary = result.workspaces["ws"]
+    assert summary.to_embed == 4 and summary.chunks > 4 and summary.estimated_tokens > 0
+    assert counts(factory) == (0, 0) and cache_row_count(factory) == 0
+
+
+def test_ingesting_other_formats_never_opens_a_web_connection(
+    tmp_path, factory, monkeypatch
+) -> None:
+    import socket
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("ingestion tried to use the network")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    result = run(other_formats(tmp_path), factory, FakeEmbedder())
+    assert result.ok
+
+
+def test_the_command_says_so_when_the_file_format_column_is_missing(monkeypatch, capsys) -> None:
+    with temporary_database(migrate=False) as url:
+        alembic_command.upgrade(
+            alembic_config(url), "0003"
+        )  # the cache table exists, 0004 does not
+        old_engine = make_engine(url)
+        try:
+            monkeypatch.setattr(ingest_module, "make_engine", lambda: old_engine)
+            assert main(["--dry-run"]) == 2
+        finally:
+            old_engine.dispose()
+    assert "file format column" in capsys.readouterr().out

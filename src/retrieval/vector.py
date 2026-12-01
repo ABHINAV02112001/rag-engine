@@ -23,10 +23,14 @@ from src.common.types import RetrievedChunk
 class SearchHit:
     chunk_id: int
     document: str  # the document's name, e.g. WALMART_2019_10K
-    pages: tuple[int, ...]  # 1-based PDF pages of the chunk
+    pages: tuple[int, ...]  # 1-based PDF pages of the chunk (always (1,) for formats without pages)
     text: str
     distance: float  # cosine distance: 0 is identical, 1 is unrelated, 2 is opposite
     rank: int  # 1 is the closest
+    # The headings above the chunk, outermost first. Empty for PDFs and for files without
+    # headings. Formats without pages are cited by this instead of by page.
+    section: tuple[str, ...] = ()
+    source_format: str = "pdf"  # pdf, markdown, text, html or docx
 
 
 def search(
@@ -51,7 +55,15 @@ def search(
 
     distance = Chunk.embedding.cosine_distance(list(query_embedding)).label("distance")
     rows = session.execute(
-        select(Chunk.id, Document.name, Chunk.pages, Chunk.text, distance)
+        select(
+            Chunk.id,
+            Document.name,
+            Chunk.pages,
+            Chunk.text,
+            Chunk.section,
+            Document.source_format,
+            distance,
+        )
         .join(
             Document,
             (Document.id == Chunk.document_id) & (Document.workspace_id == Chunk.workspace_id),
@@ -72,6 +84,8 @@ def search(
             text=row.text,
             distance=float(row.distance),
             rank=rank,
+            section=tuple(row.section or ()),
+            source_format=row.source_format,
         )
         for rank, row in enumerate(rows, start=1)
     ]
@@ -86,6 +100,7 @@ def as_retrieved(hits: Sequence[SearchHit]) -> list[RetrievedChunk]:
             rank=h.rank,
             chunk_id=h.chunk_id,
             text=h.text,
+            section=list(h.section),
         )
         for h in hits
     ]

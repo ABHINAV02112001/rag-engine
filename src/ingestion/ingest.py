@@ -1,9 +1,11 @@
 """Embed and store the evaluation documents: ``uv run python -m src.ingestion.ingest``.
 
-For each PDF: parse it, clean and check the text (src/ingestion/parsers.py: scanned PDFs are
-rejected, what cleaning removed is counted), chunk it, embed the chunks with OpenAI, and store
-the document and its chunks in Postgres in ONE transaction (so a document is either fully stored
-or not at all).
+For each file: pick the reader and the way of cutting it from its extension (src/ingestion/
+formats.py: PDF, Markdown, plain text, HTML, DOCX), parse it, clean and check the text
+(src/ingestion/parsers.py: scanned PDFs are rejected, what cleaning removed is counted), chunk
+it, embed the chunks with OpenAI, and store the document and its chunks in Postgres in ONE
+transaction (so a document is either fully stored or not at all). The file's format and, for
+formats without pages, the headings above each chunk are stored with it, so they can be cited.
 
 Safety:
   * ``--dry-run`` reads, chunks and counts everything but embeds and stores nothing: it is free.
@@ -51,6 +53,7 @@ from src.ingestion.embedder import (
     cost_usd,
     embed_texts,
 )
+from src.ingestion.formats import reader_for
 from src.ingestion.parsers import (
     CLEANING_FLAG_SHARE,
     ScannedPdfError,
@@ -80,6 +83,7 @@ class PreparedDocument:
     chunks: list[TextChunk] = field(default_factory=list)
     error: str | None = None
     report: TextReport | None = None  # counts from the parser and the cleaning
+    source_format: str = "pdf"  # what kind of file it is (documents.source_format)
 
     @property
     def estimated_tokens(self) -> int:
@@ -108,11 +112,29 @@ def prepare_document(
     parser: Parser | None = None,
     chunker: Chunker | None = None,
 ) -> PreparedDocument:
-    """Read, check and chunk one PDF. Problems are returned in ``error``, not raised."""
-    parser = parser or PypdfParser()
+    """Read, check and chunk one file. Problems are returned in ``error``, not raised.
+
+    The file's extension picks the reader and the way of cutting it (``reader_for``). A parser or
+    chunker passed in wins over that choice. A file type that is not supported has no reader and
+    comes back with an error, before anything is read.
+    """
+    reader, unsupported = None, None
+    try:
+        reader = reader_for(doc.path)
+    except ExtractionError as exc:
+        unsupported = str(exc)
+    parser = parser or (reader.parser if reader else None)
     prepared = PreparedDocument(
-        workspace=doc.workspace, name=doc.document, sha256="", page_count=0, parser=parser.name
+        workspace=doc.workspace,
+        name=doc.document,
+        sha256="",
+        page_count=0,
+        parser=parser.name if parser else "",
+        source_format=reader.source_format if reader else "pdf",
     )
+    if parser is None:
+        prepared.error = unsupported
+        return prepared
     try:
         prepared.sha256 = file_sha256(doc.path)
         read = read_document(parser, doc.path)
@@ -124,7 +146,9 @@ def prepare_document(
         return prepared
     prepared.report = read.report
     prepared.page_count = read.report.page_count
-    cut = chunker or chunk_pages  # fixed-size chunks unless another way of cutting is given
+    # The way of cutting that suits the file type: fixed-size chunks for PDFs and plain text, along
+    # the headings for Markdown, HTML and DOCX (unless the caller gave another one).
+    cut = chunker or (reader.chunker if reader else chunk_pages)
     prepared.chunks = cut([(p.page, p.text) for p in read.pages], encoder)
     if not prepared.chunks:
         prepared.error = "no extractable text"
@@ -142,7 +166,7 @@ _worker_encoder: TiktokenEncoder | None = None
 
 
 def _prepare_in_worker(
-    doc: CorpusDocument, parser: Parser, chunker: Chunker | None
+    doc: CorpusDocument, parser: Parser | None, chunker: Chunker | None
 ) -> PreparedDocument:
     global _worker_encoder
     if _worker_encoder is None:
@@ -158,8 +182,9 @@ def prepared_documents(
     parser: Parser | None = None,
     chunker: Chunker | None = None,
 ) -> Iterator[PreparedDocument]:
-    """Prepare documents one after another, or several at once in worker processes."""
-    parser = parser or PypdfParser()
+    """Prepare documents one after another, or several at once in worker processes.
+
+    With no parser given, each file gets the reader for its type (see ``prepare_document``)."""
     if encoder is not None or workers <= 1:
         enc = encoder or TiktokenEncoder()
         for doc in docs:
@@ -238,6 +263,7 @@ def store_document(
                 characters_parsed=report.characters_parsed if report else None,
                 characters_removed=report.characters_removed if report else None,
                 pages_without_text=report.pages_without_text if report else None,
+                source_format=prepared.source_format,
             )
             session.add(document)
             session.flush()
@@ -251,6 +277,9 @@ def store_document(
                     "text": chunk.text,
                     "token_count": chunk.token_count,
                     "pages": list(chunk.pages),
+                    # The headings above the chunk. NULL, not an empty list, when there are none
+                    # (every PDF chunk): "no section" is stored one way only.
+                    "section": list(chunk.section) or None,
                     "embedding": vector,
                     "embedding_model": model,
                 }
@@ -595,8 +624,12 @@ def main(argv: list[str] | None = None) -> int:
             f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
         )
         return 2
-    if not inspect(engine).has_table("embedding_cache"):
+    schema = inspect(engine)
+    if not schema.has_table("embedding_cache"):
         print("the embedding cache table is missing: run  uv run alembic upgrade head  first")
+        return 2
+    if "source_format" not in {c["name"] for c in schema.get_columns("documents")}:
+        print("the database has no file format column yet: run  uv run alembic upgrade head")
         return 2
 
     embedder: Embedder | None = None

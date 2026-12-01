@@ -38,6 +38,9 @@ class RetrievedChunk(BaseModel):
     # The passage text, kept in memory for the faithfulness check. It is left out of every dump
     # (score files, caches) so that no document text is ever saved along with results.
     text: str | None = Field(default=None, exclude=True, repr=False)
+    # The headings above the chunk, for formats cited by section instead of page. Headings are
+    # document text too, so like ``text`` this stays in memory and is left out of every dump.
+    section: list[str] = Field(default_factory=list, exclude=True, repr=False)
 
 
 class Answer(BaseModel):

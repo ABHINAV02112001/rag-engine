@@ -1,10 +1,11 @@
 """Ask a question about the stored documents: ``uv run python -m src.ask --workspace NAME "..."``.
 
-Prints the answer and the passages it was based on (document and pages). The sources are the
-retrieved passages that were given to the model; the naive Phase 1 pipeline does not check that
-the answer is supported by them. The question, the passage text and the keys are never printed
-or logged. If no question is given on the command line it is read from standard input, which
-keeps it out of your shell history.
+Prints the answer and the passages it was based on (document and pages, or document and section
+for files without pages; the section headings are shown, the passage text never). The sources
+are the retrieved passages that were given to the model; the naive Phase 1 pipeline does not
+check that the answer is supported by them. The question, the passage text and the keys are never
+printed or logged. If no question is given on the command line it is read from standard input,
+which keeps it out of your shell history.
 
 Each question costs the embedding of the question plus one call to the answer model, roughly half
 a cent with the default model.
@@ -13,12 +14,12 @@ a cent with the default model.
 import argparse
 import sys
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.models import Chunk
-from src.generation.answer import format_pages
+from src.generation.answer import format_source
 from src.generation.llm import LLMError, OpenAILLM
 from src.generation.naive import TOP_K, NaivePipeline
 from src.ingestion.embedder import EmbeddingError, OpenAIEmbedder
@@ -56,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
             f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
         )
         return 2
+    if "section" not in {c["name"] for c in inspect(engine).get_columns("chunks")}:
+        print("the database is behind this version of the code: run  uv run alembic upgrade head")
+        return 2
     if not stored:
         print(f"No documents are stored in workspace '{args.workspace}'.")
         return 2
@@ -81,8 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     print(reply.answer.text)
     print("\nPassages the answer was based on (not verified against the answer):")
     for hit in reply.hits:
-        where = f"{hit.document}, {format_pages(hit.pages)}"
-        print(f"  {hit.rank}. {where}  (distance {hit.distance:.3f})")
+        print(f"  {hit.rank}. {format_source(hit)}  (distance {hit.distance:.3f})")
     usage, cost = pipeline.usage, pipeline.cost_so_far()
     cost_text = f"about ${cost:.4f}" if cost is not None else "cost unknown for this model"
     print(

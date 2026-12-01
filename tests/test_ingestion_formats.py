@@ -378,6 +378,12 @@ def test_a_page_with_only_a_menu_is_refused(tmp_path) -> None:
         HtmlParser().parse(write(tmp_path, "a.html", html))
 
 
+def test_two_links_with_only_a_space_between_them_are_a_menu(tmp_path) -> None:
+    html = "<html><body><a href='/'>Home</a> <a href='/b'>Blog</a></body></html>"
+    with pytest.raises(ExtractionError, match="only contains links or a menu"):
+        HtmlParser().parse(write(tmp_path, "a.html", html))
+
+
 def test_a_short_page_with_a_link_in_a_sentence_is_not_mistaken_for_a_menu(tmp_path) -> None:
     html = (
         "<html><body><h1>Notes</h1><p>Version two fixes the login bug. Read the "

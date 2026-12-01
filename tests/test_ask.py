@@ -1,15 +1,18 @@
 import io
 
 import pytest
+from alembic import command as alembic_command
 from pydantic import SecretStr
 from sqlalchemy import create_engine
 
 import src.ask as ask_module
 from src.common.config import Settings
+from src.common.db import make_engine
 from src.generation.answer import ABSTAIN_REPLY
 from src.generation.llm import LLMError, LLMResult
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult
+from tests.conftest import alembic_config, temporary_database
 from tests.test_retrieval_vector import blend, unit
 from tests.test_retrieval_vector import store as store_chunks
 
@@ -41,11 +44,13 @@ class FakeLLM:
     text = "Revenue was $5.2 billion."
     error: Exception | None = None
     settings_seen: list = []
+    prompts: list = []  # every (system, user) pair the model was given
 
     def __init__(self, key, model, effort) -> None:
         FakeLLM.settings_seen.append((model, effort))
 
     def generate(self, system: str, user: str) -> LLMResult:
+        FakeLLM.prompts.append((system, user))
         if FakeLLM.error is not None:
             raise FakeLLM.error
         return LLMResult(text=FakeLLM.text, input_tokens=4300, output_tokens=12)
@@ -54,6 +59,7 @@ class FakeLLM:
 @pytest.fixture
 def command(monkeypatch: pytest.MonkeyPatch, engine, session):
     FakeLLM.text, FakeLLM.error, FakeLLM.settings_seen = "Revenue was $5.2 billion.", None, []
+    FakeLLM.prompts = []
     settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
     monkeypatch.setattr(ask_module, "make_engine", lambda: engine)
     monkeypatch.setattr(ask_module, "get_settings", lambda: settings)
@@ -164,3 +170,81 @@ def test_a_workspace_is_required_and_k_must_be_positive(command) -> None:
         ask_module.main([QUESTION])
     with pytest.raises(SystemExit):
         ask_module.main(["--workspace", "w1", "-k", "0", QUESTION])
+
+
+# --- sources without pages are cited by file name and section --------------------------------
+
+
+def test_sources_without_pages_are_listed_by_file_name_and_section(
+    command, session, capsys
+) -> None:
+    store(
+        session,
+        workspace="w1",
+        document="plan.docx",
+        source_format="docx",
+        chunks=[(blend(0, 1, 0.95), [1], "docx passage")],
+        sections=[["Annual plan", "Results"]],
+    )
+    store(
+        session,
+        workspace="w1",
+        document="notes.md",
+        source_format="markdown",
+        chunks=[(blend(0, 2, 0.9), [1], "md passage")],
+        sections=[None],
+    )
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
+    out = capsys.readouterr().out
+    assert "WALMART_2019_10K, pages 4-5  (distance 0.000)" in out  # a PDF is listed as before
+    assert "plan.docx, section Annual plan > Results  (distance" in out
+    assert "notes.md  (distance" in out  # no headings: just the file name, never "page 1"
+    assert "page 1" not in out
+
+
+def test_the_model_is_given_the_same_labels_the_command_prints(command, session) -> None:
+    store(
+        session,
+        workspace="w1",
+        document="plan.docx",
+        source_format="docx",
+        chunks=[(blend(0, 1, 0.95), [1], "docx passage")],
+        sections=[["Annual plan"]],
+    )
+    ask_module.main(["--workspace", "w1", QUESTION])
+    (_, user) = FakeLLM.prompts[-1]
+    assert "[Source 1: WALMART_2019_10K, pages 4-5]\n" in user
+    assert "[Source 2: plan.docx, section Annual plan]\ndocx passage" in user
+
+
+def test_the_command_prints_headings_but_never_the_passage_text(command, session, capsys) -> None:
+    store(
+        session,
+        workspace="w1",
+        document="plan.docx",
+        source_format="docx",
+        chunks=[(blend(0, 1, 0.95), [1], "SECRET DOCX PASSAGE")],
+        sections=[["Annual plan"]],
+    )
+    ask_module.main(["--workspace", "w1", QUESTION])
+    out = capsys.readouterr().out
+    assert "Annual plan" in out
+    assert "SECRET DOCX PASSAGE" not in out and "SECRET QUESTION TEXT" not in out
+
+
+# --- a database that has not been upgraded yet ------------------------------------------------
+
+
+def test_a_database_without_the_latest_migration_gets_a_clear_message(monkeypatch, capsys) -> None:
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    with temporary_database(migrate=False) as url:
+        alembic_command.upgrade(alembic_config(url), "0003")  # before the file format columns
+        old_engine = make_engine(url)
+        try:
+            monkeypatch.setattr(ask_module, "make_engine", lambda: old_engine)
+            monkeypatch.setattr(ask_module, "get_settings", lambda: settings)
+            assert ask_module.main(["--workspace", "w1", QUESTION]) == 2
+        finally:
+            old_engine.dispose()
+    out = capsys.readouterr().out
+    assert "alembic upgrade head" in out and "SECRET QUESTION TEXT" not in out

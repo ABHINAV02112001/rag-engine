@@ -10,7 +10,10 @@ from src.retrieval.vector import SearchHit
 
 ABSTAIN_REPLY = "I don't know."
 
-# Part of the answer cache key. Bump it whenever SYSTEM_PROMPT or build_prompt changes.
+# Part of the answer cache key. Bump it whenever SYSTEM_PROMPT or build_prompt changes for sources
+# that already exist in saved results. Labels for sources without pages (Markdown, HTML, DOCX,
+# plain text) were added without a bump: no saved result contains one, and the text for PDF
+# sources is byte for byte what it was (pinned by tests/test_generation_answer.py).
 ANSWER_PROMPT_VERSION = "v1"
 
 SYSTEM_PROMPT = (
@@ -31,12 +34,23 @@ def format_pages(pages: Sequence[int]) -> str:
     return "pages " + ", ".join(str(p) for p in ordered)
 
 
+def format_source(hit: SearchHit) -> str:
+    """How a passage's source is named, in the prompt and in the list of sources.
+
+    A PDF is cited by page: "WALMART_2019_10K, pages 4-5". The other formats have no pages, so
+    they are cited by the headings the passage sits under: "plan.docx, section Plan > Results",
+    or just "notes.txt" when the file has no headings (never "page 1").
+    """
+    if hit.source_format == "pdf":
+        return f"{hit.document}, {format_pages(hit.pages)}"
+    if hit.section:
+        return f"{hit.document}, section {' > '.join(hit.section)}"
+    return hit.document
+
+
 def build_prompt(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
     """The (system, user) messages: the passages, each labelled by source, then the question."""
-    passages = [
-        f"[Source {hit.rank}: {hit.document}, {format_pages(hit.pages)}]\n{hit.text}"
-        for hit in hits
-    ]
+    passages = [f"[Source {hit.rank}: {format_source(hit)}]\n{hit.text}" for hit in hits]
     user = "Context:\n\n" + "\n\n".join(passages) + f"\n\nQuestion: {question}"
     return SYSTEM_PROMPT, user
 
