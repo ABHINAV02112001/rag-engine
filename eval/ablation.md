@@ -464,6 +464,18 @@ The change: vector search alone is replaced by vector search plus keyword search
 
 Keyword search alone is also reported, as a diagnostic, not as a row.
 
+How three of these settings are carried out, written before any row 5 run:
+
+- **Ranking.** `ts_rank_cd` is used with Postgres's default normalisation (no normalisation
+  argument is given), so a longer chunk is not penalised for its length.
+- **Stop words.** The `english` configuration drops stop words (such as "the", "of", "what") from
+  the question and from the chunk text. A question made only of stop words gives an empty query
+  that matches nothing, and hybrid search then returns exactly what vector search returns.
+- **The OR query.** The keyword query is `plainto_tsquery('english', question)`, which joins the
+  question's words with `&` (AND), written out as text with every ` & ` replaced by ` | `
+  (OR) and read back as a query. All of it is done inside Postgres, on the question passed as a
+  parameter.
+
 ### Row 6: reranker (fixed settings)
 
 | Setting | Value |
