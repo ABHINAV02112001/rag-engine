@@ -17,7 +17,7 @@ from src.common.config import Settings
 from src.common.db import make_engine
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.common.types import PageText, ParsedDocument
-from src.ingestion.cache import EmbeddingCache
+from src.ingestion.cache import EmbeddingCache, file_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
@@ -27,9 +27,11 @@ from src.ingestion.ingest import (
     IngestResult,
     WorkspaceSummary,
     dollars,
+    fill_text_counts,
     ingest,
     main,
     plan_documents,
+    print_fill_result,
     print_result,
     storable_problem,
     store_document,
@@ -1238,3 +1240,372 @@ def test_the_command_says_so_when_the_file_format_column_is_missing(monkeypatch,
         finally:
             old_engine.dispose()
     assert "file format column" in capsys.readouterr().out
+
+
+# --- filling in the text counts of documents stored before they were recorded ---------------------
+#
+# Documents ingested in Phase 1 have NULL in characters_parsed, characters_removed and
+# pages_without_text. --fill-counts reads and cleans each PDF again (no OpenAI, no cost) and
+# writes the counts, but only into rows where all three are NULL and only if the file on disk is
+# the file that was stored (same SHA-256) and was read by the same parser.
+
+SENTINEL = (999, 5, 1)  # counts that no real read of the test files could produce
+
+
+def fill(docs, factory, *, dry_run=False, **kwargs):
+    return fill_text_counts(docs, session_factory=factory, dry_run=dry_run, workers=1, **kwargs)
+
+
+def count_columns(factory) -> dict[str, tuple]:
+    with factory() as s:
+        rows = s.execute(
+            select(
+                Document.name,
+                Document.characters_parsed,
+                Document.characters_removed,
+                Document.pages_without_text,
+            )
+        )
+        return {name: (parsed, removed, empty) for name, parsed, removed, empty in rows}
+
+
+def document_rows(factory) -> list[tuple]:
+    """Every column of every document, in a fixed order."""
+    with factory() as s:
+        return [
+            tuple(r) for r in s.execute(text("SELECT * FROM documents ORDER BY workspace_id, name"))
+        ]
+
+
+def other_columns(factory) -> list[tuple]:
+    """Everything except the three counts."""
+    with factory() as s:
+        return [
+            tuple(r)
+            for r in s.execute(
+                text(
+                    "SELECT id, workspace_id, name, file_sha256, page_count, parser, created_at, "
+                    "source_format FROM documents ORDER BY id"
+                )
+            )
+        ]
+
+
+def forget_counts(factory, where: str = "TRUE") -> None:
+    """Make rows look like Phase 1 rows: no counts."""
+    with factory() as s, s.begin():
+        s.execute(
+            text(
+                "UPDATE documents SET characters_parsed = NULL, characters_removed = NULL, "
+                f"pages_without_text = NULL WHERE {where}"
+            )
+        )
+
+
+def set_counts(factory, name: str, counts: tuple) -> None:
+    with factory() as s, s.begin():
+        s.execute(
+            text(
+                "UPDATE documents SET characters_parsed = :a, characters_removed = :b, "
+                "pages_without_text = :c WHERE name = :n"
+            ),
+            {"a": counts[0], "b": counts[1], "c": counts[2], "n": name},
+        )
+
+
+@pytest.fixture
+def stored_with_nuls(tmp_path, factory, monkeypatch):
+    """Two stored documents whose text has NULs, so their counts are not zero, and what the
+    ingestion itself recorded for them."""
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
+    docs = [make_doc(tmp_path, "a", [words(0, 5)]), make_doc(tmp_path, "b", [words(0, 9)])]
+    run(docs, factory, FakeEmbedder())
+    recorded = count_columns(factory)
+    assert recorded["a"][1] > 0  # something was removed, so a wrong fill cannot pass by luck
+    return SimpleNamespace(docs=docs, recorded=recorded)
+
+
+def test_missing_counts_are_filled_with_what_ingestion_itself_records(
+    factory, stored_with_nuls
+) -> None:
+    forget_counts(factory)
+    result = fill(stored_with_nuls.docs, factory)
+    assert [(row.workspace, row.document) for row in result.filled] == [("ws", "a"), ("ws", "b")]
+    assert result.skipped == [] and result.already_had == 0
+    assert count_columns(factory) == stored_with_nuls.recorded
+
+
+def test_the_result_carries_the_counts_that_were_written(factory, stored_with_nuls) -> None:
+    forget_counts(factory)
+    result = fill(stored_with_nuls.docs, factory)
+    for row in result.filled:
+        recorded = stored_with_nuls.recorded[row.document]
+        assert (
+            row.report.characters_parsed,
+            row.report.characters_removed,
+            row.report.pages_without_text,
+        ) == recorded
+
+
+def test_only_the_three_count_columns_are_ever_changed(factory, stored_with_nuls) -> None:
+    forget_counts(factory)
+    before = other_columns(factory)
+    fill(stored_with_nuls.docs, factory)
+    assert other_columns(factory) == before
+
+
+def test_rows_that_already_have_counts_are_never_changed(factory, stored_with_nuls) -> None:
+    forget_counts(factory, "name = 'b'")
+    set_counts(factory, "a", SENTINEL)
+    result = fill(stored_with_nuls.docs, factory)
+    counts = count_columns(factory)
+    assert counts["a"] == SENTINEL  # untouched, though a fresh read would give other numbers
+    assert counts["b"] == stored_with_nuls.recorded["b"]
+    assert [row.document for row in result.filled] == ["b"] and result.already_had == 1
+
+
+def test_a_row_with_only_some_counts_missing_is_left_alone(factory, stored_with_nuls) -> None:
+    with factory() as s, s.begin():
+        s.execute(text("UPDATE documents SET characters_removed = NULL WHERE name = 'a'"))
+    before = document_rows(factory)
+    result = fill(stored_with_nuls.docs, factory)
+    assert result.filled == [] and result.already_had == 2
+    assert document_rows(factory) == before
+
+
+def test_a_file_that_changed_since_it_was_stored_is_skipped_and_listed(
+    tmp_path, factory, stored_with_nuls
+) -> None:
+    forget_counts(factory)
+    changed = stored_with_nuls.docs[0]
+    changed.path.write_bytes(changed.path.read_bytes() + b"\n% edited after it was stored")
+    result = fill(stored_with_nuls.docs, factory)
+    assert [(w, d) for w, d, _ in result.skipped] == [("ws", "a")]
+    assert "changed" in result.skipped[0][2]
+    assert count_columns(factory)["a"] == (None, None, None)  # still not recorded
+    assert count_columns(factory)["b"] == stored_with_nuls.recorded["b"]
+
+
+def test_a_missing_file_is_skipped_and_listed(factory, stored_with_nuls) -> None:
+    forget_counts(factory)
+    stored_with_nuls.docs[1].path.unlink()
+    result = fill(stored_with_nuls.docs, factory)
+    assert [(d, why) for _, d, why in result.skipped] == [("b", "PDF not found")]
+    assert count_columns(factory)["b"] == (None, None, None)
+    assert [row.document for row in result.filled] == ["a"]
+
+
+def test_a_document_that_was_never_stored_is_skipped_and_listed(
+    tmp_path, factory, stored_with_nuls
+) -> None:
+    forget_counts(factory)
+    stranger = make_doc(tmp_path, "stranger", [words(0, 5)])
+    result = fill([*stored_with_nuls.docs, stranger], factory)
+    assert [(d, why) for _, d, why in result.skipped] == [
+        ("stranger", "not stored in the database")
+    ]
+    assert len(result.filled) == 2
+
+
+def test_a_row_stored_by_another_parser_is_skipped_and_listed(factory, stored_with_nuls) -> None:
+    forget_counts(factory)
+    with factory() as s, s.begin():
+        s.execute(text("UPDATE documents SET parser = 'pypdf 0.0.1' WHERE name = 'a'"))
+    result = fill(stored_with_nuls.docs, factory)
+    ((_, name, why),) = result.skipped
+    assert name == "a" and "pypdf 0.0.1" in why and "different parser" in why
+    assert count_columns(factory)["a"] == (None, None, None)
+
+
+def test_a_pdf_that_cannot_be_read_as_text_is_skipped_with_the_reason(tmp_path, factory) -> None:
+    blank = make_doc(tmp_path, "blank", [""])  # a page with no text: it reads as a scan
+    with factory() as s, s.begin():
+        s.add(
+            Document(
+                workspace_id="ws",
+                name="blank",
+                file_sha256=file_sha256(blank.path),
+                page_count=1,
+                parser=PARSER,
+            )
+        )
+    result = fill([blank], factory)
+    ((_, name, why),) = result.skipped
+    assert name == "blank" and "looks scanned" in why
+    assert count_columns(factory)["blank"] == (None, None, None)
+
+
+def test_a_second_run_changes_nothing(factory, stored_with_nuls) -> None:
+    forget_counts(factory)
+    first = fill(stored_with_nuls.docs, factory)
+    after_first = document_rows(factory)
+    second = fill(stored_with_nuls.docs, factory)
+    assert len(first.filled) == 2
+    assert second.filled == [] and second.skipped == [] and second.already_had == 2
+    assert document_rows(factory) == after_first
+
+
+def test_a_dry_run_writes_nothing_and_reports_what_a_real_run_would_write(
+    factory, stored_with_nuls
+) -> None:
+    forget_counts(factory)
+    before = document_rows(factory)
+    dry = fill(stored_with_nuls.docs, factory, dry_run=True)
+    assert document_rows(factory) == before  # not one value written
+    assert dry.dry_run is True and len(dry.filled) == 2
+    real = fill(stored_with_nuls.docs, factory)
+    assert [(r.document, r.report) for r in dry.filled] == [
+        (r.document, r.report) for r in real.filled
+    ]
+
+
+def test_filling_counts_sends_nothing_to_openai_and_touches_no_chunks_or_vectors(
+    factory, stored_with_nuls, monkeypatch
+) -> None:
+    chunks_before, cache_before = stored_vectors(factory), cache_row_count(factory)
+    facts_before = chunk_facts(factory)
+    forget_counts(factory)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("filling counts must not embed anything")
+
+    monkeypatch.setattr(ingest_module, "OpenAIEmbedder", refuse)
+    monkeypatch.setattr(ingest_module, "embed_with_cache", refuse)
+    monkeypatch.setattr(ingest_module, "embed_texts", refuse)
+    fill(stored_with_nuls.docs, factory)
+    assert stored_vectors(factory) == chunks_before and chunk_facts(factory) == facts_before
+    assert cache_row_count(factory) == cache_before
+
+
+def test_a_row_filled_by_someone_else_while_we_read_is_not_overwritten(
+    factory, stored_with_nuls, monkeypatch
+) -> None:
+    forget_counts(factory)
+    real_read = ingest_module.read_document
+
+    def read_then_lose_the_race(parser, path):
+        report = real_read(parser, path)
+        set_counts(factory, "a", SENTINEL)  # another process fills the row first
+        return report
+
+    monkeypatch.setattr(ingest_module, "read_document", read_then_lose_the_race)
+    result = fill(stored_with_nuls.docs, factory)
+    assert count_columns(factory)["a"] == SENTINEL
+    assert [(d, why) for _, d, why in result.skipped] == [("a", "filled by someone else meanwhile")]
+
+
+def test_the_same_name_in_two_workspaces_is_filled_separately(
+    tmp_path, factory, monkeypatch
+) -> None:
+    monkeypatch.setattr(pdf_text, "PdfReader", NulReader)
+    one = make_doc(tmp_path, "same", [words(0, 5)], workspace="w1")
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    two = make_doc(other_dir, "same", [words(0, 7)], workspace="w2")
+    run([one, two], factory, FakeEmbedder())
+    forget_counts(factory)
+    result = fill([one, two], factory)
+    assert [(r.workspace, r.document) for r in result.filled] == [("w1", "same"), ("w2", "same")]
+    with factory() as s:
+        rows = s.execute(
+            text("SELECT workspace_id, characters_parsed FROM documents ORDER BY workspace_id")
+        ).all()
+    assert all(parsed is not None for _, parsed in rows)
+
+
+# --- the command ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stored_by_the_command(command, engine, factory, tmp_path):
+    """Three documents stored through main(), then made to look like Phase 1 rows (no counts)."""
+    assert main(["--yes", "--workers", "1"]) == 0
+    command.built.clear()  # storing the documents needed an embedder; filling counts must not
+    forget_counts(factory)
+    command.monkeypatch.setattr(
+        ingest_module,
+        "get_settings",
+        lambda: Settings(_env_file=None),  # no OpenAI key at all
+    )
+    return command
+
+
+def test_the_command_refuses_to_write_without_yes_and_writes_nothing(
+    stored_by_the_command, factory, capsys
+) -> None:
+    before = document_rows(factory)
+    assert main(["--fill-counts", "--workers", "1"]) == 2
+    out = capsys.readouterr().out
+    assert "--dry-run" in out and "--yes" in out and "no money" in out
+    assert document_rows(factory) == before
+
+
+def test_the_command_dry_run_prints_the_table_and_writes_nothing(
+    stored_by_the_command, factory, capsys
+) -> None:
+    before = document_rows(factory)
+    assert main(["--fill-counts", "--dry-run", "--workers", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "nothing is written" in out
+    for name in ("d0", "d1", "d2"):
+        assert name in out
+    assert "would be filled: 3" in out
+    assert document_rows(factory) == before
+    assert stored_by_the_command.built == []  # no embedder was ever created
+
+
+def test_the_command_writes_the_counts_with_yes_and_needs_no_openai_key(
+    stored_by_the_command, factory, capsys
+) -> None:
+    assert main(["--fill-counts", "--yes", "--workers", "1"]) == 0
+    assert "filled: 3" in capsys.readouterr().out
+    assert all(parsed is not None for parsed, _, _ in count_columns(factory).values())
+    assert stored_by_the_command.built == []
+    assert main(["--fill-counts", "--yes", "--workers", "1"]) == 0  # and again: nothing to do
+    assert "already had counts: 3" in capsys.readouterr().out
+
+
+def test_the_command_lists_what_it_skipped_and_exits_with_an_error(
+    stored_by_the_command, factory, capsys
+) -> None:
+    docs = ingest_module.load_corpus(None)
+    docs[1].path.unlink()
+    assert main(["--fill-counts", "--dry-run", "--workers", "1"]) == 1
+    out = capsys.readouterr().out
+    assert "skipped: 1" in out and "d1" in out and "PDF not found" in out
+
+
+def test_the_table_puts_the_worst_documents_first_and_flags_those_over_the_limit(
+    tmp_path, factory, monkeypatch, capsys
+) -> None:
+    class TwoKindsOfReader(NulReader):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            if Path(path).name == "clean.pdf":
+                self.pages = [SimpleNamespace(extract_text=lambda: "Plain clean text, no NULs.")]
+
+    monkeypatch.setattr(pdf_text, "PdfReader", TwoKindsOfReader)
+    docs = [make_doc(tmp_path, "clean", [words(0, 5)]), make_doc(tmp_path, "dirty", [words(0, 5)])]
+    run(docs, factory, FakeEmbedder())
+    forget_counts(factory)
+    result = fill(docs, factory, dry_run=True)
+    print_fill_result(result)
+    lines = capsys.readouterr().out.splitlines()
+    rows = [line for line in lines if line.startswith("ws ")]
+    assert rows[0].split()[1] == "dirty" and rows[1].split()[1] == "clean"  # worst first
+    assert "FLAGGED" in rows[0] and "FLAGGED" not in rows[1]
+    assert any("flagged: 1" in line for line in lines)
+
+
+def test_the_report_never_contains_document_text(tmp_path, factory, monkeypatch, capsys) -> None:
+    class SecretReader(NulReader):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            self.pages = [SimpleNamespace(extract_text=lambda: "SECRET-PAGE-TEXT with \x00 a NUL")]
+
+    monkeypatch.setattr(pdf_text, "PdfReader", SecretReader)
+    doc = make_doc(tmp_path, "a", [words(0, 5)])
+    run([doc], factory, FakeEmbedder())
+    forget_counts(factory)
+    print_fill_result(fill([doc], factory, dry_run=True))
+    assert "SECRET-PAGE-TEXT" not in capsys.readouterr().out

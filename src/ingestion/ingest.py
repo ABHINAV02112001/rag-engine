@@ -17,6 +17,10 @@ Safety:
     chunks never embedded before, for this workspace and model, are sent to OpenAI. A dry run
     reads the cache too, so its estimate is what a real run would spend.
 
+``--fill-counts`` is a separate job: it fills the lost-character counts of documents stored
+before those counts existed. It reads PDFs and writes three columns; it sends nothing to OpenAI
+and costs nothing (see ``fill_text_counts`` for the rules).
+
 The console shows counts and document names only: never document text, and never a key.
 """
 
@@ -28,7 +32,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, insert, inspect, select, text
+from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import get_settings
@@ -597,6 +601,183 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
         )
 
 
+# --- filling in the text counts of documents stored before they were recorded -----------------
+#
+# Documents ingested in Phase 1 have no lost-character counts (the three columns were added
+# later, by migration 0002). ``--fill-counts`` reads and cleans each of those PDFs again, with
+# the same code ingestion uses, and writes the counts. Nothing is embedded and nothing is sent
+# to OpenAI, so it costs nothing. A row is only written when ALL of these hold:
+#   * the document is stored, and its three counts are all still NULL (a row with counts is
+#     never changed, not even to correct it);
+#   * it was stored by the parser we would read it with now (same name and version);
+#   * the PDF on disk is the PDF that was stored (same SHA-256);
+#   * the file can be read (not missing, not a scan).
+# The write itself repeats the NULL and hash conditions in SQL, so a row that someone else
+# filled in the meantime is left alone. Everything else is skipped and listed.
+
+
+@dataclass(frozen=True)
+class FilledCounts:
+    workspace: str
+    document: str
+    report: TextReport  # the counts that were written (or, in a dry run, would be)
+
+
+@dataclass
+class FillResult:
+    dry_run: bool
+    filled: list[FilledCounts] = field(default_factory=list)
+    skipped: list[tuple[str, str, str]] = field(default_factory=list)  # (workspace, document, why)
+    already_had: int = 0  # rows that already had counts: never touched
+    seconds: float = 0.0
+
+    @property
+    def flagged(self) -> list[FilledCounts]:
+        return [row for row in self.filled if row.report.flagged]
+
+
+def _read_counts(doc: CorpusDocument) -> tuple[str, TextReport | None, str | None]:
+    """The file's hash and its counts, or why it cannot be counted. Runs in a worker process."""
+    try:
+        sha = file_sha256(doc.path)
+        return sha, read_document(PypdfParser(), doc.path).report, None
+    except FileNotFoundError:
+        return "", None, "PDF not found"
+    except (ExtractionError, ScannedPdfError) as exc:
+        return "", None, str(exc)
+    except Exception as exc:  # anything odd in one file must not stop the others
+        return "", None, f"could not be read ({type(exc).__name__})"
+
+
+def _read_all(docs: list[CorpusDocument], workers: int):
+    """The results of ``_read_counts`` for every document, in the same order."""
+    if workers <= 1 or len(docs) <= 1:
+        for doc in docs:
+            yield _read_counts(doc)
+        return
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        yield from pool.map(_read_counts, docs)
+
+
+def fill_text_counts(
+    docs: list[CorpusDocument],
+    *,
+    session_factory: sessionmaker[Session],
+    dry_run: bool,
+    workers: int = 1,
+    progress: Callable[[str], None] | None = None,
+) -> FillResult:
+    """Fill the missing text counts of stored PDFs. With ``dry_run`` nothing is written."""
+    started = time.perf_counter()
+    result = FillResult(dry_run=dry_run)
+    say = progress or (lambda message: None)
+
+    def skip(doc: CorpusDocument, why: str) -> None:
+        result.skipped.append((doc.workspace, doc.document, why))
+
+    to_read: list[tuple[CorpusDocument, int, str]] = []  # (document, row id, stored hash)
+    with session_factory() as session:
+        for doc in docs:
+            row = session.scalar(
+                select(Document).where(
+                    Document.workspace_id == doc.workspace, Document.name == doc.document
+                )
+            )
+            if row is None:
+                skip(doc, "not stored in the database")
+            elif (
+                row.characters_parsed is not None
+                or row.characters_removed is not None
+                or row.pages_without_text is not None
+            ):
+                result.already_had += 1
+            elif row.parser != PARSER:
+                skip(doc, f"stored by a different parser ({row.parser}), not {PARSER}")
+            elif not doc.path.exists():
+                skip(doc, "PDF not found")
+            else:
+                to_read.append((doc, row.id, row.file_sha256))
+
+    reads = _read_all([doc for doc, _, _ in to_read], workers)
+    for number, ((doc, row_id, stored_hash), (sha, report, error)) in enumerate(
+        zip(to_read, reads, strict=True), start=1
+    ):
+        label = f"[{number}/{len(to_read)}] {doc.workspace}/{doc.document}"
+        if error is not None or report is None:
+            skip(doc, error or "could not be read")
+            say(f"{label}: skipped ({result.skipped[-1][2]})")
+            continue
+        if sha != stored_hash:
+            skip(doc, "the file on disk changed since it was stored (its hash differs)")
+            say(f"{label}: skipped (file changed)")
+            continue
+        if not dry_run:
+            with session_factory() as session, session.begin():
+                written = session.execute(
+                    update(Document)
+                    .where(
+                        Document.id == row_id,
+                        Document.file_sha256 == sha,
+                        Document.characters_parsed.is_(None),
+                        Document.characters_removed.is_(None),
+                        Document.pages_without_text.is_(None),
+                    )
+                    .values(
+                        characters_parsed=report.characters_parsed,
+                        characters_removed=report.characters_removed,
+                        pages_without_text=report.pages_without_text,
+                    )
+                ).rowcount
+            if written != 1:
+                skip(doc, "filled by someone else meanwhile")
+                say(f"{label}: skipped (filled by someone else meanwhile)")
+                continue
+        result.filled.append(FilledCounts(doc.workspace, doc.document, report))
+        say(f"{label}: {'would be filled' if dry_run else 'filled'}")
+    result.seconds = time.perf_counter() - started
+    return result
+
+
+def print_fill_result(result: FillResult) -> None:
+    """A table of the counts (worst first), then totals. Counts and names only, never text."""
+    rows = sorted(
+        result.filled,
+        key=lambda r: (
+            -r.report.removed_share,
+            -r.report.characters_removed,
+            r.workspace,
+            r.document,
+        ),
+    )
+    width = max([len(r.document) for r in rows] + [len("document")]) + 2
+    verb = "would be written" if result.dry_run else "written"
+    print(f"counts {verb} (worst first):")
+    print(
+        f"{'workspace':<19}{'document':<{width}}{'pages':>6}{'parsed':>12}{'removed':>9}"
+        f"{'share':>9}{'no text':>9}  note"
+    )
+    for r in rows:
+        rep = r.report
+        print(
+            f"{r.workspace:<19}{r.document:<{width}}{rep.page_count:>6}{rep.characters_parsed:>12,}"
+            f"{rep.characters_removed:>9,}{100 * rep.removed_share:>8.3f}%"
+            f"{rep.pages_without_text:>9}  {'FLAGGED' if rep.flagged else ''}"
+        )
+    total_parsed = sum(r.report.characters_parsed for r in rows)
+    total_removed = sum(r.report.characters_removed for r in rows)
+    print(f"total: {total_parsed:,} characters read, {total_removed:,} removed by our cleaning")
+    for workspace, document, why in result.skipped:
+        print(f"skipped: {workspace}/{document}: {why}")
+    label = "would be filled" if result.dry_run else "filled"
+    print(
+        f"documents: {len(rows) + len(result.skipped) + result.already_had}   "
+        f"{label}: {len(rows)}   already had counts: {result.already_had}   "
+        f"skipped: {len(result.skipped)}   "
+        f"flagged: {len(result.flagged)} (above {100 * CLEANING_FLAG_SHARE:.2f}% removed)"
+    )
+    print(f"time: {result.seconds:.0f}s")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Embed the evaluation documents and store them.")
     parser.add_argument("--workspace", choices=sorted(CORPORA), action="append")
@@ -607,12 +788,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     parser.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
     parser.add_argument("--limit-docs", type=int, default=None, help="process at most N documents")
+    parser.add_argument(
+        "--fill-counts",
+        action="store_true",
+        help="fill the missing lost-character counts of stored PDFs (no OpenAI, no cost)",
+    )
     args = parser.parse_args(argv)
     if args.max_cost_usd <= 0:
         parser.error("--max-cost-usd must be positive")
+    if args.fill_counts and args.limit_docs is not None:
+        parser.error("--limit-docs does not apply to --fill-counts")
 
     if not args.dry_run and not args.yes:
-        print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
+        if args.fill_counts:
+            print(
+                "This would write counts into the database (no money is spent: nothing goes to "
+                "OpenAI). Run with --dry-run first, then add --yes to go ahead."
+            )
+        else:
+            print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
         return 2
 
     engine = make_engine()
@@ -631,6 +825,24 @@ def main(argv: list[str] | None = None) -> int:
     if "source_format" not in {c["name"] for c in schema.get_columns("documents")}:
         print("the database has no file format column yet: run  uv run alembic upgrade head")
         return 2
+
+    if args.fill_counts:
+        print(
+            "FILL COUNTS, DRY RUN: nothing is written, nothing is sent to OpenAI, nothing is spent"
+            if args.dry_run
+            else "FILL COUNTS: writing counts into rows that have none "
+            "(nothing is sent to OpenAI, no money is spent)"
+        )
+        counts = fill_text_counts(
+            load_corpus(args.workspace),
+            session_factory=make_session_factory(engine),
+            dry_run=args.dry_run,
+            workers=args.workers,
+            progress=lambda message: print(message, flush=True),
+        )
+        print()
+        print_fill_result(counts)
+        return 1 if counts.skipped else 0
 
     embedder: Embedder | None = None
     if not args.dry_run:
