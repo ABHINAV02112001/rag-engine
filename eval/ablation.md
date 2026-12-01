@@ -338,3 +338,99 @@ question files). A question about text on such a page could not be answered.
 was run on the 15 bake-off documents only. It was not repeated on the other 72 documents, and
 this is a decision, not a gap: Docling took 4.46 seconds per page in that comparison, so the 12,155
 pages would take about 15 hours, and the choice of `pypdf` rests on the 15-document comparison.
+
+## Better retrieval (rows 5 onward): decision rule and fixed settings, written before any run
+
+Everything in this section was committed before any run of rows 5 onward. A row that departs
+from it says so and why.
+
+### The row to beat
+
+Row 1 is the last kept row: rows 2, 3 and 4 were dropped, so the kept pipeline is still `pypdf`,
+fixed chunks of 800 tokens with 100 shared, vector search, k = 5, answer prompt `v1`. On the 197
+questions it scores recall@5 0.503, MRR 0.331, correct 0.487, faithfulness 0.647, abstains on
+8 of 8 unanswerable questions, wrongly abstains on 0.370, with 1.41 s and $0.0043 per question.
+
+Two checks were made on 2026-12-01 before any change:
+
+- **Row 1 still reproduces.** A rerun from the saved answers and verdicts gave the same value in
+  every field of all 197 questions (retrieved chunks, answer text, recall, MRR, correct,
+  faithful, abstained, cost, latency) and spent $0. Saved answers also carry their retrieved
+  chunks, so this checks the saved results, not today's search code; the retrieval-only run of
+  the vector search in row 5 checks that on all 197 questions.
+- **The answer model has not drifted.** 20 questions, chosen by a fixed rule before any result
+  was seen (10 per question set, evenly spaced through each file: `--limit 10`), were answered
+  and judged again from scratch for $0.0929. The judge's "correct" verdict was the same on all
+  20 (12 of the 18 answerable correct, both times). The same 5 chunks came back for all 20; on
+  one question (`fb-01488`) ranks 4 and 5 swapped, because a question embedding made again
+  differs from the saved one by rounding. On one question (`fb-02419`) the model answered
+  where it had said "I don't know"; the answer was judged incorrect, so "correct" did not change.
+
+### How every change is scored
+
+- One change at a time, against the last kept row. Every setting that is not the change stays
+  as in that row. k stays 5 in every row.
+- **Retrieval first, and for free.** Each change is first scored on retrieval only (no answer
+  model, no judge) on all 197 questions. Both arms use **the same stored question vectors**,
+  embedded once, so the rounding of a second embedding (as in the drift check) cannot make a
+  difference. A change that is dropped gets a retrieval-only row, as rows 2 to 4 did.
+- **A paid run only for a kept change**, to record its full row: answers and judge, from an empty
+  answer cache for the new setup, capped at $1.50.
+
+### The keep rule
+
+A change is kept only if all of these hold:
+
+1. **recall@5 rises by at least 0.030** over the 189 answerable questions, against the last kept
+   row;
+2. **the gain is not noise:** a paired bootstrap over the same 189 questions (per-question
+   recall@5 of the new arm minus the old, 10,000 resamples with replacement, seed 20261201) gives
+   a 95% interval (2.5th to 97.5th percentile of the mean difference) that lies entirely above 0;
+3. **golden recall@5 falls by at most one question** (0.026 on its 39 answerable questions);
+4. **for the reranker only:** the median added latency is at most 1.0 s per question, and the
+   process's peak memory is at most 2 GB.
+
+After the paid run of a kept change: if "correct" or faithfulness falls by more than 0.05 against
+row 1, the change is **not kept automatically**. The run stops for a decision, because the judge
+has not yet been calibrated against human labels.
+
+MRR, the scores by question type and by question set, and latency are reported for every row
+but decide nothing.
+
+### Row 5: hybrid search (fixed settings)
+
+The change: vector search alone is replaced by vector search plus keyword search, merged.
+
+| Setting | Value |
+| --- | --- |
+| Vector list | exact cosine distance, the top 30 chunks |
+| Keyword list | Postgres full-text search, the top 30 chunks, ranked by `ts_rank_cd` |
+| Text-search configuration | `english`, on the chunk text as stored (an index on the expression, no new column) |
+| Keyword query | the question's words joined with **OR** (the default joins them with AND, which would match almost nothing on a long question). Built in the database from the question passed as a parameter: the question never becomes part of the SQL text |
+| Filters | both lists: the question's workspace and the embedding model, as in every search |
+| Merge | reciprocal rank fusion, score = sum over the two lists of 1 / (60 + rank), constant 60 |
+| Final list | the top 5 by fused score; ties broken by chunk id, so results never shuffle |
+
+Keyword search alone is also reported, as a diagnostic, not as a row.
+
+### Row 6: reranker (fixed settings)
+
+| Setting | Value |
+| --- | --- |
+| Model | BGE base cross-encoder (`BAAI/bge-reranker-base`), on the CPU |
+| Candidates | the top 30 of the last kept retrieval |
+| Kept | the top 5 by reranker score |
+| Long chunks | the model reads at most 512 tokens and a chunk has up to 800, so each chunk is scored twice, on its first 512 and its last 512 tokens (question included in the limit), and keeps the higher score |
+| Measured | added latency per question (median and slowest) and the process's peak memory |
+
+### Row 7: embedding model (fixed settings)
+
+`text-embedding-3-large` with its `dimensions` setting at 1536, against the model of the last
+kept row (`text-embedding-3-small`, 1536). The chunks are the same; only the vectors change, and
+the questions are embedded with the same model as the chunks they are compared with. 1536 fits
+the existing columns and stays under pgvector's 2,000-dimension index limit.
+
+### Row 8: contextual enrichment
+
+A short note per chunk, written from the neighbouring pages (not the whole document). It gets
+its own fixed settings and cost cap in this file before any run.
