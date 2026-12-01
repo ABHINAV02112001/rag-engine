@@ -10,6 +10,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+import src.common.db as db_module
 import src.ingestion.ingest as ingest_module
 import src.ingestion.parsers as parsers
 import src.ingestion.pdf_text as pdf_text
@@ -1609,3 +1610,14 @@ def test_the_report_never_contains_document_text(tmp_path, factory, monkeypatch,
     forget_counts(factory)
     print_fill_result(fill([doc], factory, dry_run=True))
     assert "SECRET-PAGE-TEXT" not in capsys.readouterr().out
+
+
+def test_without_a_database_address_the_command_says_so_plainly_and_stops(
+    monkeypatch, capsys
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(db_module, "get_settings", lambda: Settings(_env_file=None))
+    assert main(["--dry-run"]) == 2
+    out = capsys.readouterr().out
+    assert "DATABASE_URL is not set" in out and ".env.example" in out
+    assert "Traceback" not in out

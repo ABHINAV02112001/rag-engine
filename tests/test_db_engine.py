@@ -1,9 +1,14 @@
+from pathlib import Path
+
+import pytest
 from pydantic import SecretStr
 
-from src.common.config import Settings
+import src.common.db as db_module
+from src.common.config import MissingSettingError, Settings
 from src.common.db import database_url, make_engine, make_session_factory
 
 PASSWORD = "SECRETPW-not-real"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def settings() -> Settings:
@@ -61,3 +66,55 @@ def test_sessions_keep_values_readable_after_commit() -> None:
     factory = make_session_factory(engine)
     assert factory.kw["expire_on_commit"] is False
     engine.dispose()
+
+
+# --- no database address: every way in stops with the same plain message ----------------------
+
+
+@pytest.fixture
+def no_database(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    """Settings with no DATABASE_URL, used wherever the code asks for settings."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    empty = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    monkeypatch.setattr(db_module, "get_settings", lambda: empty)
+    return empty
+
+
+def test_building_the_url_without_a_database_address_stops_with_the_plain_message(
+    no_database,
+) -> None:
+    with pytest.raises(MissingSettingError, match="DATABASE_URL is not set"):
+        database_url()
+
+
+def test_making_an_engine_without_a_database_address_stops_before_connecting(no_database) -> None:
+    with pytest.raises(MissingSettingError, match="DATABASE_URL is not set"):
+        make_engine()
+
+
+def test_connecting_without_a_database_address_stops_with_the_plain_message(no_database) -> None:
+    with pytest.raises(MissingSettingError, match="DATABASE_URL is not set"):
+        db_module.connect()
+
+
+def test_a_url_given_directly_does_not_need_the_setting(no_database) -> None:
+    engine = make_engine("postgresql+psycopg://u:p@localhost:1/other")
+    assert engine.url.database == "other"
+    engine.dispose()
+
+
+def test_the_pgvector_command_prints_the_plain_message(no_database, capsys) -> None:
+    assert db_module.main() == 2
+    out = capsys.readouterr().out
+    assert "DATABASE_URL is not set" in out and "SettingsError" not in out
+
+
+def test_alembic_stops_with_the_plain_message_instead_of_a_traceback(no_database) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config(str(REPO_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    with pytest.raises(SystemExit) as info:  # a plain exit with the message, not a stack trace
+        command.current(config)
+    assert "DATABASE_URL is not set" in str(info.value)

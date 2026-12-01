@@ -2,7 +2,9 @@
 
 Each test file that asks for ``db_url`` gets its own temporary database, created next to the real
 one, migrated with Alembic and dropped afterwards. Tests never touch the real database. If
-Postgres is not running (or the password is missing) those tests are skipped.
+Postgres is not running, or DATABASE_URL is not set (there is no built-in address), those tests
+are skipped. The server address and login come from the environment or the .env file, as for
+the application: they are only used to create and drop these throwaway databases.
 """
 
 import uuid
@@ -18,6 +20,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
+from src.common.config import MissingSettingError
 from src.common.db import database_url, make_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +37,10 @@ def alembic_config(url: URL) -> Config:
 @contextmanager
 def temporary_database(migrate: bool = True) -> Iterator[URL]:
     """Create a throwaway database, optionally migrated, and drop it afterwards."""
-    server = database_url().render_as_string(hide_password=False).replace("+psycopg", "", 1)
+    try:
+        server = database_url().render_as_string(hide_password=False).replace("+psycopg", "", 1)
+    except MissingSettingError as exc:
+        pytest.skip(f"no database to test against: {exc}")  # the message holds no secret
     try:
         admin = psycopg.connect(server, autocommit=True)
     except psycopg.OperationalError:

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.common.config import get_settings
+from src.common.config import MissingSettingError, get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Parser
 from src.common.models import Chunk, Document
@@ -809,7 +809,11 @@ def main(argv: list[str] | None = None) -> int:
             print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
         return 2
 
-    engine = make_engine()
+    try:
+        engine = make_engine()
+    except MissingSettingError as exc:
+        print(exc)
+        return 2
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))

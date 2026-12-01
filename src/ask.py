@@ -16,7 +16,7 @@ import sys
 
 from sqlalchemy import func, inspect, select, text
 
-from src.common.config import get_settings
+from src.common.config import MissingSettingError, get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.models import Chunk
 from src.generation.answer import format_source
@@ -44,7 +44,11 @@ def main(argv: list[str] | None = None) -> int:
         print("OPENAI_API_KEY is not set in .env")
         return 2
 
-    engine = make_engine()
+    try:
+        engine = make_engine()
+    except MissingSettingError as exc:
+        print(exc)
+        return 2
     sessions = make_session_factory(engine)
     try:
         with sessions() as session:

@@ -6,6 +6,7 @@ from pydantic import SecretStr
 from sqlalchemy import create_engine
 
 import src.ask as ask_module
+import src.common.db as db_module
 from src.common.config import Settings
 from src.common.db import make_engine
 from src.generation.answer import ABSTAIN_REPLY
@@ -248,3 +249,14 @@ def test_a_database_without_the_latest_migration_gets_a_clear_message(monkeypatc
             old_engine.dispose()
     out = capsys.readouterr().out
     assert "alembic upgrade head" in out and "SECRET QUESTION TEXT" not in out
+
+
+def test_without_a_database_address_it_says_so_plainly_and_stops(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    monkeypatch.setattr(ask_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db_module, "get_settings", lambda: settings)
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 2
+    out = capsys.readouterr().out
+    assert "DATABASE_URL is not set" in out and ".env.example" in out
+    assert "SECRET QUESTION TEXT" not in out and "Traceback" not in out

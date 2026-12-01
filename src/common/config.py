@@ -3,12 +3,31 @@
 Secrets are stored as ``SecretStr``, so printing or logging a ``Settings`` object
 shows ``**********`` instead of the real value. Only call ``.get_secret_value()``
 at the exact place a key is handed to a client library, and never log its result.
+
+There is no built-in database address or password. The database URL must come from the
+environment or the .env file, and code that needs it asks ``require_database_url()``, which
+stops with a plain message when it is missing. Settings that need no database still load.
 """
 
 from functools import lru_cache
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DATABASE_URL_MISSING = (
+    "DATABASE_URL is not set. The database address and password are not guessed any more. "
+    "Copy .env.example to .env, put a password of your own in POSTGRES_PASSWORD and the same one "
+    "in DATABASE_URL, then run the command again. (The DATABASE_URL environment variable "
+    "works too.)"
+)
+DATABASE_URL_PLACEHOLDER = (
+    "DATABASE_URL still contains the placeholder from .env.example (the part in angle brackets). "
+    "Replace it with the real password you chose in POSTGRES_PASSWORD."
+)
+
+
+class MissingSettingError(RuntimeError):
+    """A setting the command needs is missing. The message is plain words and holds no secret."""
 
 
 class Settings(BaseSettings):
@@ -23,8 +42,9 @@ class Settings(BaseSettings):
     # Secrets are optional so tests and CI can run without real keys.
     openai_api_key: SecretStr | None = None
     langsmith_api_key: SecretStr | None = None
-    # The database URL contains a password, so it is treated as a secret too.
-    database_url: SecretStr = SecretStr("postgresql://rag:rag@127.0.0.1:5440/rag")
+    # The database URL contains a password, so it is treated as a secret too. It has no default:
+    # use ``require_database_url()`` where the database is needed.
+    database_url: SecretStr | None = None
 
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"
@@ -39,6 +59,17 @@ class Settings(BaseSettings):
     # grading its own tier's work.
     answer_model: str = "gpt-6.1-terra"
     answer_reasoning_effort: str = "none"
+
+    def require_database_url(self) -> str:
+        """The database URL, or a plain-language error if it is missing or still a placeholder.
+
+        The error never contains the URL: it may hold a password."""
+        value = self.database_url.get_secret_value().strip() if self.database_url else ""
+        if not value:
+            raise MissingSettingError(DATABASE_URL_MISSING)
+        if "<" in value and ">" in value:  # the example file's "<same password as above>"
+            raise MissingSettingError(DATABASE_URL_PLACEHOLDER)
+        return value
 
 
 @lru_cache
