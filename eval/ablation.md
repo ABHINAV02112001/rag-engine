@@ -287,3 +287,54 @@ parent, the 25 closest children, 5 pages. It does not measure other piece sizes 
 two or three pages. It also changed two things at once: the unit that is read (a page instead of
 a chunk), and the overlap (fixed chunks overlap by 100 tokens, children do not). Both rows count
 pages in the same way, but a fixed chunk can cover two pages and a parent covers one.
+
+## Lost characters and pages without text (87 evaluation documents)
+
+For each of the 87 documents behind the 197 questions (the 3 golden documents and 84 FinanceBench
+filings), the reading step records three counts in the `documents` table: the characters the
+parser returned (`characters_parsed`), the characters our own cleaning removed
+(`characters_removed`), and the pages with no usable text (`pages_without_text`). All three come
+from `pypdf` 7.2.0, the parser every row of this table uses. Recorded on 2026-11-30.
+
+| Count | Total over the 87 documents |
+| --- | --- |
+| Pages | 12,155 |
+| Characters read | 40,990,099 |
+| Characters removed by our cleaning | 616 (0.0015%) |
+| Documents where the cleaning removed anything | 5 |
+| Documents above the flag limit (more than 1 in 10,000 characters removed) | 1 |
+| Pages without text | 82 (0.67% of all pages), in 23 documents |
+
+**What the cleaning removes.** Only NUL characters (character code 0), which Postgres cannot
+store. Everything else the parser returns is kept as it is. Five documents lose any:
+
+| Document | Removed | Characters read | Share |
+| --- | --- | --- | --- |
+| `AMERICANEXPRESS_2022_10K` | 589 | 821,538 | 0.072% (flagged) |
+| `BESTBUY_2023_10K` | 12 | 302,696 | 0.004% |
+| `BESTBUY_2024Q2_10Q` | 8 | 102,225 | 0.008% |
+| `3M_2022_10K` | 5 | 926,170 | 0.001% |
+| `AMD_2015_10K` | 2 | 760,937 | 0.000% |
+
+The other 82 documents lose nothing. The one flagged document, `AMERICANEXPRESS_2022_10K`, is above
+the limit of 1 in 10,000 characters. Each removed character stands where `pypdf` could not decode a
+ligature, such as the "ti" in "effective", so the words around it lose those letters. The document
+is stored and searched as it is. The effect of those 589 characters on retrieval was not measured.
+
+**Pages without text.** A page counts as having no text when `pypdf` returns fewer than 20 visible
+characters for it. A PDF is refused as a scan when more than half of its pages are like that, and
+none of the 87 is close. The three highest shares are `WALMART_2019_10K` (29 of 155 pages, 18.7%),
+`GENERALMILLS_2022_10K` (8 of 127, 6.3%) and `fed-mpr-2026-07` (4 of 77, 5.2%).
+
+Known limit. `pypdf` returns no usable text for 29 of the 155 pages of `WALMART_2019_10K`: every
+second page from page 90 to page 146. Text recognition (OCR) is off, so anything printed on those
+pages cannot be found by search. What those pages hold is not known, because no second parser was
+run on this filing. The same limit applies, in smaller measure, to the other 22 documents with
+empty pages. It does not affect the scores in this table: none of the 189 answerable questions has
+an expected page among the 82 pages without text (checked against the page numbers in both
+question files). A question about text on such a page could not be answered.
+
+**What a second parser misses.** The comparison of what each parser misses (see "Rows 2 and 3")
+was run on the 15 bake-off documents only. It was not repeated on the other 72 documents, and
+this is a decision, not a gap: Docling took 4.46 seconds per page in that comparison, so the 12,155
+pages would take about 15 hours, and the choice of `pypdf` rests on the 15-document comparison.
