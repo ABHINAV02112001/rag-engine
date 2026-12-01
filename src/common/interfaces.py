@@ -15,7 +15,8 @@ class Pipeline(Protocol):
 
 
 class Parser(Protocol):
-    """Turns one file into page texts. Every parser (pypdf now, Docling next) follows this.
+    """Turns one file into page texts. Every parser (pypdf, and the readers for the other file
+    types in src/ingestion/formats.py) follows this.
 
     A parser returns the text exactly as it read it. Cleaning, counting what the cleaning removed
     and rejecting scanned PDFs happen afterwards, in one shared place (src/ingestion/parsers.py),

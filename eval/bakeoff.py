@@ -50,6 +50,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from eval.bakeoff_parsers import DOCLING_BATCH_PAGES, DoclingParser, PyMuPDF4LLMParser
 from eval.datasets import EvalQuestion, load_datasets
 from eval.metrics import recall_at_k, reciprocal_rank
 from src.common.config import get_settings
@@ -68,13 +69,7 @@ from src.ingestion.chunking import (
 from src.ingestion.corpus import CORPORA, REPO_ROOT, CorpusDocument, load_corpus
 from src.ingestion.embedder import EMBEDDING_PRICE_PER_MILLION, OpenAIEmbedder, cost_usd
 from src.ingestion.ingest import ingest
-from src.ingestion.parsers import (
-    DOCLING_BATCH_PAGES,
-    DoclingParser,
-    PyMuPDF4LLMParser,
-    ScannedPdfError,
-    read_document,
-)
+from src.ingestion.parsers import ScannedPdfError, read_document
 from src.ingestion.pdf_text import ExtractionError, PypdfParser
 from src.retrieval.vector import as_retrieved, search
 

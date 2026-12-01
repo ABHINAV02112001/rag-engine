@@ -15,9 +15,9 @@ from eval.bakeoff import (
     main,
     words,
 )
+from eval.bakeoff_parsers import DoclingParser
 from src.common.types import PageText
 from src.ingestion.corpus import CorpusDocument
-from src.ingestion.parsers import DoclingParser
 from src.ingestion.pdf_text import ExtractionError
 from tests.test_ingestion_chunking import WordEncoder, table
 from tests.test_ingestion_chunking import words as numbered_words
@@ -633,7 +633,7 @@ def test_the_pymupdf4llm_parser_warms_up_without_printing_its_advertisement(
     # find_spec does not import the library: importing it here would print the advertisement
     if importlib.util.find_spec("pymupdf4llm") is None:
         pytest.skip("pymupdf4llm is not installed")
-    from src.ingestion.parsers import PyMuPDF4LLMParser
+    from eval.bakeoff_parsers import PyMuPDF4LLMParser
 
     parser = PyMuPDF4LLMParser()
     parser.warm_up()
@@ -864,7 +864,7 @@ def test_without_a_batch_size_the_whole_file_is_converted_at_once(tmp_path: Path
 
 
 def test_the_default_batch_is_25_pages_and_it_is_not_part_of_the_cache_name() -> None:
-    from src.ingestion.parsers import DOCLING_BATCH_PAGES
+    from eval.bakeoff_parsers import DOCLING_BATCH_PAGES
 
     assert DOCLING_BATCH_PAGES == 25 and DoclingParser().batch_pages == 25
     assert DoclingParser(batch_pages=10).name == DoclingParser(batch_pages=None).name

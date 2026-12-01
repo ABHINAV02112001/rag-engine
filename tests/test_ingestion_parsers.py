@@ -1,3 +1,7 @@
+import ast
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -5,17 +9,14 @@ import pytest
 from src.common.types import PageText, ParsedDocument
 from src.ingestion.parsers import (
     CLEANING_FLAG_SHARE,
-    DOCLING_MODELS_DIR,
     MIN_VISIBLE_CHARACTERS,
-    DoclingParser,
-    PyMuPDF4LLMParser,
     ScannedPdfError,
     TextReport,
     has_no_text,
     read_document,
 )
-from src.ingestion.pdf_text import ExtractionError, PypdfParser
-from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
+from src.ingestion.pdf_text import PypdfParser
+from tests.pdf_fixtures import write_pdf
 
 TEXT = "A page with plenty of ordinary visible text on it."  # well over 20 visible characters
 
@@ -166,192 +167,6 @@ def test_a_real_pdf_of_blank_pages_is_rejected_as_scanned(tmp_path: Path) -> Non
         read_document(PypdfParser(), path)
 
 
-# --- PyMuPDF4LLM (needs the "bakeoff" dependency group) -------------------------------------
-
-
-@pytest.fixture
-def pymupdf4llm_parser() -> PyMuPDF4LLMParser:
-    pytest.importorskip("pymupdf4llm")
-    return PyMuPDF4LLMParser()
-
-
-def test_pymupdf4llm_returns_one_text_per_page_with_one_based_numbers(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    path = write_pdf(tmp_path / "a.pdf", [TEXT, "", "Third page with plain text here."])
-    result = pymupdf4llm_parser.parse(path)
-    assert [p.page for p in result.pages] == [1, 2, 3]
-    assert TEXT in result.pages[0].text and "Third page" in result.pages[2].text
-    assert result.pages[1].text.strip() == "" and not result.encrypted
-
-
-def test_pymupdf4llm_pages_work_with_the_shared_checks(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    path = write_pdf(tmp_path / "a.pdf", [TEXT, "", TEXT])
-    report_ = read_document(pymupdf4llm_parser, path).report
-    assert (report_.page_count, report_.pages_without_text) == (3, 1)
-
-
-def test_pymupdf4llm_rejects_a_scanned_pdf_through_the_shared_check(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    path = write_pdf(tmp_path / "blank.pdf", ["", "", ""])
-    with pytest.raises(ScannedPdfError):
-        read_document(pymupdf4llm_parser, path)
-
-
-def test_pymupdf4llm_opens_an_encrypted_pdf_with_an_empty_password(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    result = pymupdf4llm_parser.parse(write_encrypted_pdf(tmp_path / "enc.pdf", [TEXT]))
-    assert result.encrypted and TEXT in result.pages[0].text
-
-
-def test_pymupdf4llm_needs_a_password_without_leaking_text(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    path = write_encrypted_pdf(tmp_path / "locked.pdf", [TEXT], user_password="needed-pw")
-    with pytest.raises(ExtractionError) as info:
-        pymupdf4llm_parser.parse(path)
-    assert TEXT not in str(info.value) and "needed-pw" not in str(info.value)
-
-
-def test_pymupdf4llm_rejects_a_file_that_is_not_a_pdf(
-    tmp_path: Path, pymupdf4llm_parser: PyMuPDF4LLMParser
-) -> None:
-    path = tmp_path / "fake.pdf"
-    path.write_bytes(b"this is not a pdf")
-    with pytest.raises(ExtractionError):
-        pymupdf4llm_parser.parse(path)
-
-
-def test_pymupdf4llm_name_has_both_versions(pymupdf4llm_parser: PyMuPDF4LLMParser) -> None:
-    name = pymupdf4llm_parser.name
-    assert name.startswith("pymupdf4llm 0.2.4 (pymupdf 1.26.7)") or "(pymupdf " in name
-
-
-# --- Docling (needs the "bakeoff" group and its downloaded models) ---------------------------
-
-
-def test_docling_runs_with_ocr_off_and_the_table_model_on() -> None:
-    pytest.importorskip("docling")
-    options = DoclingParser().pipeline_options()
-    assert options.do_ocr is False  # Docling's own default is True
-    assert options.do_table_structure is True
-    assert str(options.table_structure_options.mode.value) == "accurate"
-    assert options.artifacts_path == DOCLING_MODELS_DIR
-
-
-def test_docling_name_carries_the_version_and_the_settings() -> None:
-    name = DoclingParser().name
-    assert name.startswith("docling ") and name.endswith("ocr=off tables=accurate")
-    assert DoclingParser(table_mode="fast").name.endswith("ocr=off tables=fast")
-
-
-def test_docling_parser_can_be_sent_to_a_worker_process() -> None:
-    import pickle
-
-    parser = DoclingParser()
-    parser._converter = object()  # as if the models were already loaded
-    copy = pickle.loads(pickle.dumps(parser))
-    assert copy._converter is None and copy.name == parser.name
-
-
-@pytest.fixture(scope="module")
-def docling_parser() -> DoclingParser:
-    """One parser for all real-Docling tests: loading its models takes about ten seconds."""
-    pytest.importorskip("docling")
-    if not DOCLING_MODELS_DIR.exists():
-        pytest.skip("Docling's models are not downloaded")
-    return DoclingParser()
-
-
-def make_image_only_pdf(path: Path, pages: int) -> Path:
-    """A PDF whose pages are pictures of big words and have NO text layer: a scan."""
-    image_module = pytest.importorskip("PIL.Image")
-    font_module = pytest.importorskip("PIL.ImageFont")
-    draw_module = pytest.importorskip("PIL.ImageDraw")
-    images = []
-    for _ in range(pages):
-        image = image_module.new("RGB", (1000, 400), "white")
-        draw = draw_module.Draw(image)
-        draw.text(
-            (40, 120),
-            "REVENUE WAS 4821 MILLION",
-            fill="black",
-            font=font_module.load_default(size=56),
-        )
-        images.append(image)
-    images[0].save(path, "PDF", save_all=True, append_images=images[1:])
-    return path
-
-
-def test_docling_reads_a_text_pdf_page_by_page(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    path = write_pdf(tmp_path / "a.pdf", [TEXT, "", "Third page with plain text here."])
-    result = docling_parser.parse(path)
-    assert [p.page for p in result.pages] == [1, 2, 3]
-    assert "ordinary visible text" in result.pages[0].text
-    assert "Third page" in result.pages[2].text
-    assert has_no_text(result.pages[1].text)
-
-
-def test_docling_gives_every_page_a_left_out_text_and_can_warm_up(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    docling_parser.warm_up()  # loads the models; a second call changes nothing
-    result = docling_parser.parse(write_pdf(tmp_path / "a.pdf", [TEXT, "", TEXT]))
-    assert all(isinstance(p.left_out, str) for p in result.pages)
-    assert TEXT not in result.pages[0].left_out  # body text is not "left out"
-
-
-def test_docling_does_not_ocr_a_picture_of_text(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    """The proof that OCR is off: the words are in the picture, and none of them come out."""
-    path = make_image_only_pdf(tmp_path / "scan.pdf", pages=1)
-    text = docling_parser.parse(path).pages[0].text
-    assert "REVENUE" not in text.upper() and "4821" not in text
-    assert has_no_text(text)  # also no "<!-- image -->" marker or other filler
-
-
-def test_a_scanned_pdf_is_rejected_after_docling_with_the_clear_message(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    path = make_image_only_pdf(tmp_path / "scan.pdf", pages=2)
-    with pytest.raises(ScannedPdfError, match=r"looks scanned: 2 of 2 pages have no text layer"):
-        read_document(docling_parser, path)
-
-
-def test_docling_rejects_a_file_that_is_not_a_pdf(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    path = tmp_path / "fake.pdf"
-    path.write_bytes(b"this is not a pdf, and it has a SECRET in it")
-    with pytest.raises(ExtractionError) as info:
-        docling_parser.parse(path)
-    assert "SECRET" not in str(info.value)
-
-
-def test_docling_in_small_batches_gives_the_same_pages_as_all_at_once(
-    tmp_path: Path, docling_parser: DoclingParser
-) -> None:
-    pages = [f"Page {n} has its own ordinary visible text number {n * 7}." for n in range(1, 6)]
-    path = write_pdf(tmp_path / "five.pdf", pages)
-    original = docling_parser.batch_pages
-    try:
-        docling_parser.batch_pages = None
-        whole = docling_parser.parse(path)
-        docling_parser.batch_pages = 2  # batches of 2, 2 and 1 page
-        batched = docling_parser.parse(path)
-    finally:
-        docling_parser.batch_pages = original
-    assert [p.page for p in batched.pages] == [1, 2, 3, 4, 5]
-    assert batched == whole  # every page: text, left-out text and error
-
-
 # --- readers of formats without pages -------------------------------------------------------
 
 
@@ -368,3 +183,92 @@ def test_a_short_note_from_a_format_without_pages_is_not_called_scanned() -> Non
 def test_the_same_short_text_from_a_paged_parser_is_still_called_scanned() -> None:
     with pytest.raises(ScannedPdfError):
         read_document(FakeParser(["Short note."]), Path("note.pdf"))
+
+
+# --- the runtime package does not use the bake-off libraries --------------------------------------
+#
+# PyMuPDF4LLM is AGPL-3.0 and Docling is heavy (it pulls in torch). Both are used only by the
+# parser bake-off, in eval/bakeoff_parsers.py. Nothing under src/ may import them, not even lazily
+# inside a function, and importing the runtime must not load them.
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BAKEOFF_LIBRARIES = {
+    "pymupdf",
+    "fitz",
+    "pymupdf4llm",
+    "docling",
+    "docling_core",
+    "docling_parse",
+    "docling_ibm_models",
+    "torch",
+    "torchvision",
+}
+
+
+def imported_top_level_names(path: Path) -> list[tuple[int, str]]:
+    """Every module a file imports, wherever the import is (also inside functions)."""
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found += [(node.lineno, alias.name.split(".")[0]) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            found.append((node.lineno, node.module.split(".")[0]))
+    return found
+
+
+def test_no_file_under_src_imports_a_bake_off_library() -> None:
+    offenders = [
+        f"{path.relative_to(REPO_ROOT)}:{line} imports {name}"
+        for path in sorted((REPO_ROOT / "src").rglob("*.py"))
+        for line, name in imported_top_level_names(path)
+        if name in BAKEOFF_LIBRARIES
+    ]
+    assert offenders == []
+
+
+def test_no_source_file_under_src_names_the_agpl_library() -> None:
+    mentions = [
+        str(path.relative_to(REPO_ROOT))
+        for path in sorted((REPO_ROOT / "src").rglob("*.py"))
+        if "pymupdf" in path.read_text(encoding="utf-8").lower()
+    ]
+    assert mentions == []
+
+
+def loaded_after(code: str) -> set[str]:
+    """Run ``code`` in a fresh Python and return which bake-off libraries ended up loaded."""
+    script = (
+        "import sys, json\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        f"{code}\n"
+        f"names = {sorted(BAKEOFF_LIBRARIES)!r}\n"
+        "print(json.dumps(sorted({m.split('.')[0] for m in sys.modules} & set(names))))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    return set(json.loads(done.stdout.strip().splitlines()[-1]))
+
+
+def test_importing_every_module_of_the_runtime_loads_no_bake_off_library() -> None:
+    code = (
+        "import importlib, pkgutil, src\n"
+        "for m in pkgutil.walk_packages(src.__path__, 'src.'):\n"
+        "    importlib.import_module(m.name)\n"
+    )
+    assert loaded_after(code) == set()
+
+
+def test_importing_the_bake_off_code_itself_does_not_load_them_either() -> None:
+    # The libraries are imported only when a bake-off parser actually runs.
+    assert loaded_after("import eval.bakeoff, eval.bakeoff_parsers") == set()
+
+
+def test_the_isolation_check_does_notice_a_bake_off_library_when_one_is_loaded() -> None:
+    pytest.importorskip("pymupdf")  # only meaningful where the bake-off libraries are installed
+    assert loaded_after("import pymupdf") == {"pymupdf"}
