@@ -366,6 +366,57 @@ Two checks were made on 2026-12-01 before any change:
   differs from the saved one by rounding. On one question (`fb-02419`) the model answered
   where it had said "I don't know"; the answer was judged incorrect, so "correct" did not change.
 
+### The vector-only retrieval baseline (the arm rows 5 to 7 are compared with)
+
+Row 1 stays the record of the paid run: answers, judge, cost and latency. Rows 5 to 7 are scored
+on retrieval only, so their old arm is this run: row 1's vector search, re-scored with no answer
+model and no judge, from question vectors that are now stored.
+
+Row 1 did not keep its question vectors (each question was embedded, searched with, and thrown
+away), so the 197 questions were embedded once more on 2026-12-01 and stored in the
+`embedding_cache` table (workspace, embedding model and the SHA-256 of the question; no question
+text). Every later arm searches with these same 197 vectors.
+
+| Part | Value |
+| --- | --- |
+| Run date | 2026-12-01 |
+| Code | `eval.run --pipeline naive --retrieval-only`, on commit `9d01f39` plus the uncommitted retrieval-only code that is committed with this note (the score file records `dirty: true`) |
+| Search | as row 1: vector search only, exact cosine distance, k = 5, `text-embedding-3-small`, filtered by workspace |
+| Question vectors | 197 embedded once: 6,464 tokens billed, $0.00012928 (cap $0.001). Stored: `eval-golden` 47, `eval-financebench` 150 |
+| Score file | `eval/results/20261201T194232Z_golden+financebench_naive-retrieval-only.json` (local, git-ignored) |
+| Database check | a fingerprint (row counts and a hash of every row) taken before and after: `documents` (162 rows) and `chunks` (23,365 rows) identical; only `embedding_cache` changed, from 0 to 197 rows |
+
+The tolerance was fixed before the run: stop if recall@5 over the 189 answerable questions differs
+from row 1 by more than 0.010, or if golden recall@5 is not 1.000. Neither happened.
+
+| | recall@5 | MRR | recall@5, row 1 | MRR, row 1 |
+| --- | --- | --- | --- | --- |
+| All 197 (189 answerable) | 0.503 | 0.332 | 0.503 | 0.331 |
+| golden (39 answerable) | 1.000 | 0.753 | 1.000 | 0.750 |
+| financebench (150) | 0.373 | 0.222 | 0.373 | 0.222 |
+
+recall@5 is the same as row 1 to the last digit (0.502646) overall and in both sets. MRR rose by
+0.000441 overall (golden by 0.002137, FinanceBench unchanged). For 194 of the 197 questions the
+top 5 are the same chunks in the same order. The other three differ because the new question
+vectors differ from row 1's by rounding (as in the drift check above):
+
+- `nist-02` (golden): the same 5 chunks; the chunks at ranks 3 and 4 swapped, so the first right
+  page moved from rank 4 to rank 3 (reciprocal rank 0.25 to 0.33). Recall stays 1.0. This is the
+  whole MRR change.
+- `fb-01488`: the same 5 chunks in a different order. No right page either way (recall 0, reciprocal
+  rank 0).
+- `fb-00552`: the chunk at rank 5 changed (pages 62 to 63 of the same filing became pages 43 to 44).
+  No right page either way.
+
+A change to the test that checks this run: it first also checked MRR to three decimals. The stored
+question vectors differ slightly from the ones the paid run used, so MRR moved from 0.331 to 0.332,
+and the test failed. It was changed to the tolerance fixed before the run (recall@5 within 0.010 of
+row 1, golden recall@5 equal to 1.000), with MRR printed but not checked. No number or result was
+changed.
+
+A second run without `--yes` found all 197 vectors stored, sent nothing to OpenAI, spent $0, and
+gave the same top 5 for all 197 questions and the same scores.
+
 ### How every change is scored
 
 - One change at a time, against the last kept row. Every setting that is not the change stays

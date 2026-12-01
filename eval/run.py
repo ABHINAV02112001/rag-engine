@@ -7,6 +7,12 @@ question, answer or passage text.
 Pipelines that cost money (``naive``) need ``--yes``, stop at ``--max-cost-usd``, and save their
 answers in a local cache, so a rerun of an unchanged setup is free. ``--dry-run`` estimates the
 cost first without generating any answer.
+
+``--retrieval-only`` scores the pipeline's search alone, for free: no answer model and no judge.
+Every arm searches with the same question vectors, embedded once and kept in the database's
+embedding cache (keyed by workspace, embedding model and the hash of the question; no question
+text is stored). If a question has no stored vector yet, the run shows how many and what
+embedding them would cost, and stops unless ``--yes`` is given.
 """
 
 import argparse
@@ -15,6 +21,7 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,8 +57,11 @@ from src.common.types import Answer
 from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT
 from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
 from src.generation.naive import NaivePipeline
+from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.embedder import OpenAIEmbedder
+from src.ingestion.embedder import cost_usd as embedding_cost_usd
+from src.retrieval.vector import as_retrieved, search
 
 RESULTS_DIR = Path(__file__).parent / "results"
 PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive"]
@@ -323,6 +333,155 @@ def print_pipeline_dry_run(
     return 0
 
 
+# --- retrieval only: the search alone, from stored question vectors --------------------------
+
+RETRIEVAL_ONLY_SUFFIX = "-retrieval-only"
+# Scores that need an answer. A retrieval-only run gives none, so they are left empty.
+ANSWER_SCORES = (
+    "abstain_rate_on_unanswerable",
+    "false_abstain_rate_on_answerable",
+    "correct_rate_on_answerable",
+)
+
+
+@dataclass(frozen=True)
+class QuestionVectorPlan:
+    """The questions of one workspace and which of their vectors are already stored."""
+
+    workspace: str
+    questions: list[EvalQuestion]
+    token_counts: list[int]
+    plan: CachePlan
+
+    @property
+    def missing(self) -> int:
+        return len(self.plan.to_send)
+
+    @property
+    def missing_tokens(self) -> int:
+        return sum(self.token_counts[p] for p in self.plan.to_send)
+
+
+def plan_question_vectors(
+    questions: list[EvalQuestion], cache: EmbeddingCache, encoder: Encoder
+) -> list[QuestionVectorPlan]:
+    """Look up every question's stored vector, per workspace. Reads only; sends nothing."""
+    plans = []
+    for dataset in dict.fromkeys(q.dataset for q in questions):
+        group = [q for q in questions if q.dataset == dataset]
+        counts = [len(encoder.encode(q.question)) for q in group]
+        workspace = WORKSPACES[dataset]
+        plan = cache.plan(workspace, EMBEDDING_MODEL, [q.question for q in group], counts)
+        plans.append(QuestionVectorPlan(workspace, group, counts, plan))
+    return plans
+
+
+def search_only(
+    questions: list[EvalQuestion],
+    vectors: list[list[float]],
+    *,
+    workspace: str,
+    sessions: sessionmaker[Session],
+    k: int,
+) -> list[QuestionResult]:
+    """Score the vector search of each question, with no answer and no judge."""
+    results = []
+    for q, vector in zip(questions, vectors, strict=True):
+        started = time.perf_counter()
+        with sessions() as session:
+            hits = search(
+                session,
+                workspace_id=workspace,
+                query_embedding=vector,
+                embedding_model=EMBEDDING_MODEL,
+                k=k,
+            )
+        latency = time.perf_counter() - started
+        chunks = as_retrieved(hits)
+        recall = rr = None
+        if not q.is_unanswerable:
+            recall = recall_at_k(q.document, q.pages, chunks, k)
+            rr = reciprocal_rank(q.document, q.pages, chunks, k)
+        results.append(
+            QuestionResult(
+                id=q.id,
+                dataset=q.dataset,
+                document=q.document,
+                type=q.type,
+                is_unanswerable=q.is_unanswerable,
+                abstained=False,
+                answer_text="",
+                retrieved=chunks,
+                recall=recall,
+                reciprocal_rank=rr,
+                latency_seconds=round(latency, 4),
+            )
+        )
+    return results
+
+
+def run_retrieval_only(
+    questions: list[EvalQuestion], *, k: int, yes: bool, max_cost_usd: float
+) -> tuple[list[QuestionResult], dict[str, Any]] | int:
+    """Score the naive pipeline's vector search. Returns an exit code if it stopped early."""
+    sessions = make_session_factory(make_engine())
+    problem = check_workspaces(sessions, list(dict.fromkeys(q.dataset for q in questions)))
+    if problem:
+        print(problem)
+        return 2
+    cache = EmbeddingCache(sessions)
+    plans = plan_question_vectors(questions, cache, TiktokenEncoder())
+    missing = sum(p.missing for p in plans)
+    missing_tokens = sum(p.missing_tokens for p in plans)
+    embedder: OpenAIEmbedder | None = None
+    if missing:
+        estimate = embedding_cost_usd(missing_tokens)
+        print(
+            f"{missing} of {len(questions)} question vectors are not stored yet ({EMBEDDING_MODEL})"
+        )
+        print(
+            f"embedding them would send {missing_tokens:,} tokens to OpenAI: about ${estimate:.6f}"
+        )
+        if not yes:
+            print("nothing was sent and no score file was written; add --yes to embed them once")
+            return 2
+        if estimate > max_cost_usd:
+            print(f"stopped: that is more than the --max-cost-usd cap of ${max_cost_usd}")
+            return 2
+        settings = get_settings()
+        if settings.openai_api_key is None:
+            print("OPENAI_API_KEY is not set in .env")
+            return 2
+        embedder = OpenAIEmbedder(settings.openai_api_key)
+
+    results: list[QuestionResult] = []
+    billed = 0
+    for p in plans:
+        if p.missing:
+            assert embedder is not None
+            texts = [q.question for q in p.questions]
+            bought = embed_with_cache(
+                embedder, cache, p.workspace, EMBEDDING_MODEL, texts, p.token_counts
+            )
+            billed += bought.billed_tokens
+            vectors = bought.vectors
+        else:
+            vectors = [p.plan.found[h][0] for h in p.plan.hashes]
+        results.extend(
+            search_only(p.questions, vectors, workspace=p.workspace, sessions=sessions, k=k)
+        )
+    info = {
+        "retrieval": "vector",
+        "embedding_model": EMBEDDING_MODEL,
+        "k": k,
+        "question_vectors_stored_before": len(questions) - missing,
+        "question_vectors_embedded_now": missing,
+        "embedding_tokens_billed": billed,
+        "spent_this_run_usd": round(embedding_cost_usd(billed), 9),
+    }
+    return results, info
+
+
 # --- the score file --------------------------------------------------------------------------
 
 
@@ -369,6 +528,7 @@ def build_report(
     started: datetime,
     pipeline_info: dict[str, Any] | None = None,
     limit: int | None = None,
+    retrieval_only: bool = False,
 ) -> dict[str, Any]:
     """Build the score file content. ``judge_info`` is None when the judge was off."""
     judge = (
@@ -380,13 +540,15 @@ def build_report(
         "datasets": datasets,
         "k": k,
         "limit_per_dataset": limit,
+        "retrieval_only": retrieval_only,
         "judge": judge,
         "git": git_info(),
     }
     if pipeline_info is not None:
         run["pipeline_details"] = pipeline_info
     run["spent_this_run_usd"] = _total_spent(pipeline_info, judge_info)
-    return {
+
+    report = {
         "run": run,
         "summary": summarize(results),
         "by_dataset": summarize_by(results, lambda r: r.dataset),
@@ -394,6 +556,12 @@ def build_report(
         "by_document": summarize_by(results, lambda r: r.document),
         "results": [r.model_dump() for r in results],
     }
+    if retrieval_only:  # nothing was answered, so there is no abstention or correctness score
+        sections = ("by_dataset", "by_type", "by_document")
+        groups = [report["summary"], *(g for s in sections for g in report[s].values())]
+        for group in groups:
+            group.update(dict.fromkeys(ANSWER_SCORES))
+    return report
 
 
 def _fmt(value: float | None) -> str:
@@ -415,6 +583,9 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
         f"{summary['n_errors']} errors)"
     )
     print(f"recall@{run['k']}: {_fmt(summary['recall_at_k'])}   MRR: {_fmt(summary['mrr'])}")
+    if run.get("retrieval_only"):
+        print_retrieval_only_summary(report, out_path)
+        return
     print(
         f"abstains on unanswerable: {_fmt(summary['abstain_rate_on_unanswerable'])}   "
         f"wrongly abstains on answerable: {_fmt(summary['false_abstain_rate_on_answerable'])}"
@@ -462,6 +633,26 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
         print(
             f"  {name}: n={group['n_questions']}  recall={_fmt(group['recall_at_k'])}  "
             f"mrr={_fmt(group['mrr'])}  abstain={_fmt(group['abstain_rate_on_unanswerable'])}"
+        )
+    print(f"score file: {out_path}")
+
+
+def print_retrieval_only_summary(report: dict[str, Any], out_path: Path) -> None:
+    """The rest of a retrieval-only summary: no answers were given, so no answer scores."""
+    details = report["run"]["pipeline_details"]
+    print("retrieval only: no answer model, no judge")
+    print(
+        f"question vectors: {details['question_vectors_stored_before']} already stored, "
+        f"{details['question_vectors_embedded_now']} embedded now; "
+        f"spent this run: ${details['spent_this_run_usd']:.8f}"
+    )
+    if details["question_vectors_embedded_now"] == 0:
+        print("nothing was sent to OpenAI")
+    print(f"mean search latency: {_fmt(report['summary']['mean_latency_seconds'])}s")
+    for name, group in report["by_dataset"].items():
+        print(
+            f"  {name}: n={group['n_questions']} ({group['n_answerable']} answerable)  "
+            f"recall={_fmt(group['recall_at_k'])}  mrr={_fmt(group['mrr'])}"
         )
     print(f"score file: {out_path}")
 
@@ -551,6 +742,12 @@ def main(argv: list[str] | None = None) -> int:
         f"(default {DEFAULT_MAX_JUDGE_CALLS})",
     )
     parser.add_argument("--judge-model", default=None, help="override JUDGE_MODEL from .env")
+    parser.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="score the naive pipeline's search alone, from stored question vectors: no answer "
+        "model, no judge (free once the question vectors are stored)",
+    )
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("-k must be at least 1")
@@ -562,7 +759,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-cost-usd must be positive")
     if args.judge and args.judge_dry_run:
         parser.error("use either --judge or --judge-dry-run, not both")
-    paid = args.pipeline == "naive"
+    if args.retrieval_only and args.pipeline != "naive":
+        parser.error(
+            "--retrieval-only scores the search of the naive pipeline: add --pipeline naive"
+        )
+    if args.retrieval_only and (args.judge or args.judge_dry_run or args.dry_run):
+        parser.error("--retrieval-only uses no answer model and no judge; drop the other flags")
+    paid = args.pipeline == "naive" and not args.retrieval_only
     if args.dry_run and not paid:
         parser.error("--dry-run is for the paid naive pipeline; use --judge-dry-run for the judge")
     if args.dry_run and (args.judge or args.judge_dry_run):
@@ -570,6 +773,29 @@ def main(argv: list[str] | None = None) -> int:
 
     datasets = list(DATASET_FILES) if args.dataset == "all" else [args.dataset]
     questions = select_questions(load_datasets(datasets), args.limit)
+
+    if args.retrieval_only:
+        started = datetime.now(UTC)
+        outcome = run_retrieval_only(
+            questions, k=args.k, yes=args.yes, max_cost_usd=args.max_cost_usd
+        )
+        if isinstance(outcome, int):
+            return outcome
+        results, info = outcome
+        pipeline_name = args.pipeline + RETRIEVAL_ONLY_SUFFIX
+        report = build_report(
+            results,
+            pipeline_name=pipeline_name,
+            datasets=datasets,
+            k=args.k,
+            judge_info=None,
+            started=started,
+            pipeline_info=info,
+            limit=args.limit,
+            retrieval_only=True,
+        )
+        write_report(report, args.out_dir, started, datasets, pipeline_name)
+        return 0
 
     if paid and not args.dry_run and not args.yes:
         print(
@@ -672,13 +898,23 @@ def main(argv: list[str] | None = None) -> int:
         pipeline_info=info or None,
         limit=args.limit,
     )
+    write_report(report, args.out_dir, started, datasets, pipeline_name)
+    return 0
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+def write_report(
+    report: dict[str, Any],
+    out_dir: Path,
+    started: datetime,
+    datasets: list[str],
+    pipeline_name: str,
+) -> None:
+    """Save the score file and print its summary (counts and scores only)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y%m%dT%H%M%SZ")
-    out_path = args.out_dir / f"{stamp}_{'+'.join(datasets)}_{pipeline_name}.json"
+    out_path = out_dir / f"{stamp}_{'+'.join(datasets)}_{pipeline_name}.json"
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print_summary(report, out_path)
-    return 0
 
 
 if __name__ == "__main__":

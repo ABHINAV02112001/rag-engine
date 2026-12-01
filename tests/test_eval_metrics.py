@@ -1,7 +1,12 @@
 import pytest
 
 from eval.metrics import (
+    BOOTSTRAP_RESAMPLES,
+    BOOTSTRAP_SEED,
     QuestionResult,
+    keep_rule,
+    paired_bootstrap,
+    percentile,
     recall_at_k,
     reciprocal_rank,
     summarize,
@@ -183,3 +188,152 @@ def test_latency_and_cost_are_averaged_and_summed() -> None:
 def test_cost_is_none_when_the_pipeline_does_not_report_it() -> None:
     summary = summarize([result()])
     assert summary["total_cost_usd"] is None and summary["mean_cost_usd_per_question"] is None
+
+
+# --- the paired bootstrap and the keep rule (eval/ablation.md, "The keep rule") -------------
+
+
+def test_the_bootstrap_settings_are_the_ones_written_in_the_ablation_notes() -> None:
+    assert BOOTSTRAP_RESAMPLES == 10_000
+    assert BOOTSTRAP_SEED == 20261201
+
+
+def test_percentile_interpolates_between_sorted_values() -> None:
+    assert percentile([1.0, 2.0, 3.0, 4.0], 50) == 2.5
+    assert percentile([4.0, 1.0, 3.0, 2.0], 0) == 1.0
+    assert percentile([1.0, 2.0, 3.0, 4.0], 100) == 4.0
+    assert percentile([0.0, 10.0], 2.5) == pytest.approx(0.25)
+
+
+def test_the_same_gain_on_every_question_gives_a_zero_width_interval() -> None:
+    old = {f"q{i}": 0.5 for i in range(10)}
+    new = {f"q{i}": 0.75 for i in range(10)}
+    boot = paired_bootstrap(old, new)
+    assert boot.n == 10
+    assert (boot.mean_difference, boot.low, boot.high) == (0.25, 0.25, 0.25)
+
+
+def test_a_known_answer_on_two_questions() -> None:
+    # Differences 0 and 1. A resample of two has a mean of 0 (1 in 4), 0.5 (2 in 4) or 1
+    # (1 in 4), so the 2.5th percentile is 0 and the 97.5th is 1, and the interval touches 0.
+    boot = paired_bootstrap({"a": 0.0, "b": 0.0}, {"a": 0.0, "b": 1.0})
+    assert boot.mean_difference == 0.5
+    assert (boot.low, boot.high) == (0.0, 1.0)
+
+
+def test_the_bootstrap_pairs_questions_by_id_not_by_order() -> None:
+    old = {"a": 0.0, "b": 1.0}
+    new = {"b": 1.0, "a": 0.0}  # same scores, listed the other way round
+    boot = paired_bootstrap(old, new)
+    assert (boot.mean_difference, boot.low, boot.high) == (0.0, 0.0, 0.0)
+
+
+def test_the_bootstrap_is_repeatable_with_its_seed() -> None:
+    old = {f"q{i}": float(i % 3 == 0) for i in range(30)}
+    new = {f"q{i}": float(i % 2 == 0) for i in range(30)}
+    first, second = paired_bootstrap(old, new), paired_bootstrap(old, new)
+    assert first == second
+    assert first.low < first.mean_difference < first.high
+
+
+def test_the_bootstrap_refuses_unpaired_or_empty_sets() -> None:
+    with pytest.raises(ValueError):
+        paired_bootstrap({"a": 1.0}, {"b": 1.0})
+    with pytest.raises(ValueError):
+        paired_bootstrap({}, {})
+
+
+def arm(recalls: dict[str, float]) -> list[QuestionResult]:
+    """One arm of a comparison: questions whose id starts with "g" are golden."""
+    return [
+        result(id=qid, dataset="golden" if qid.startswith("g") else "financebench", recall=r)
+        for qid, r in recalls.items()
+    ]
+
+
+def scores(golden: list[float], finance: list[float]) -> dict[str, float]:
+    return {
+        **{f"g{i}": r for i, r in enumerate(golden)},
+        **{f"f{i}": r for i, r in enumerate(finance)},
+    }
+
+
+def test_a_clear_gain_that_keeps_the_golden_set_is_kept() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([1.0] * 4, [1.0] * 4 + [0.0] * 12))  # 4 of 20 questions gain a page
+    decision = keep_rule(old, new)
+    assert decision.recall_gain == pytest.approx(0.2)
+    assert decision.checks == {
+        "recall_gain_at_least_0.030": True,
+        "bootstrap_interval_above_0": True,
+        "golden_falls_by_at_most_one_question": True,
+    }
+    assert decision.keep
+
+
+def test_a_gain_under_three_points_is_not_kept() -> None:
+    old = arm(scores([1.0] * 4, [0.5] * 96))
+    new = arm(scores([1.0] * 4, [0.5] * 94 + [1.0] * 2))  # +1.0 over 100 questions: 0.010
+    decision = keep_rule(old, new)
+    assert decision.recall_gain == pytest.approx(0.01)
+    assert not decision.checks["recall_gain_at_least_0.030"]
+    assert not decision.keep
+
+
+def test_a_gain_that_rests_on_one_question_is_noise() -> None:
+    # One question of 20 gains a page: a mean gain of 0.05, but a resample without that
+    # question shows no gain, so the interval starts at 0.
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([1.0] * 4, [1.0] + [0.0] * 15))
+    decision = keep_rule(old, new)
+    assert decision.recall_gain == pytest.approx(0.05)
+    assert decision.checks["recall_gain_at_least_0.030"]
+    assert decision.bootstrap.low == 0.0
+    assert not decision.checks["bootstrap_interval_above_0"]
+    assert not decision.keep
+
+
+def test_losing_one_golden_question_is_allowed_and_two_is_not() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    one_lost = arm(scores([1.0] * 3 + [0.0], [1.0] * 8 + [0.0] * 8))
+    two_lost = arm(scores([1.0] * 2 + [0.0] * 2, [1.0] * 8 + [0.0] * 8))
+    assert keep_rule(old, one_lost).golden_questions_lost == 1.0
+    assert keep_rule(old, one_lost).keep
+    assert keep_rule(old, two_lost).golden_questions_lost == 2.0
+    assert not keep_rule(old, two_lost).checks["golden_falls_by_at_most_one_question"]
+    assert not keep_rule(old, two_lost).keep
+
+
+def test_two_half_lost_golden_questions_count_as_one() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([0.5, 0.5, 1.0, 1.0], [1.0] * 8 + [0.0] * 8))
+    assert keep_rule(old, new).golden_questions_lost == 1.0
+    assert keep_rule(old, new).checks["golden_falls_by_at_most_one_question"]
+
+
+def test_unanswerable_questions_are_left_out_of_the_comparison() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([1.0] * 4, [1.0] * 4 + [0.0] * 12))
+    unanswerable = result(id="g-u", is_unanswerable=True, recall=None, reciprocal_rank=None)
+    decision = keep_rule([*old, unanswerable], [*new, unanswerable])
+    assert decision.bootstrap.n == 20
+
+
+def test_the_reranker_must_also_meet_the_latency_and_memory_limits() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([1.0] * 4, [1.0] * 4 + [0.0] * 12))
+    fast = keep_rule(old, new, reranker_median_added_seconds=1.0, reranker_peak_memory_gb=2.0)
+    slow = keep_rule(old, new, reranker_median_added_seconds=1.2, reranker_peak_memory_gb=1.0)
+    heavy = keep_rule(old, new, reranker_median_added_seconds=0.5, reranker_peak_memory_gb=2.5)
+    assert fast.keep and fast.checks["reranker_median_added_latency_at_most_1.0_s"]
+    assert not slow.keep and not slow.checks["reranker_median_added_latency_at_most_1.0_s"]
+    assert not heavy.keep and not heavy.checks["reranker_peak_memory_at_most_2_gb"]
+    with pytest.raises(ValueError):
+        keep_rule(old, new, reranker_median_added_seconds=0.5)  # both or neither
+
+
+def test_the_keep_rule_refuses_arms_with_different_questions() -> None:
+    old = arm(scores([1.0] * 4, [0.0] * 16))
+    new = arm(scores([1.0] * 4, [0.0] * 15))
+    with pytest.raises(ValueError):
+        keep_rule(old, new)

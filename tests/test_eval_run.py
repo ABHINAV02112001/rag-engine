@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -5,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import delete
+from sqlalchemy import text as sql
 
 import eval.run as run_module
 from eval.datasets import load_datasets
@@ -271,11 +273,13 @@ PASSAGE_B = "PASSAGE-B secret filing text"
 class FakeEmbedder:
     model = EMBEDDING_MODEL
     built = 0
+    sent = 0  # texts sent for embedding, over all instances
 
     def __init__(self, key) -> None:
         FakeEmbedder.built += 1
 
     def embed_batch(self, texts) -> EmbeddingResult:
+        FakeEmbedder.sent += len(texts)
         return EmbeddingResult(vectors=[unit(0) for _ in texts], billed_tokens=12)
 
 
@@ -298,7 +302,7 @@ class FakeAnswerLLM:
 @pytest.fixture
 def naive(monkeypatch: pytest.MonkeyPatch, engine, session):
     """The command wired to the throwaway database and fake models: nothing real is touched."""
-    FakeEmbedder.built = FakeAnswerLLM.instances = FakeAnswerLLM.calls = 0
+    FakeEmbedder.built = FakeEmbedder.sent = FakeAnswerLLM.instances = FakeAnswerLLM.calls = 0
     settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
     monkeypatch.setattr(run_module, "make_engine", lambda: engine)
     monkeypatch.setattr(run_module, "get_settings", lambda: settings)
@@ -531,3 +535,217 @@ def test_command_can_run_on_one_dataset(tmp_path: Path) -> None:
 def test_command_rejects_a_bad_cutoff(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         main(["-k", "0", "--out-dir", str(tmp_path)])
+
+
+# --- retrieval only: no answer model, no judge, stored question vectors -----------------------
+
+
+@pytest.fixture
+def retrieval(naive, engine):
+    """The naive fixture with no question vectors stored yet."""
+    with engine.begin() as connection:
+        connection.execute(sql("TRUNCATE embedding_cache"))
+    naive.engine = engine
+    return naive
+
+
+def retrieval_args(tmp_path: Path, *extra: str) -> list[str]:
+    return ["--pipeline", "naive", "--retrieval-only", "--limit", "2"] + [
+        "--out-dir",
+        str(tmp_path),
+        *extra,
+    ]
+
+
+def retrieval_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob("*_naive-retrieval-only.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def stored_vectors(engine) -> int:
+    with engine.connect() as connection:
+        return connection.scalar(sql("SELECT count(*) FROM embedding_cache"))
+
+
+def without_latency(report: dict) -> list[dict]:
+    return [{k: v for k, v in r.items() if k != "latency_seconds"} for r in report["results"]]
+
+
+def test_retrieval_only_stops_and_shows_the_cost_when_question_vectors_are_missing(
+    retrieval, tmp_path, capsys
+) -> None:
+    assert main(retrieval_args(tmp_path)) == 2
+    out = capsys.readouterr().out
+    assert "4 of 4 question vectors are not stored" in out
+    assert "about $" in out and "nothing was sent" in out
+    assert FakeEmbedder.built == 0 and FakeEmbedder.sent == 0
+    assert stored_vectors(retrieval.engine) == 0
+    assert list(tmp_path.iterdir()) == []
+    for q in select_questions(load_datasets(["golden", "financebench"]), 2):
+        assert q.question not in out
+
+
+def test_retrieval_only_embeds_missing_questions_once_then_sends_nothing(
+    retrieval, tmp_path, capsys
+) -> None:
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    first = retrieval_report(tmp_path)
+    assert FakeEmbedder.sent == 4 and stored_vectors(retrieval.engine) == 4
+    assert FakeAnswerLLM.instances == 0  # no answer model
+    assert first["run"]["retrieval_only"] is True
+    assert first["run"]["judge"]["enabled"] is False
+    assert first["run"]["pipeline"] == "naive-retrieval-only"
+    details = first["run"]["pipeline_details"]
+    assert details["question_vectors_stored_before"] == 0
+    assert details["question_vectors_embedded_now"] == 4
+    assert details["spent_this_run_usd"] > 0
+    capsys.readouterr()
+
+    built = FakeEmbedder.built
+    assert main(retrieval_args(tmp_path)) == 0  # no --yes needed: nothing to buy
+    out = capsys.readouterr().out
+    second = retrieval_report(tmp_path)
+    assert FakeEmbedder.sent == 4 and FakeEmbedder.built == built  # nothing new was embedded
+    details = second["run"]["pipeline_details"]
+    assert details["question_vectors_stored_before"] == 4
+    assert details["question_vectors_embedded_now"] == 0
+    assert details["spent_this_run_usd"] == 0.0
+    assert without_latency(second) == without_latency(first)
+    assert "nothing was sent to OpenAI" in out
+
+
+def test_retrieval_only_has_no_answer_scores(retrieval, tmp_path) -> None:
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    report = retrieval_report(tmp_path)
+    for group in [report["summary"], *report["by_dataset"].values()]:
+        assert group["abstain_rate_on_unanswerable"] is None
+        assert group["false_abstain_rate_on_answerable"] is None
+        assert group["correct_rate_on_answerable"] is None
+    assert all(r["answer_text"] == "" and not r["judged"] for r in report["results"])
+
+
+def test_retrieval_only_respects_the_cost_cap_before_embedding(retrieval, tmp_path, capsys) -> None:
+    assert main(retrieval_args(tmp_path, "--yes", "--max-cost-usd", "0.0000000001")) == 2
+    assert "--max-cost-usd" in capsys.readouterr().out
+    assert FakeEmbedder.sent == 0 and list(tmp_path.iterdir()) == []
+
+
+class HashEmbedder:
+    """A different, repeatable vector for every text, so questions rank chunks differently."""
+
+    model = EMBEDDING_MODEL
+
+    def __init__(self, key) -> None:
+        pass
+
+    @staticmethod
+    def vector(text_: str) -> list[float]:
+        digest = hashlib.sha256(text_.encode("utf-8")).digest()
+        return blend(digest[0] % 8, 8 + digest[1] % 8, 0.3 + 0.6 * digest[2] / 255)
+
+    def embed_batch(self, texts) -> EmbeddingResult:
+        return EmbeddingResult(vectors=[self.vector(t) for t in texts], billed_tokens=12)
+
+
+def test_retrieval_only_reproduces_the_naive_pipelines_retrieval_from_the_same_vectors(
+    retrieval, tmp_path
+) -> None:
+    """The vector arm of a retrieval-only run scores exactly what the paid pipeline scored."""
+    retrieval.monkeypatch.setattr(run_module, "OpenAIEmbedder", HashEmbedder)
+    retrieval.session.execute(delete(Chunk))
+    retrieval.session.commit()
+    asked = select_questions(load_datasets(["golden", "financebench"]), 2)
+    for i, q in enumerate(asked):
+        workspace = run_module.WORKSPACES[q.dataset]
+        gold = q.pages or [1]
+        store_chunks(
+            retrieval.session,
+            workspace=workspace,
+            document=q.document,
+            model=EMBEDDING_MODEL,
+            chunks=[
+                (HashEmbedder.vector(q.question), gold, "the right page"),
+                (unit(i), [gold[0] + 1], "a wrong page"),
+                (blend(i, 9, 0.5), [gold[0] + 2], "another wrong page"),
+            ],
+        )
+        store_chunks(
+            retrieval.session,
+            workspace=workspace,
+            document=f"other-{i}",
+            model=EMBEDDING_MODEL,
+            chunks=[(unit(8 + i), gold, "the same page number in another document")],
+        )
+
+    assert main(naive_args(tmp_path, "--yes")) == 0
+    paid = newest_report(tmp_path)
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    free = retrieval_report(tmp_path)
+
+    def retrieval_of(report: dict) -> dict:
+        return {
+            r["id"]: (r["retrieved"], r["recall"], r["reciprocal_rank"]) for r in report["results"]
+        }
+
+    assert retrieval_of(free) == retrieval_of(paid)
+    for group in ("recall_at_k", "mrr"):
+        assert free["summary"][group] == paid["summary"][group]
+        for name in paid["by_dataset"]:
+            assert free["by_dataset"][name][group] == paid["by_dataset"][name][group]
+    assert any(r["recall"] for r in free["results"])  # not a comparison of empty results
+    assert all(len(r["retrieved"]) == 5 for r in free["results"])
+
+
+ROW_1_SCORE_FILE = run_module.RESULTS_DIR / "20261129T045027Z_golden+financebench_naive.json"
+
+
+def full_retrieval_only_runs() -> list[Path]:
+    """Local retrieval-only score files over all 197 questions with k = 5 (git-ignored)."""
+    found = []
+    pattern = "*_golden+financebench_naive-retrieval-only.json"
+    for path in sorted(run_module.RESULTS_DIR.glob(pattern)):
+        run = json.loads(path.read_text(encoding="utf-8"))["run"]
+        if run["limit_per_dataset"] is None and run["k"] == 5:
+            found.append(path)
+    return found
+
+
+def test_the_full_retrieval_only_vector_run_reproduces_row_1() -> None:
+    """Row 1 of eval/ablation.md, re-scored from the stored question vectors.
+
+    The tolerance was fixed before the run: recall@5 over the 189 answerable questions within
+    0.010 of Row 1's, and golden recall@5 equal to 1.000. MRR is printed, not checked: the stored
+    vectors differ from the paid run's by rounding, which can swap the order of close chunks.
+
+    Needs two local, git-ignored files: Row 1's score file and a full retrieval-only run
+    (``uv run python -m eval.run --pipeline naive --retrieval-only``). Skipped without them.
+    """
+    runs = full_retrieval_only_runs()
+    if not ROW_1_SCORE_FILE.exists() or not runs:
+        pytest.skip("needs Row 1's score file and a full retrieval-only run (local files)")
+    row_1 = json.loads(ROW_1_SCORE_FILE.read_text(encoding="utf-8"))
+    rerun = json.loads(runs[-1].read_text(encoding="utf-8"))
+    for report in (row_1, rerun):
+        assert report["summary"]["n_questions"] == 197
+        assert report["summary"]["n_answerable"] == 189
+    assert round(row_1["summary"]["recall_at_k"], 3) == 0.503  # the number recorded in row 1
+    print(
+        f"MRR (reported, not checked): row 1 {row_1['summary']['mrr']}, "
+        f"retrieval-only {rerun['summary']['mrr']}"
+    )
+    assert abs(rerun["summary"]["recall_at_k"] - row_1["summary"]["recall_at_k"]) <= 0.010
+    assert rerun["by_dataset"]["golden"]["recall_at_k"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--pipeline", "stub"],
+        ["--pipeline", "naive", "--judge"],
+        ["--pipeline", "naive", "--judge-dry-run"],
+        ["--pipeline", "naive", "--dry-run"],
+    ],
+)
+def test_retrieval_only_is_for_the_naive_pipeline_without_answers_or_judge(tmp_path, extra) -> None:
+    with pytest.raises(SystemExit):
+        main([*extra, "--retrieval-only", "--out-dir", str(tmp_path)])

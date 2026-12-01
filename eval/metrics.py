@@ -1,6 +1,8 @@
-"""Retrieval, abstention and correctness metrics, plus grouping of results."""
+"""Retrieval, abstention and correctness metrics, grouping of results, and the keep rule."""
 
-from collections.abc import Callable
+import random
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
@@ -127,3 +129,127 @@ def summarize_by(
     for result in results:
         groups.setdefault(key(result), []).append(result)
     return {name: summarize(group) for name, group in sorted(groups.items())}
+
+
+# --- comparing two arms: the paired bootstrap and the keep rule ------------------------------
+#
+# Written to match eval/ablation.md, "The keep rule", committed before any run of rows 5 onward.
+
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 20261201
+MIN_RECALL_GAIN = 0.030
+MAX_GOLDEN_QUESTIONS_LOST = 1.0
+RERANKER_MAX_MEDIAN_ADDED_SECONDS = 1.0
+RERANKER_MAX_PEAK_MEMORY_GB = 2.0
+_TOLERANCE = 1e-9  # so that a gain of exactly 0.030 is not lost to floating-point rounding
+
+
+def percentile(values: list[float], pct: float) -> float:
+    """The pct-th percentile, interpolating linearly between the sorted values (as numpy does)."""
+    if not values:
+        raise ValueError("percentile of nothing")
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * pct / 100
+    below = int(position)
+    above = min(below + 1, len(ordered) - 1)
+    return ordered[below] + (ordered[above] - ordered[below]) * (position - below)
+
+
+@dataclass(frozen=True)
+class PairedBootstrap:
+    n: int  # questions compared
+    mean_difference: float  # mean of (new - old) over the questions
+    low: float  # 2.5th percentile of the resampled mean differences
+    high: float  # 97.5th percentile
+
+
+def paired_bootstrap(
+    old: Mapping[str, float],
+    new: Mapping[str, float],
+    *,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> PairedBootstrap:
+    """A 95% interval for the mean per-question difference new - old, paired by question id.
+
+    Each resample draws len(questions) questions with replacement and takes the mean of their
+    differences. The same seed always gives the same interval.
+    """
+    if set(old) != set(new):
+        raise ValueError("both arms must score exactly the same questions")
+    if not old:
+        raise ValueError("nothing to compare")
+    ids = sorted(old)  # a fixed order, so the result does not depend on how the dicts were built
+    differences = [new[i] - old[i] for i in ids]
+    n = len(differences)
+    rng = random.Random(seed)
+    means = [sum(rng.choices(differences, k=n)) / n for _ in range(resamples)]
+    return PairedBootstrap(
+        n=n,
+        mean_difference=sum(differences) / n,
+        low=percentile(means, 2.5),
+        high=percentile(means, 97.5),
+    )
+
+
+@dataclass(frozen=True)
+class KeepDecision:
+    recall_gain: float  # mean recall@k of the new arm minus the old, over the answerable questions
+    bootstrap: PairedBootstrap
+    golden_questions_lost: float  # golden recall summed over its questions: old minus new
+    checks: dict[str, bool]
+    keep: bool
+
+
+def _answerable_recall(results: list[QuestionResult]) -> dict[str, float]:
+    scored: dict[str, float] = {}
+    for r in results:
+        if r.is_unanswerable:
+            continue
+        if r.recall is None:
+            raise ValueError("every answerable question needs a recall score")
+        scored[r.id] = r.recall
+    return scored
+
+
+def keep_rule(
+    old: list[QuestionResult],
+    new: list[QuestionResult],
+    *,
+    reranker_median_added_seconds: float | None = None,
+    reranker_peak_memory_gb: float | None = None,
+) -> KeepDecision:
+    """Apply the keep rule of eval/ablation.md to two arms scored on the same questions.
+
+    1. recall@k rises by at least 0.030 over the answerable questions;
+    2. the paired bootstrap's 95% interval for that gain lies entirely above 0;
+    3. golden recall falls by at most one question's worth (the per-question recalls of the
+       golden set, summed, fall by at most 1.0);
+    4. for the reranker only (give both numbers): median added latency at most 1.0 s and peak
+       memory at most 2 GB.
+    """
+    if (reranker_median_added_seconds is None) != (reranker_peak_memory_gb is None):
+        raise ValueError("give both reranker numbers, or neither")
+    old_recall, new_recall = _answerable_recall(old), _answerable_recall(new)
+    boot = paired_bootstrap(old_recall, new_recall)
+    golden = {r.id for r in old if r.dataset == "golden" and not r.is_unanswerable}
+    lost = sum(old_recall[i] for i in golden) - sum(new_recall[i] for i in golden)
+    checks = {
+        "recall_gain_at_least_0.030": boot.mean_difference >= MIN_RECALL_GAIN - _TOLERANCE,
+        "bootstrap_interval_above_0": boot.low > 0,
+        "golden_falls_by_at_most_one_question": lost <= MAX_GOLDEN_QUESTIONS_LOST + _TOLERANCE,
+    }
+    if reranker_median_added_seconds is not None and reranker_peak_memory_gb is not None:
+        checks["reranker_median_added_latency_at_most_1.0_s"] = (
+            reranker_median_added_seconds <= RERANKER_MAX_MEDIAN_ADDED_SECONDS
+        )
+        checks["reranker_peak_memory_at_most_2_gb"] = (
+            reranker_peak_memory_gb <= RERANKER_MAX_PEAK_MEMORY_GB
+        )
+    return KeepDecision(
+        recall_gain=boot.mean_difference,
+        bootstrap=boot,
+        golden_questions_lost=round(lost, 9),
+        checks=checks,
+        keep=all(checks.values()),
+    )
