@@ -3,7 +3,8 @@
 One row per change. Every row uses the same 197 questions and the same judge, so the only
 thing that differs between rows is the change named in the first column. The exceptions say so:
 rows 2, 3 and 4 were tested on a smaller set and then dropped (see "Rows 2 and 3" and "Row 4"
-below).
+below), and row 5 was scored on retrieval only, with no answer model and no judge, on all 197
+questions (see "Result of row 5").
 
 ## Summary
 
@@ -13,6 +14,7 @@ below).
 | 2. Parser change | Docling instead of pypdf, same fixed chunks. **No gain, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 3. Structure-aware chunks | Chunks split on headings, tables kept whole, on Docling's text. **Worse, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 4. Parent/child chunks | Search small pieces of each page, read the whole page. **No gain, dropped**: pilot on 15 documents and 81 questions, not the 197 (design, rule and result below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| 5. Hybrid search | Vector list plus keyword list, merged by reciprocal rank fusion. **Worse, dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions, so the answer columns are n/a; compared with the vector-only retrieval baseline, which has recall@5 0.503 and MRR 0.332 (rule and result in "Result of row 5") | 0.365 | 0.274 | n/a | n/a | n/a | n/a | 6.19 s (median search only; baseline 0.16 s) | $0 |
 
 How to read the columns:
 
@@ -475,6 +477,77 @@ How three of these settings are carried out, written before any row 5 run:
   question's words with `&` (AND), written out as text with every ` & ` replaced by ` | `
   (OR) and read back as a query. All of it is done inside Postgres, on the question passed as a
   parameter.
+
+### Result of row 5: hybrid search, dropped
+
+Run once, on 2026-12-01, on commit `2e70780` with a clean working tree, with the settings above
+and none changed: lists of 30, constant 60, final top 5, `english`, OR query, `ts_rank_cd` with
+default normalisation. It used the 197 question vectors stored for the vector-only baseline, so it
+embedded nothing and spent $0. The baseline is the vector-only retrieval run recorded above
+(`20261201T194232Z_golden+financebench_naive-retrieval-only.json`). Score file:
+`eval/results/20261201T202933Z_golden+financebench_naive-hybrid-retrieval-only.json` (local,
+git-ignored). Migration 0005 (the text index) was applied to the real database the same day: one
+index of 15 MB, and the row fingerprints of `documents`, `chunks` and `embedding_cache` were
+identical before and after.
+
+recall@5 and MRR, vector-only baseline to hybrid:
+
+| | recall@5 | MRR |
+| --- | --- | --- |
+| All 197 (189 answerable) | 0.503 to **0.365** | 0.332 to **0.274** |
+| golden (39 answerable) | 1.000 to 0.949 | 0.753 to 0.829 |
+| financebench (150) | 0.373 to 0.213 | 0.222 to 0.130 |
+
+**The keep rule applied, as written above** (paired bootstrap over the 189 answerable questions,
+10,000 resamples, seed 20261201):
+
+| Condition | Result | |
+| --- | --- | --- |
+| recall@5 rises by at least 0.030 | it fell by 0.138 | fails |
+| the 95% interval of the gain lies entirely above 0 | the interval is -0.196 to -0.085, entirely below 0 | fails |
+| golden recall@5 falls by at most one question | it fell by two questions (`paper-13` and `nist-01`, both 1.00 to 0.00) | fails |
+| reranker only: latency and memory | not applicable | |
+
+**Verdict: worse, dropped.** All three conditions fail, so vector search alone is kept as the last
+kept row. No "correct" or faithfulness measurement was made, because the rule stops a change at the
+retrieval step.
+
+Question by question, recall@5 was higher with hybrid search on 4 questions, lower on 33 (2
+golden, 31 FinanceBench) and the same on 152. The four better ones are `fb-01319` (0.00 to 1.00),
+`fb-00288` (0.00 to 1.00), `fb-00299` (0.00 to 1.00) and `fb-10420` (0.00 to 0.50). Reciprocal
+rank was higher on 15 questions and lower on 53. MRR rose on the golden set (0.753 to 0.829)
+even though two golden questions were lost, so for other golden questions the right page moved
+up; MRR decides nothing.
+
+**Keyword search alone, a diagnostic, not a row** (the top 5 of the keyword list, same
+questions, scored the same way):
+
+| | recall@5 | MRR |
+| --- | --- | --- |
+| All 197 (189 answerable) | 0.217 | 0.165 |
+| golden | 0.923 | 0.727 |
+| financebench | 0.033 | 0.019 |
+
+Keyword search works on the golden set and almost never finds the right page on FinanceBench.
+
+A spot check made after the run, not part of the rule: 30 FinanceBench questions, evenly spaced
+through the file, were searched with the keyword list alone (top 30). Every question got 30 hits,
+and the 30 came from a median of 17 different filings. The right filing was among them for 18 of
+the 30 questions and the right page for 3. The questions are long (median 25 words), so the OR
+query matches a large share of every filing.
+
+**Search time** (reported, decides nothing): median 6.19 s per question for hybrid search against
+0.16 s for vector search, mean 5.13 s against 0.14 s, on a laptop. The cause was not examined. A
+likely one is that the index finds the matching chunks but ranking them still reads the text of
+every chunk that matches, and an OR query of 25 words matches many.
+
+**What this result does and does not show.** It tests one design, the one fixed above. It does not
+test another keyword query (for example fewer words, or AND), another ranking, other list sizes or
+another constant, and none of those was tried after seeing the result. Why the keyword list is weak
+on FinanceBench is not established. Two likely causes are untested: `ts_rank_cd` gives a rare word
+no more weight than a common one, and the 84 filings share most of their vocabulary. The code
+(`src/retrieval/hybrid.py`, migration 0005 and `--retrieval hybrid`) stays in the repository and
+is off by default.
 
 ### Row 6: reranker (fixed settings)
 
