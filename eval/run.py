@@ -52,7 +52,7 @@ from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongS
 from src.common.config import Settings, get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Pipeline
-from src.common.models import Chunk
+from src.common.models import TEXT_SEARCH_CONFIG, Chunk
 from src.common.types import Answer
 from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT
 from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
@@ -61,10 +61,27 @@ from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.embedder import OpenAIEmbedder
 from src.ingestion.embedder import cost_usd as embedding_cost_usd
-from src.retrieval.vector import as_retrieved, search
+from src.retrieval.hybrid import (
+    KEYWORD_LIST_SIZE,
+    RRF_CONSTANT,
+    VECTOR_LIST_SIZE,
+    hybrid_search,
+    keyword_search,
+)
+from src.retrieval.vector import SearchHit, as_retrieved, search
 
 RESULTS_DIR = Path(__file__).parent / "results"
 PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive"]
+# How the naive pipeline finds its chunks. "vector" is row 1 and the default.
+RETRIEVALS = ["vector", "hybrid"]
+# The settings of hybrid search, fixed in eval/ablation.md (row 5). They are written into every
+# hybrid score file and into the answer-cache key of a hybrid run, never into a vector run's.
+HYBRID_SETTINGS = {
+    "vector_list_size": VECTOR_LIST_SIZE,
+    "keyword_list_size": KEYWORD_LIST_SIZE,
+    "rrf_constant": RRF_CONSTANT,
+    "text_search_config": TEXT_SEARCH_CONFIG,
+}
 # Each question set searches its own workspace of stored documents.
 WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}
 DEFAULT_MAX_COST_USD = 1.50
@@ -201,19 +218,44 @@ class DryRunLLM:
         return LLMResult(text=ABSTAIN_REPLY, input_tokens=tokens, output_tokens=0)
 
 
-def new_pipeline_info(settings: Settings, k: int) -> dict[str, Any]:
+def new_pipeline_info(settings: Settings, k: int, retrieval: str = "vector") -> dict[str, Any]:
     """What a naive run is made of, and (filled in as it runs) what it did and spent."""
     return {
         "answer_model": settings.answer_model,
         "reasoning_effort": settings.answer_reasoning_effort,
         "embedding_model": EMBEDDING_MODEL,
         "k": k,
+        "retrieval": retrieval,
+        **(HYBRID_SETTINGS if retrieval == "hybrid" else {}),
         "prompt_version": ANSWER_PROMPT_VERSION,
         "cache_hits": 0,
         "cache_misses": 0,
         "spent_this_run_usd": 0.0,
         "reported_cost_usd": 0.0,
     }
+
+
+def naive_key_parts(
+    settings: Settings, workspace: str, k: int, retrieval: str = "vector"
+) -> dict[str, Any]:
+    """Everything that makes a naive answer what it is: the answer-cache key is made from this.
+
+    A vector run's parts are exactly what they were before hybrid search existed, so its saved
+    answers are still found. A hybrid run adds its own, so it never reuses (or overwrites) them.
+    """
+    parts: dict[str, Any] = {
+        "pipeline": "naive",
+        "workspace": workspace,
+        "answer_model": settings.answer_model,
+        "reasoning_effort": settings.answer_reasoning_effort,
+        "embedding_model": EMBEDDING_MODEL,
+        "k": k,
+        "prompt_version": ANSWER_PROMPT_VERSION,
+        "system_prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16],
+    }
+    if retrieval == "hybrid":
+        parts.update({"retrieval": "hybrid", **HYBRID_SETTINGS})
+    return parts
 
 
 def build_naive_pipeline(
@@ -226,6 +268,7 @@ def build_naive_pipeline(
     llm: LLM,
     remaining_usd: float,
     read_only: bool,
+    retrieval: str = "vector",
 ) -> CachedPipeline:
     """The naive pipeline for one workspace, wrapped in the answer cache."""
     inner = NaivePipeline(
@@ -234,21 +277,12 @@ def build_naive_pipeline(
         embedder=OpenAIEmbedder(settings.openai_api_key),  # type: ignore[arg-type]  # checked by caller
         llm=llm,
         k=k,
+        retrieval=retrieval,
     )
-    key_parts = {
-        "pipeline": "naive",
-        "workspace": workspace,
-        "answer_model": settings.answer_model,
-        "reasoning_effort": settings.answer_reasoning_effort,
-        "embedding_model": EMBEDDING_MODEL,
-        "k": k,
-        "prompt_version": ANSWER_PROMPT_VERSION,
-        "system_prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16],
-    }
     return CachedPipeline(
         inner,
         cache,
-        key_parts=key_parts,
+        key_parts=naive_key_parts(settings, workspace, k, retrieval),
         fingerprint=corpus_fingerprint(sessions, workspace, EMBEDDING_MODEL),
         session_factory=sessions,
         workspace_id=workspace,
@@ -268,6 +302,7 @@ def run_naive(
     dry_llm: DryRunLLM | None,
     judge: Judge | None,
     info: dict[str, Any],
+    retrieval: str = "vector",
 ) -> list[QuestionResult]:
     """Run each dataset's questions through the naive pipeline for its own workspace."""
     results: list[QuestionResult] = []
@@ -289,6 +324,7 @@ def run_naive(
             if dry_llm
             else max(0.0, max_cost_usd - info["spent_this_run_usd"]),
             read_only=dry_llm is not None,  # a dry run must not save its pretend answers
+            retrieval=retrieval,
         )
         try:
             results.extend(evaluate(pipeline, group, k, judge))
@@ -376,6 +412,30 @@ def plan_question_vectors(
     return plans
 
 
+def retrieval_result(
+    q: EvalQuestion, hits: list[SearchHit], k: int, latency: float
+) -> QuestionResult:
+    """What a search alone scored on one question: no answer and no judge."""
+    chunks = as_retrieved(hits)
+    recall = rr = None
+    if not q.is_unanswerable:
+        recall = recall_at_k(q.document, q.pages, chunks, k)
+        rr = reciprocal_rank(q.document, q.pages, chunks, k)
+    return QuestionResult(
+        id=q.id,
+        dataset=q.dataset,
+        document=q.document,
+        type=q.type,
+        is_unanswerable=q.is_unanswerable,
+        abstained=False,
+        answer_text="",
+        retrieved=chunks,
+        recall=recall,
+        reciprocal_rank=rr,
+        latency_seconds=round(latency, 4),
+    )
+
+
 def search_only(
     questions: list[EvalQuestion],
     vectors: list[list[float]],
@@ -383,47 +443,85 @@ def search_only(
     workspace: str,
     sessions: sessionmaker[Session],
     k: int,
+    retrieval: str = "vector",
+    keyword_only: list[QuestionResult] | None = None,
 ) -> list[QuestionResult]:
-    """Score the vector search of each question, with no answer and no judge."""
+    """Score the search of each question, with no answer and no judge.
+
+    ``retrieval`` is "vector" (row 1's search) or "hybrid". For a hybrid run, ``keyword_only``
+    may be a list that receives the keyword list alone, scored the same way: a diagnostic.
+    """
     results = []
     for q, vector in zip(questions, vectors, strict=True):
         started = time.perf_counter()
         with sessions() as session:
-            hits = search(
-                session,
-                workspace_id=workspace,
-                query_embedding=vector,
-                embedding_model=EMBEDDING_MODEL,
-                k=k,
-            )
-        latency = time.perf_counter() - started
-        chunks = as_retrieved(hits)
-        recall = rr = None
-        if not q.is_unanswerable:
-            recall = recall_at_k(q.document, q.pages, chunks, k)
-            rr = reciprocal_rank(q.document, q.pages, chunks, k)
-        results.append(
-            QuestionResult(
-                id=q.id,
-                dataset=q.dataset,
-                document=q.document,
-                type=q.type,
-                is_unanswerable=q.is_unanswerable,
-                abstained=False,
-                answer_text="",
-                retrieved=chunks,
-                recall=recall,
-                reciprocal_rank=rr,
-                latency_seconds=round(latency, 4),
-            )
-        )
+            if retrieval == "hybrid":
+                hits = hybrid_search(
+                    session,
+                    workspace_id=workspace,
+                    question=q.question,
+                    query_embedding=vector,
+                    embedding_model=EMBEDDING_MODEL,
+                    k=k,
+                )
+            else:
+                hits = search(
+                    session,
+                    workspace_id=workspace,
+                    query_embedding=vector,
+                    embedding_model=EMBEDDING_MODEL,
+                    k=k,
+                )
+        results.append(retrieval_result(q, hits, k, time.perf_counter() - started))
+        if keyword_only is not None:
+            started = time.perf_counter()
+            with sessions() as session:
+                keyword_hits = keyword_search(
+                    session,
+                    workspace_id=workspace,
+                    question=q.question,
+                    query_embedding=vector,
+                    embedding_model=EMBEDDING_MODEL,
+                    k=k,
+                )
+            keyword_only.append(retrieval_result(q, keyword_hits, k, time.perf_counter() - started))
     return results
 
 
+def keyword_diagnostic(results: list[QuestionResult], k: int) -> dict[str, Any]:
+    """Scores of the keyword list alone. A diagnostic that explains row 5, never a row."""
+
+    def scores(group: list[QuestionResult]) -> dict[str, Any]:
+        summary = summarize(group)
+        summary.update(dict.fromkeys(ANSWER_SCORES))  # nothing was answered
+        return summary
+
+    by_dataset: dict[str, list[QuestionResult]] = {}
+    for r in results:
+        by_dataset.setdefault(r.dataset, []).append(r)
+    return {
+        "keyword_only": {
+            "k": k,
+            "note": "keyword search alone (the top k of the keyword list); a diagnostic, not a row",
+            "summary": scores(results),
+            "by_dataset": {name: scores(g) for name, g in sorted(by_dataset.items())},
+        }
+    }
+
+
 def run_retrieval_only(
-    questions: list[EvalQuestion], *, k: int, yes: bool, max_cost_usd: float
-) -> tuple[list[QuestionResult], dict[str, Any]] | int:
-    """Score the naive pipeline's vector search. Returns an exit code if it stopped early."""
+    questions: list[EvalQuestion],
+    *,
+    k: int,
+    yes: bool,
+    max_cost_usd: float,
+    retrieval: str = "vector",
+) -> tuple[list[QuestionResult], dict[str, Any], dict[str, Any] | None] | int:
+    """Score the naive pipeline's search. Returns an exit code if it stopped early.
+
+    On success: the results, what the run was made of and spent, and (hybrid only) the
+    keyword-only diagnostic.
+    """
     sessions = make_session_factory(make_engine())
     problem = check_workspaces(sessions, list(dict.fromkeys(q.dataset for q in questions)))
     if problem:
@@ -455,6 +553,7 @@ def run_retrieval_only(
         embedder = OpenAIEmbedder(settings.openai_api_key)
 
     results: list[QuestionResult] = []
+    keyword_results: list[QuestionResult] | None = [] if retrieval == "hybrid" else None
     billed = 0
     for p in plans:
         if p.missing:
@@ -468,10 +567,19 @@ def run_retrieval_only(
         else:
             vectors = [p.plan.found[h][0] for h in p.plan.hashes]
         results.extend(
-            search_only(p.questions, vectors, workspace=p.workspace, sessions=sessions, k=k)
+            search_only(
+                p.questions,
+                vectors,
+                workspace=p.workspace,
+                sessions=sessions,
+                k=k,
+                retrieval=retrieval,
+                keyword_only=keyword_results,
+            )
         )
     info = {
-        "retrieval": "vector",
+        "retrieval": retrieval,
+        **(HYBRID_SETTINGS if retrieval == "hybrid" else {}),
         "embedding_model": EMBEDDING_MODEL,
         "k": k,
         "question_vectors_stored_before": len(questions) - missing,
@@ -479,7 +587,8 @@ def run_retrieval_only(
         "embedding_tokens_billed": billed,
         "spent_this_run_usd": round(embedding_cost_usd(billed), 9),
     }
-    return results, info
+    diagnostics = None if keyword_results is None else keyword_diagnostic(keyword_results, k)
+    return results, info, diagnostics
 
 
 # --- the score file --------------------------------------------------------------------------
@@ -529,6 +638,7 @@ def build_report(
     pipeline_info: dict[str, Any] | None = None,
     limit: int | None = None,
     retrieval_only: bool = False,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the score file content. ``judge_info`` is None when the judge was off."""
     judge = (
@@ -561,6 +671,8 @@ def build_report(
         groups = [report["summary"], *(g for s in sections for g in report[s].values())]
         for group in groups:
             group.update(dict.fromkeys(ANSWER_SCORES))
+    if diagnostics:  # scores that explain a row but are not a row (for example keyword-only)
+        report["diagnostics"] = diagnostics
     return report
 
 
@@ -583,6 +695,8 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
         f"{summary['n_errors']} errors)"
     )
     print(f"recall@{run['k']}: {_fmt(summary['recall_at_k'])}   MRR: {_fmt(summary['mrr'])}")
+    if run.get("pipeline_details", {}).get("retrieval") == "hybrid":
+        print("retrieval: hybrid (vector list + keyword list, reciprocal rank fusion)")
     if run.get("retrieval_only"):
         print_retrieval_only_summary(report, out_path)
         return
@@ -654,6 +768,14 @@ def print_retrieval_only_summary(report: dict[str, Any], out_path: Path) -> None
             f"  {name}: n={group['n_questions']} ({group['n_answerable']} answerable)  "
             f"recall={_fmt(group['recall_at_k'])}  mrr={_fmt(group['mrr'])}"
         )
+    keyword = report.get("diagnostics", {}).get("keyword_only")
+    if keyword:
+        print(
+            f"keyword-only (diagnostic, not a row): recall@{keyword['k']} "
+            f"{_fmt(keyword['summary']['recall_at_k'])}   MRR {_fmt(keyword['summary']['mrr'])}"
+        )
+        for name, group in keyword["by_dataset"].items():
+            print(f"  {name}: recall={_fmt(group['recall_at_k'])}  mrr={_fmt(group['mrr'])}")
     print(f"score file: {out_path}")
 
 
@@ -700,7 +822,7 @@ def check_workspaces(sessions: sessionmaker[Session], datasets: list[str]) -> st
     return None
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the evaluation harness.")
     parser.add_argument("--dataset", choices=[*DATASET_FILES, "all"], default="all")
     parser.add_argument("--pipeline", choices=PIPELINES, default="stub")
@@ -748,6 +870,18 @@ def main(argv: list[str] | None = None) -> int:
         help="score the naive pipeline's search alone, from stored question vectors: no answer "
         "model, no judge (free once the question vectors are stored)",
     )
+    parser.add_argument(
+        "--retrieval",
+        choices=RETRIEVALS,
+        default="vector",
+        help="how the naive pipeline finds its chunks: vector search alone (row 1, the default) "
+        "or hybrid search (vector plus keyword, merged by reciprocal rank fusion)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("-k must be at least 1")
@@ -759,6 +893,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-cost-usd must be positive")
     if args.judge and args.judge_dry_run:
         parser.error("use either --judge or --judge-dry-run, not both")
+    if args.retrieval != "vector" and args.pipeline != "naive":
+        parser.error("--retrieval is for the naive pipeline: add --pipeline naive")
     if args.retrieval_only and args.pipeline != "naive":
         parser.error(
             "--retrieval-only scores the search of the naive pipeline: add --pipeline naive"
@@ -777,12 +913,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.retrieval_only:
         started = datetime.now(UTC)
         outcome = run_retrieval_only(
-            questions, k=args.k, yes=args.yes, max_cost_usd=args.max_cost_usd
+            questions,
+            k=args.k,
+            yes=args.yes,
+            max_cost_usd=args.max_cost_usd,
+            retrieval=args.retrieval,
         )
         if isinstance(outcome, int):
             return outcome
-        results, info = outcome
-        pipeline_name = args.pipeline + RETRIEVAL_ONLY_SUFFIX
+        results, info, diagnostics = outcome
+        # Vector files keep the name they had; a hybrid file never matches a vector file's name.
+        hybrid_part = "-hybrid" if args.retrieval == "hybrid" else ""
+        pipeline_name = args.pipeline + hybrid_part + RETRIEVAL_ONLY_SUFFIX
         report = build_report(
             results,
             pipeline_name=pipeline_name,
@@ -793,6 +935,7 @@ def main(argv: list[str] | None = None) -> int:
             pipeline_info=info,
             limit=args.limit,
             retrieval_only=True,
+            diagnostics=diagnostics,
         )
         write_report(report, args.out_dir, started, datasets, pipeline_name)
         return 0
@@ -844,7 +987,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if paid:
             assert settings is not None and sessions is not None
-            info = new_pipeline_info(settings, args.k)
+            info = new_pipeline_info(settings, args.k, args.retrieval)
+            if args.retrieval == "hybrid":
+                pipeline_name = "naive-hybrid"  # its score file never overwrites a vector one
             if args.dry_run:
                 dry_llm = DryRunLLM(settings.answer_model, TiktokenEncoder())
             results = run_naive(
@@ -857,6 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_llm=dry_llm,
                 judge=judge,
                 info=info,
+                retrieval=args.retrieval,
             )
         else:
             pipeline = build_pipeline(args.pipeline, questions)

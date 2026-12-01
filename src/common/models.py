@@ -26,10 +26,18 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # text-embedding-3-small produces 1,536 numbers per text.
 EMBEDDING_DIMENSIONS = 1536
+
+
+# Keyword search runs on the chunk text through this Postgres text-search configuration. The
+# index below (migration 0005) is built on the expression, so a query must use the same one.
+TEXT_SEARCH_CONFIG = "english"
+TEXT_SEARCH_INDEX = "ix_chunks_text_fts"
+TEXT_SEARCH_EXPRESSION = f"to_tsvector('{TEXT_SEARCH_CONFIG}', text)"
 
 
 # Removed characters are a part of the parsed ones; pages without text are a part of all pages.
@@ -113,6 +121,8 @@ class Chunk(Base):
         CheckConstraint("cardinality(pages) > 0", name="ck_chunks_pages_not_empty"),
         # Searches always filter on these two first.
         Index("ix_chunks_workspace_model", "workspace_id", "embedding_model"),
+        # Full-text index for keyword search: an expression index, so no column is added.
+        Index(TEXT_SEARCH_INDEX, sql_text(TEXT_SEARCH_EXPRESSION), postgresql_using="gin"),
     )
 
 

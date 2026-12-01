@@ -2,7 +2,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,10 @@ from src.common.models import (
     Document,
     EmbeddingCacheEntry,
 )
+from src.retrieval.hybrid import keyword_search
 from tests.conftest import alembic_config, temporary_database
+from tests.test_retrieval_vector import MODEL, unit
+from tests.test_retrieval_vector import store as store_chunks
 
 VECTOR = [0.0] * EMBEDDING_DIMENSIONS
 
@@ -653,3 +656,122 @@ def test_a_chunk_section_is_stored_in_order_and_may_be_empty_or_missing(session:
         (1, []),
         (2, None),
     ]
+
+
+# --- migration 0005: a full-text index on the chunk text, an expression index and nothing else --
+
+TEXT_INDEX = "ix_chunks_text_fts"
+
+
+def chunk_index_names(engine) -> set[str]:
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT indexname FROM pg_indexes WHERE tablename = 'chunks'"))
+        return {r[0] for r in rows}
+
+
+def test_migration_0005_adds_only_an_index_and_is_fully_reversible() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0004")
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join(f"{i / EMBEDDING_DIMENSIONS:.6f}" for i in range(1536)) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser) VALUES ('w1', 'doc', 'abc', 3, 'pypdf 7.2.0')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model) VALUES "
+                        "('w1', 1, 0, 'net revenue grew', 3, '{1,2}', :v, 'model-a'), "
+                        "('w1', 1, 1, 'the dividend was paid', 4, '{3}', :v, 'model-a')"
+                    ),
+                    {"v": vector},
+                )
+
+            def snapshot():
+                with (
+                    engine.connect() as conn
+                ):  # ctid is the row's place on disk: a rewrite moves it
+                    return [
+                        [tuple(r) for r in conn.execute(text(f"SELECT ctid::text, * FROM {t}"))]
+                        for t in ("documents", "chunks", "embedding_cache")
+                    ]
+
+            def columns(table: str) -> set[str]:
+                return {c["name"] for c in inspect(engine).get_columns(table)}
+
+            before = snapshot()
+            indexes_before = chunk_index_names(engine)
+            chunk_columns, tables = columns("chunks"), set(inspect(engine).get_table_names())
+            assert TEXT_INDEX not in indexes_before
+
+            command.upgrade(config, "0005")
+            assert snapshot() == before  # no row was rewritten or changed
+            assert chunk_index_names(engine) == indexes_before | {TEXT_INDEX}
+            assert columns("chunks") == chunk_columns  # an expression index: no new column
+            assert set(inspect(engine).get_table_names()) == tables
+            with engine.connect() as conn:
+                definition = conn.execute(
+                    text("SELECT indexdef FROM pg_indexes WHERE indexname = :n"), {"n": TEXT_INDEX}
+                ).scalar_one()
+            assert "USING gin" in definition
+            assert "to_tsvector('english'::regconfig, text)" in definition
+
+            command.downgrade(config, "0004")
+            assert snapshot() == before
+            assert chunk_index_names(engine) == indexes_before  # only that index was dropped
+            assert columns("chunks") == chunk_columns
+
+            command.upgrade(config, "0005")  # and forward again
+            assert snapshot() == before
+            assert chunk_index_names(engine) == indexes_before | {TEXT_INDEX}
+        finally:
+            engine.dispose()
+
+
+def test_the_keyword_search_uses_the_text_index(engine, session: Session) -> None:
+    # Three chunks match the question and 400 do not, so the index is worth using.
+    store_chunks(
+        session,
+        chunks=[(unit(i), [i], f"passage {i} about revenue and dividends") for i in range(1, 4)],
+    )
+    session.execute(
+        text(
+            "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, token_count, "
+            "pages, embedding, embedding_model) "
+            "SELECT 'w1', d.id, 100 + g, 'filler passage ' || g || ' about shipping and weather', "
+            "5, ARRAY[1], CAST(:v AS vector), 'model-a' "
+            "FROM documents d, generate_series(1, 400) AS g WHERE d.name = 'doc'"
+        ),
+        {"v": "[" + ",".join(["0.01"] * EMBEDDING_DIMENSIONS) + "]"},
+    )
+    session.commit()
+    session.execute(text("ANALYZE chunks"))
+    session.execute(text("SET LOCAL enable_seqscan = off"))  # a table this small may be scanned
+    sent: list[tuple[str, object]] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany) -> None:
+        sent.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        hits = keyword_search(
+            session,
+            workspace_id="w1",
+            question="net revenue and dividends",
+            query_embedding=unit(0),
+            embedding_model=MODEL,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert len(hits) == 3  # the 400 filler chunks share no word with the question
+    statement, parameters = sent[-1]
+    plan = "\n".join(
+        row[0] for row in session.connection().exec_driver_sql("EXPLAIN " + statement, parameters)
+    )
+    assert TEXT_INDEX in plan  # the query's expression is the one the index was built on

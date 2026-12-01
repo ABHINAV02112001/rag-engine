@@ -9,7 +9,8 @@ from sqlalchemy import delete
 from sqlalchemy import text as sql
 
 import eval.run as run_module
-from eval.datasets import load_datasets
+from eval.answer_cache import answer_cache_key
+from eval.datasets import EvalQuestion, load_datasets
 from eval.judge import JudgeUsage, LLMJudge
 from eval.judge_base import JudgeVerdict
 from eval.metrics import summarize
@@ -749,3 +750,179 @@ def test_the_full_retrieval_only_vector_run_reproduces_row_1() -> None:
 def test_retrieval_only_is_for_the_naive_pipeline_without_answers_or_judge(tmp_path, extra) -> None:
     with pytest.raises(SystemExit):
         main([*extra, "--retrieval-only", "--out-dir", str(tmp_path)])
+
+
+# --- --retrieval hybrid: the vector default is unchanged -------------------------------------
+
+KEYWORD_WORD = "zxqvword"
+
+
+@pytest.fixture
+def hybrid_corpus(retrieval):
+    """One golden question whose answer is on page 2: far from the question in vector space, but
+    the only chunk with the question's rare word. Six other pages sit close to the question."""
+    question = EvalQuestion(
+        id="g-1",
+        dataset="golden",
+        document="docZ",
+        question=f"What does the {KEYWORD_WORD} section say?",
+        expected_answer="something",
+        pages=[2],
+        type="single_fact",
+    )
+    retrieval.monkeypatch.setattr(run_module, "load_datasets", lambda names: [question])
+    retrieval.session.execute(delete(Chunk))
+    retrieval.session.commit()
+    pages = (1, 3, 4, 5, 6, 7)
+    near = [(blend(0, i, 0.95 - 0.02 * i), [p], f"filler page {p}") for i, p in enumerate(pages, 1)]
+    store_chunks(
+        retrieval.session,
+        workspace="eval-golden",
+        document="docZ",
+        model=EMBEDDING_MODEL,
+        chunks=[*near, (unit(9), [2], f"the {KEYWORD_WORD} section says something")],
+    )
+    return retrieval
+
+
+def hybrid_args(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--pipeline",
+        "naive",
+        "--retrieval-only",
+        "--retrieval",
+        "hybrid",
+        "--yes",
+        "--out-dir",
+        str(tmp_path),
+        *extra,
+    ]
+
+
+def hybrid_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob("*_naive-hybrid-retrieval-only.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def test_retrieval_defaults_to_vector_and_rejects_other_values(tmp_path) -> None:
+    with pytest.raises(SystemExit):
+        main(["--retrieval", "keyword", "--out-dir", str(tmp_path)])
+    assert run_module.build_parser().parse_args([]).retrieval == "vector"
+
+
+def test_hybrid_search_finds_the_page_that_vector_search_alone_misses(
+    hybrid_corpus, tmp_path
+) -> None:
+    assert main(retrieval_args(tmp_path, "--yes")) == 0  # vector first
+    vector = retrieval_report(tmp_path)
+    assert main(hybrid_args(tmp_path)) == 0
+    hybrid = hybrid_report(tmp_path)
+
+    assert vector["results"][0]["recall"] == 0.0  # page 2 is the 7th closest chunk
+    assert hybrid["results"][0]["recall"] == 1.0
+    assert hybrid["results"][0]["reciprocal_rank"] == 1.0
+    assert hybrid["run"]["pipeline"] == "naive-hybrid-retrieval-only"
+    details = hybrid["run"]["pipeline_details"]
+    assert details["retrieval"] == "hybrid"
+    assert details["vector_list_size"] == 30 and details["keyword_list_size"] == 30
+    assert details["rrf_constant"] == 60 and details["text_search_config"] == "english"
+    assert details["question_vectors_stored_before"] == 1  # the vector run stored it
+    assert details["spent_this_run_usd"] == 0.0
+
+
+def test_the_vector_report_names_its_retrieval_and_has_no_keyword_diagnostic(
+    hybrid_corpus, tmp_path
+) -> None:
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    report = retrieval_report(tmp_path)
+    assert report["run"]["pipeline_details"]["retrieval"] == "vector"
+    assert "diagnostics" not in report
+    assert report["run"]["pipeline"] == "naive-retrieval-only"
+
+
+def test_a_hybrid_run_reports_keyword_only_recall_as_a_diagnostic(
+    hybrid_corpus, tmp_path, capsys
+) -> None:
+    assert main(hybrid_args(tmp_path)) == 0
+    out = capsys.readouterr().out
+    report = hybrid_report(tmp_path)
+    keyword = report["diagnostics"]["keyword_only"]
+    assert keyword["k"] == 5 and keyword["summary"]["n_answerable"] == 1
+    assert keyword["summary"]["recall_at_k"] == 1.0 and keyword["summary"]["mrr"] == 1.0
+    assert keyword["by_dataset"]["golden"]["recall_at_k"] == 1.0
+    assert "keyword-only (diagnostic, not a row)" in out
+    # A summary only: no second set of results, and no question or passage text anywhere.
+    assert "results" not in keyword
+    saved = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("*.json"))
+    assert KEYWORD_WORD not in out and KEYWORD_WORD not in saved
+
+
+def test_keyword_only_scores_zero_when_no_chunk_shares_a_word(hybrid_corpus, tmp_path) -> None:
+    hybrid_corpus.session.execute(delete(Chunk).where(Chunk.text.like(f"%{KEYWORD_WORD}%")))
+    hybrid_corpus.session.commit()
+    assert main(hybrid_args(tmp_path)) == 0
+    keyword = hybrid_report(tmp_path)["diagnostics"]["keyword_only"]
+    assert keyword["summary"]["recall_at_k"] == 0.0
+
+
+def test_hybrid_embeds_each_question_once_and_reads_the_stored_vector_afterwards(
+    hybrid_corpus, tmp_path
+) -> None:
+    assert main(hybrid_args(tmp_path)) == 0
+    assert FakeEmbedder.sent == 1  # the one question, embedded once and stored
+    assert main(hybrid_args(tmp_path)) == 0
+    assert FakeEmbedder.sent == 1  # the second run reads the stored vector
+
+
+def test_the_vector_answer_cache_key_is_exactly_what_it_was_before_hybrid_existed() -> None:
+    settings = Settings(_env_file=None)
+    parts = run_module.naive_key_parts(settings, "eval-golden", 5)
+    assert parts == {
+        "pipeline": "naive",
+        "workspace": "eval-golden",
+        "answer_model": settings.answer_model,
+        "reasoning_effort": settings.answer_reasoning_effort,
+        "embedding_model": EMBEDDING_MODEL,
+        "k": 5,
+        "prompt_version": "v1",
+        "system_prompt_sha256": hashlib.sha256(
+            run_module.SYSTEM_PROMPT.encode("utf-8")
+        ).hexdigest()[:16],
+    }
+    assert parts == run_module.naive_key_parts(settings, "eval-golden", 5, retrieval="vector")
+
+
+def test_a_hybrid_run_has_its_own_answer_cache_key() -> None:
+    settings = Settings(_env_file=None)
+    vector = run_module.naive_key_parts(settings, "eval-golden", 5)
+    hybrid = run_module.naive_key_parts(settings, "eval-golden", 5, retrieval="hybrid")
+    assert hybrid == {**vector, "retrieval": "hybrid", **run_module.HYBRID_SETTINGS}
+    assert hybrid["vector_list_size"] == 30 and hybrid["rrf_constant"] == 60
+    key = answer_cache_key
+    assert key(vector, "fp", "question?") != key(hybrid, "fp", "question?")
+
+
+def test_a_paid_hybrid_run_does_not_reuse_or_disturb_the_vector_answers(
+    naive, tmp_path, capsys
+) -> None:
+    args = naive_args(tmp_path, "--yes")
+    assert main(args) == 0
+    assert FakeAnswerLLM.calls == 4
+    assert main([*args, "--retrieval", "hybrid"]) == 0
+    assert FakeAnswerLLM.calls == 8  # a new key: four new answers
+    hybrid_file = sorted(tmp_path.glob("*_naive-hybrid.json"))[-1]
+    details = json.loads(hybrid_file.read_text(encoding="utf-8"))["run"]["pipeline_details"]
+    assert details["retrieval"] == "hybrid" and details["cache_hits"] == 0
+    capsys.readouterr()
+
+    assert main(args) == 0  # the vector answers are still cached
+    assert FakeAnswerLLM.calls == 8
+    assert "4 reused from the cache, 0 generated now" in capsys.readouterr().out
+
+
+def test_the_vector_dry_run_still_finds_its_answers_in_the_cache(naive, tmp_path, capsys) -> None:
+    assert main(naive_args(tmp_path, "--yes")) == 0
+    capsys.readouterr()
+    assert main(naive_args(tmp_path, "--dry-run")) == 0  # no --retrieval: the default
+    out = capsys.readouterr().out
+    assert "answers already cached (free): 4" in out and "answers to generate: 0" in out

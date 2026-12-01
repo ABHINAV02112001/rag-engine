@@ -121,6 +121,44 @@ def test_only_k_passages_are_used(factory, session) -> None:
     assert len(answer.chunks) == 3
 
 
+def hybrid_corpus(session: Session) -> None:
+    """Six chunks close to the question, and one far away that is the only one with a rare word."""
+    near = [(blend(0, i, 0.95 - 0.02 * i), [i], f"FILLER {i}") for i in range(1, 7)]
+    store(session, chunks=[*near, (unit(9), [20], "the zxqvword passage")])
+
+
+def test_vector_retrieval_is_the_default_and_ignores_the_question_words(factory, session) -> None:
+    hybrid_corpus(session)
+    answer = pipeline(factory).answer("What about the zxqvword?")
+    assert [c.pages for c in answer.chunks] == [[1], [2], [3], [4], [5]]
+
+
+def test_hybrid_retrieval_also_uses_the_question_words(factory, session) -> None:
+    hybrid_corpus(session)
+    llm = FakeLLM()
+    answer = NaivePipeline(
+        session_factory=factory,
+        workspace_id="w1",
+        embedder=FakeEmbedder(),
+        llm=llm,
+        retrieval="hybrid",
+    ).answer("What about the zxqvword?")
+    assert answer.chunks[0].pages == [20]  # found by both lists: first in keyword, 7th in vector
+    assert [c.rank for c in answer.chunks] == [1, 2, 3, 4, 5]
+    assert "the zxqvword passage" in llm.prompts[0][1]
+
+
+def test_an_unknown_retrieval_is_refused(factory) -> None:
+    with pytest.raises(ValueError):
+        NaivePipeline(
+            session_factory=factory,
+            workspace_id="w1",
+            embedder=FakeEmbedder(),
+            llm=FakeLLM(),
+            retrieval="semantic",
+        )
+
+
 def test_the_answer_object_holds_no_passage_text(factory, session) -> None:
     fill(session)
     dumped = pipeline(factory).answer("q?").model_dump_json()
