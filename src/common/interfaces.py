@@ -24,5 +24,7 @@ class Parser(Protocol):
 
     # Name and version, stored with every document, e.g. "pypdf 7.2.0".
     name: str
+    # A parser may also set ``paginated = False`` (default True) when its format has no pages:
+    # it then returns one page, and the scanned-PDF check is skipped (src/ingestion/formats.py).
 
     def parse(self, path: Path) -> ParsedDocument: ...

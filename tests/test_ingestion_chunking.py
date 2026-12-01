@@ -356,3 +356,43 @@ def test_every_word_of_a_page_is_in_exactly_one_child() -> None:
 def test_a_child_size_below_one_is_refused() -> None:
     with pytest.raises(ValueError):
         children([(1, "x")], size=0)
+
+
+# --- fenced code blocks ------------------------------------------------------------------------
+
+CODE = "```python\n# a comment, not a heading\n| not | a table |\n\nprint('x')\n```"
+
+
+def test_a_hash_line_inside_a_code_fence_is_not_a_heading() -> None:
+    chunks = structured([(1, f"# Real title\n\nIntro words here.\n\n{CODE}\n\nAfter the code.")])
+    assert len(chunks) == 1
+    assert chunks[0].section == ("Real title",)  # no "a comment, not a heading" in the path
+    assert "# a comment, not a heading" in chunks[0].text
+
+
+def test_a_code_fence_is_kept_exactly_as_written_including_its_blank_line() -> None:
+    chunks = structured([(1, f"Before.\n\n{CODE}\n\nAfter.")])
+    assert CODE in chunks[0].text
+
+
+def test_table_looking_lines_inside_a_fence_are_not_a_table() -> None:
+    from src.ingestion.chunking import chunk_structured_with_stats
+
+    _, stats = chunk_structured_with_stats([(1, CODE)], WordEncoder(), 800)
+    assert stats.tables == 0 and stats.headings == 0
+
+
+def test_a_tilde_fence_works_and_a_longer_fence_needs_an_equally_long_closing_one() -> None:
+    text = "~~~\n# inside\n~~~\n\n## Real heading\n\nBody words."
+    chunks = structured([(1, text)], cap=6)
+    assert [c.section for c in chunks] == [(), ("Real heading",)]
+
+    longer = "````\n# inside\n```\n# still inside\n````\n\n## After\n\nBody."
+    chunks = structured([(1, longer)])
+    assert "# still inside" in chunks[0].text and chunks[-1].section == ("After",)
+
+
+def test_an_unclosed_fence_runs_to_the_end_of_the_page() -> None:
+    chunks = structured([(1, "Intro.\n\n```\n# not a heading\nmore\n\n## nor this")])
+    assert all(c.section == () for c in chunks)
+    assert "## nor this" in chunks[-1].text

@@ -5,8 +5,8 @@ Two ways to cut:
   * ``chunk_pages`` (Phase 1, deliberately naive): every chunk is the same number of tokens (800
     by default) and neighbouring chunks share 100 tokens, wherever the text happens to break.
   * ``chunk_structured`` (Phase 2): cuts along the structure of Markdown text, such as Docling's.
-    A heading starts a new chunk, a table is kept whole, and every chunk records the path of
-    headings it sits under. See its docstring for the rules.
+    A heading starts a new chunk, a table is kept whole, a fenced code block is kept as written,
+    and every chunk records the path of headings it sits under. See its docstring for the rules.
   * ``chunk_children`` (Phase 2, parent/child): small pieces of a page, for searching. The page
     is their parent: it is what a model would read once a piece has been found.
 """
@@ -110,6 +110,7 @@ def chunk_pages(
 # A short line directly above a table is taken as its caption and stays with it.
 CAPTION_MAX_WORDS = 25
 _HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+_FENCE = re.compile(r"^(`{3,}|~{3,})")  # opens (or closes) a fenced code block
 _TABLE_SEPARATOR = re.compile(r"^\|[\s:|\-]+\|?$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _LONGEST_LABEL = "(table, part 99 of 99)"  # budgeted for, so the real label always fits
@@ -157,6 +158,26 @@ def _page_blocks(page: int, text: str) -> list[_Block]:
         i += 1
         if not stripped:
             end_paragraph()
+            continue
+        fence = _FENCE.match(stripped)
+        if fence:
+            # A fenced code block is one block of text, kept exactly as written: a "#" line in
+            # it is a comment, not a heading, and a "|" line is not a table. An unclosed fence
+            # runs to the end of the page, as in Markdown itself.
+            end_paragraph()
+            code = [line]
+            while i < len(lines):
+                inner = lines[i].rstrip()
+                i += 1
+                code.append(inner)
+                closing = inner.strip()
+                if (
+                    closing
+                    and set(closing) == {fence.group(1)[0]}
+                    and len(closing) >= len(fence.group(1))
+                ):
+                    break
+            blocks.append(_Block("text", "\n".join(code), page))
             continue
         heading = _HEADING.match(stripped)
         if heading:

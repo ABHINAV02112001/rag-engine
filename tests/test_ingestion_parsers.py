@@ -350,3 +350,21 @@ def test_docling_in_small_batches_gives_the_same_pages_as_all_at_once(
         docling_parser.batch_pages = original
     assert [p.page for p in batched.pages] == [1, 2, 3, 4, 5]
     assert batched == whole  # every page: text, left-out text and error
+
+
+# --- readers of formats without pages -------------------------------------------------------
+
+
+class NoPagesParser(FakeParser):
+    paginated = False
+
+
+def test_a_short_note_from_a_format_without_pages_is_not_called_scanned() -> None:
+    parser = NoPagesParser(["Short note."])  # 10 visible characters: under the page minimum
+    result = read_document(parser, Path("note.md"))
+    assert result.report.pages_without_text == 0 and result.pages[0].text == "Short note."
+
+
+def test_the_same_short_text_from_a_paged_parser_is_still_called_scanned() -> None:
+    with pytest.raises(ScannedPdfError):
+        read_document(FakeParser(["Short note."]), Path("note.pdf"))

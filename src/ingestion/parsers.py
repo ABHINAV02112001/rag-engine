@@ -100,7 +100,12 @@ def scanned_message(pages_without_text: int, page_count: int) -> str:
 
 
 def read_document(parser: Parser, path: Path) -> ReadDocument:
-    """Parse, clean and check one file. Raises ScannedPdfError, or the parser's own errors."""
+    """Parse, clean and check one file. Raises ScannedPdfError, or the parser's own errors.
+
+    The scanned-PDF check only applies to parsers of paged formats. A reader that sets
+    ``paginated = False`` (Markdown, HTML, DOCX, plain text: see formats.py) returns one page for
+    the whole file, and a short note must not be mistaken for a scan.
+    """
     parsed = parser.parse(path)
     pages: list[PageText] = []
     parsed_total = removed_total = 0
@@ -111,8 +116,9 @@ def read_document(parser: Parser, path: Path) -> ReadDocument:
         left_out = remove_nul_characters(page.left_out)
         pages.append(PageText(page=page.page, text=cleaned, error=page.error, left_out=left_out))
 
-    without_text = sum(has_no_text(p.text) for p in pages)
-    if pages and without_text / len(pages) > SCANNED_SHARE:
+    paginated = getattr(parser, "paginated", True)
+    without_text = sum(has_no_text(p.text) for p in pages) if paginated else 0
+    if paginated and pages and without_text / len(pages) > SCANNED_SHARE:
         raise ScannedPdfError(scanned_message(without_text, len(pages)))
     report = TextReport(
         page_count=len(pages),
