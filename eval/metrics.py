@@ -140,7 +140,7 @@ BOOTSTRAP_SEED = 20261201
 MIN_RECALL_GAIN = 0.030
 MAX_GOLDEN_QUESTIONS_LOST = 1.0
 RERANKER_MAX_MEDIAN_ADDED_SECONDS = 1.0
-RERANKER_MAX_PEAK_MEMORY_GB = 2.0
+RERANKER_MAX_PEAK_MEMORY_GB = 2.0  # decimal: 1 GB = 1,000 MB, so the limit is 2,000 MB
 _TOLERANCE = 1e-9  # so that a gain of exactly 0.030 is not lost to floating-point rounding
 
 
@@ -226,7 +226,7 @@ def keep_rule(
     3. golden recall falls by at most one question's worth (the per-question recalls of the
        golden set, summed, fall by at most 1.0);
     4. for the reranker only (give both numbers): median added latency at most 1.0 s and peak
-       memory at most 2 GB.
+       memory at most 2 GB (decimal: 2,000 MB, so ``reranker_peak_memory_gb`` is bytes / 1e9).
     """
     if (reranker_median_added_seconds is None) != (reranker_peak_memory_gb is None):
         raise ValueError("give both reranker numbers, or neither")

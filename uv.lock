@@ -1589,6 +1589,11 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+reranker = [
+    { name = "psutil" },
+    { name = "torch" },
+    { name = "transformers" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1617,6 +1622,11 @@ dev = [
     { name = "pre-commit-uv", specifier = ">=4.4.3" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+]
+reranker = [
+    { name = "psutil", specifier = ">=7.2" },
+    { name = "torch", specifier = ">=2.15" },
+    { name = "transformers", specifier = ">=5.24" },
 ]
 
 [[package]]

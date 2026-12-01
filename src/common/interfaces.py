@@ -1,5 +1,6 @@
 """Small interfaces so each swappable piece can be replaced behind a stable contract."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -29,3 +30,14 @@ class Parser(Protocol):
     # it then returns one page, and the scanned-PDF check is skipped (src/ingestion/formats.py).
 
     def parse(self, path: Path) -> ParsedDocument: ...
+
+
+class Reranker(Protocol):
+    """Scores how well each passage answers a question, so candidates can be put in a better order.
+
+    One score per passage, in the order given. A higher score is a better match. The scores of
+    different questions are not comparable with each other. The BGE cross-encoder
+    (src/retrieval/rerank.py) follows this, and so do the fakes the tests use.
+    """
+
+    def score(self, question: str, passages: Sequence[str]) -> list[float]: ...

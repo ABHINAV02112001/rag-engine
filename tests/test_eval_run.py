@@ -22,6 +22,7 @@ from src.common.types import Answer, RetrievedChunk
 from src.generation.llm import LLMResult
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingResult
+from src.retrieval.rerank import RerankerUnavailable
 from tests.test_eval_judge import FakeInvoke
 from tests.test_ingestion_chunking import WordEncoder
 from tests.test_retrieval_vector import blend, unit
@@ -926,3 +927,159 @@ def test_the_vector_dry_run_still_finds_its_answers_in_the_cache(naive, tmp_path
     assert main(naive_args(tmp_path, "--dry-run")) == 0  # no --retrieval: the default
     out = capsys.readouterr().out
     assert "answers already cached (free): 4" in out and "answers to generate: 0" in out
+
+
+# --- --retrieval rerank: vector candidates, reordered by a (fake) reranker ----------------------
+
+
+class ScriptedReranker:
+    """Likes a passage that holds the rare word. Remembers every call. Loads nothing."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def score(self, question: str, passages) -> list[float]:
+        self.calls.append(list(passages))
+        return [1.0 if KEYWORD_WORD in p else 0.0 for p in passages]
+
+
+@pytest.fixture
+def reranking(hybrid_corpus):
+    fake = ScriptedReranker()
+    hybrid_corpus.monkeypatch.setattr(run_module, "load_reranker", lambda: fake)
+    hybrid_corpus.fake = fake
+    return hybrid_corpus
+
+
+def rerank_args(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--pipeline",
+        "naive",
+        "--retrieval-only",
+        "--retrieval",
+        "rerank",
+        "--yes",
+        "--out-dir",
+        str(tmp_path),
+        *extra,
+    ]
+
+
+def rerank_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob("*_naive-rerank-retrieval-only.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def test_reranking_promotes_a_candidate_that_vector_search_ranked_seventh(
+    reranking, tmp_path
+) -> None:
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    assert retrieval_report(tmp_path)["results"][0]["recall"] == 0.0  # page 2 is 7th by vector
+    assert main(rerank_args(tmp_path)) == 0
+    report = rerank_report(tmp_path)
+    assert report["results"][0]["recall"] == 1.0 and report["results"][0]["reciprocal_rank"] == 1.0
+    assert [c["rank"] for c in report["results"][0]["retrieved"]] == [1, 2, 3, 4, 5]
+    assert report["run"]["pipeline"] == "naive-rerank-retrieval-only"
+    assert len(reranking.fake.calls) == 1 and len(reranking.fake.calls[0]) == 7  # all candidates
+
+
+def test_a_rerank_run_records_its_settings_its_added_latency_and_its_peak_memory(
+    reranking, tmp_path, capsys
+) -> None:
+    assert main(rerank_args(tmp_path)) == 0
+    out = capsys.readouterr().out
+    report = rerank_report(tmp_path)
+    details = report["run"]["pipeline_details"]
+    assert details["retrieval"] == "rerank" and details["candidates"] == 30
+    assert details["model"] == "BAAI/bge-reranker-base" and details["max_length"] == 512
+    assert details["model_revision"] == "2cfc18c9415c912f9d8155881c133215df768a70"
+    assert details["question_vectors_embedded_now"] == 1 and details["device"] == "cpu"
+
+    info = report["diagnostics"]["rerank"]
+    latency = info["added_latency_seconds"]
+    assert latency["n"] == 1 and 0.0 <= latency["median"] <= latency["slowest"]
+    assert latency["mean"] == latency["median"] == latency["slowest"]  # one question
+    assert list(info["added_latency_by_question"]) == ["g-1"]
+    assert info["peak_memory_limit_mb"] == 2000
+    assert info["model_load_seconds"] >= 0.0
+    if info["peak_memory_bytes"] is not None:  # psutil is installed with the reranker group
+        assert info["peak_memory_mb"] == pytest.approx(
+            info["peak_memory_bytes"] / 1e6, abs=0.05
+        )  # one decimal
+        assert info["peak_memory_bytes"] > 10_000_000
+    assert "added latency per question" in out and "peak memory" in out
+    assert "keyword_only" not in report["diagnostics"]
+
+
+def test_vector_and_hybrid_runs_never_load_the_reranker(hybrid_corpus, tmp_path) -> None:
+    def forbidden():
+        raise AssertionError("the reranker must not be loaded")
+
+    hybrid_corpus.monkeypatch.setattr(run_module, "load_reranker", forbidden)
+    assert main(retrieval_args(tmp_path, "--yes")) == 0
+    assert main(hybrid_args(tmp_path)) == 0
+
+
+def test_a_rerank_run_is_for_retrieval_only_runs_of_the_naive_pipeline(tmp_path) -> None:
+    for extra in (
+        ["--pipeline", "naive", "--yes"],  # a paid run
+        ["--pipeline", "stub", "--retrieval-only"],
+    ):
+        with pytest.raises(SystemExit):
+            main([*extra, "--retrieval", "rerank", "--out-dir", str(tmp_path)])
+
+
+def test_a_reranker_that_cannot_be_loaded_stops_the_run_cleanly(
+    hybrid_corpus, tmp_path, capsys
+) -> None:
+    def unavailable():
+        raise RerankerUnavailable("the model is not in the local cache")
+
+    hybrid_corpus.monkeypatch.setattr(run_module, "load_reranker", unavailable)
+    assert main(rerank_args(tmp_path)) == 2
+    out = capsys.readouterr().out
+    assert "reranker" in out and "not in the local cache" in out
+    assert list(tmp_path.glob("*_naive-rerank-retrieval-only.json")) == []
+
+
+def test_a_rerank_run_saves_and_prints_no_question_or_passage_text(
+    reranking, tmp_path, capsys
+) -> None:
+    assert main(rerank_args(tmp_path)) == 0
+    out = capsys.readouterr().out
+    saved = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("*.json"))
+    assert KEYWORD_WORD not in out and KEYWORD_WORD not in saved
+    assert "filler page" not in saved and "section says something" not in saved
+
+
+def test_the_vector_default_and_its_cache_key_are_untouched_by_the_rerank_option() -> None:
+    settings = Settings(_env_file=None)
+    assert run_module.build_parser().parse_args([]).retrieval == "vector"
+    assert "rerank" in run_module.RETRIEVALS and run_module.RETRIEVALS[0] == "vector"
+    parts = run_module.naive_key_parts(settings, "eval-golden", 5)
+    assert "retrieval" not in parts and set(parts) == {
+        "pipeline",
+        "workspace",
+        "answer_model",
+        "reasoning_effort",
+        "embedding_model",
+        "k",
+        "prompt_version",
+        "system_prompt_sha256",
+    }
+
+
+def test_the_latency_summary_gives_the_median_the_slowest_and_the_mean() -> None:
+    summary = run_module.latency_summary([3.0, 1.0, 2.0, 10.0])
+    assert summary == {"n": 4, "median": 2.5, "slowest": 10.0, "mean": 4.0}
+    assert run_module.latency_summary([]) == {"n": 0, "median": None, "slowest": None, "mean": None}
+
+
+def test_peak_memory_is_the_process_peak_from_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("psutil")
+    measured = run_module.peak_memory()
+    assert measured["peak_memory_bytes"] > 10_000_000
+    assert measured["peak_memory_source"].startswith("psutil")
+    monkeypatch.setitem(__import__("sys").modules, "psutil", None)  # as if it were not installed
+    missing = run_module.peak_memory()
+    assert missing == {"peak_memory_bytes": None, "peak_memory_source": "unavailable"}

@@ -18,6 +18,7 @@ embedding them would cost, and stops unless ``--yes`` is given.
 import argparse
 import hashlib
 import json
+import statistics
 import subprocess
 import sys
 import time
@@ -51,7 +52,7 @@ from eval.metrics import (
 from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongSwapPipeline
 from src.common.config import Settings, get_settings
 from src.common.db import make_engine, make_session_factory
-from src.common.interfaces import Pipeline
+from src.common.interfaces import Pipeline, Reranker
 from src.common.models import TEXT_SEARCH_CONFIG, Chunk
 from src.common.types import Answer
 from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT
@@ -61,6 +62,7 @@ from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.embedder import OpenAIEmbedder
 from src.ingestion.embedder import cost_usd as embedding_cost_usd
+from src.retrieval import rerank as reranking
 from src.retrieval.hybrid import (
     KEYWORD_LIST_SIZE,
     RRF_CONSTANT,
@@ -73,7 +75,7 @@ from src.retrieval.vector import SearchHit, as_retrieved, search
 RESULTS_DIR = Path(__file__).parent / "results"
 PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive"]
 # How the naive pipeline finds its chunks. "vector" is row 1 and the default.
-RETRIEVALS = ["vector", "hybrid"]
+RETRIEVALS = ["vector", "hybrid", "rerank"]
 # The settings of hybrid search, fixed in eval/ablation.md (row 5). They are written into every
 # hybrid score file and into the answer-cache key of a hybrid run, never into a vector run's.
 HYBRID_SETTINGS = {
@@ -82,6 +84,19 @@ HYBRID_SETTINGS = {
     "rrf_constant": RRF_CONSTANT,
     "text_search_config": TEXT_SEARCH_CONFIG,
 }
+# The settings of the reranker, fixed in eval/ablation.md (row 6). Written into every rerank score
+# file. A rerank run is retrieval only: a paid, reranked run exists only if the change is kept.
+RERANK_SETTINGS = {
+    "model": reranking.MODEL_NAME,
+    "model_revision": reranking.MODEL_REVISION,
+    "candidates": reranking.CANDIDATES,
+    "max_length": reranking.MAX_LENGTH,
+    "special_tokens": reranking.SPECIAL_TOKENS,
+    "device": "cpu",
+}
+# The keep rule's memory limit: 2 GB means 2,000 MB (decimal), measured as the peak working set
+# of the whole evaluation process.
+RERANK_PEAK_MEMORY_LIMIT_MB = 2000
 # Each question set searches its own workspace of stored documents.
 WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}
 DEFAULT_MAX_COST_USD = 1.50
@@ -436,6 +451,44 @@ def retrieval_result(
     )
 
 
+def load_reranker() -> Reranker:
+    """The real reranker, from the local cache. Tests replace this with a fake."""
+    return reranking.load_bge_reranker()
+
+
+def latency_summary(seconds: list[float]) -> dict[str, Any]:
+    """Median, slowest and mean of a list of times, rounded to the microsecond."""
+    if not seconds:
+        return {"n": 0, "median": None, "slowest": None, "mean": None}
+    return {
+        "n": len(seconds),
+        "median": round(statistics.median(seconds), 6),
+        "slowest": round(max(seconds), 6),
+        "mean": round(sum(seconds) / len(seconds), 6),
+    }
+
+
+def peak_memory() -> dict[str, Any]:
+    """The peak working set of this process so far, from psutil (None if psutil is missing).
+
+    On Windows psutil reports the true peak. Elsewhere it has none, so the operating system's
+    own maximum resident size is used, and the source says so.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return {"peak_memory_bytes": None, "peak_memory_source": "unavailable"}
+    info = psutil.Process().memory_info()
+    peak = getattr(info, "peak_wset", None)
+    if peak is not None:
+        return {"peak_memory_bytes": int(peak), "peak_memory_source": "psutil peak_wset"}
+    import resource  # not on Windows, which always has peak_wset
+
+    maximum = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    scale = 1 if sys.platform == "darwin" else 1024  # bytes on macOS, kilobytes on Linux
+    return {"peak_memory_bytes": int(maximum * scale), "peak_memory_source": "resource ru_maxrss"}
+
+
 def search_only(
     questions: list[EvalQuestion],
     vectors: list[list[float]],
@@ -445,17 +498,35 @@ def search_only(
     k: int,
     retrieval: str = "vector",
     keyword_only: list[QuestionResult] | None = None,
+    reranker: Reranker | None = None,
+    added_latency: dict[str, float] | None = None,
 ) -> list[QuestionResult]:
     """Score the search of each question, with no answer and no judge.
 
-    ``retrieval`` is "vector" (row 1's search) or "hybrid". For a hybrid run, ``keyword_only``
-    may be a list that receives the keyword list alone, scored the same way: a diagnostic.
+    ``retrieval`` is "vector" (row 1's search), "hybrid" or "rerank". For a hybrid run,
+    ``keyword_only`` may be a list that receives the keyword list alone, scored the same way: a
+    diagnostic. For a rerank run, ``added_latency`` receives, per question id, the seconds of the
+    reranking step alone.
     """
     results = []
     for q, vector in zip(questions, vectors, strict=True):
         started = time.perf_counter()
         with sessions() as session:
-            if retrieval == "hybrid":
+            if retrieval == "rerank":
+                assert reranker is not None
+                reranked = reranking.rerank_search(
+                    session,
+                    reranker=reranker,
+                    workspace_id=workspace,
+                    question=q.question,
+                    query_embedding=vector,
+                    embedding_model=EMBEDDING_MODEL,
+                    k=k,
+                )
+                hits = reranked.hits
+                if added_latency is not None:
+                    added_latency[q.id] = reranked.seconds
+            elif retrieval == "hybrid":
                 hits = hybrid_search(
                     session,
                     workspace_id=workspace,
@@ -519,8 +590,8 @@ def run_retrieval_only(
 ) -> tuple[list[QuestionResult], dict[str, Any], dict[str, Any] | None] | int:
     """Score the naive pipeline's search. Returns an exit code if it stopped early.
 
-    On success: the results, what the run was made of and spent, and (hybrid only) the
-    keyword-only diagnostic.
+    On success: the results, what the run was made of and spent, and the diagnostics: the
+    keyword-only scores of a hybrid run, or the added latency and peak memory of a rerank run.
     """
     sessions = make_session_factory(make_engine())
     problem = check_workspaces(sessions, list(dict.fromkeys(q.dataset for q in questions)))
@@ -552,8 +623,21 @@ def run_retrieval_only(
             return 2
         embedder = OpenAIEmbedder(settings.openai_api_key)
 
+    reranker: Reranker | None = None
+    load_seconds = 0.0
+    if retrieval == "rerank":  # loaded only now, after every check that can stop the run
+        loading = time.perf_counter()
+        try:
+            reranker = load_reranker()
+        except reranking.RerankerUnavailable as exc:
+            print(f"reranker error: {exc}")
+            print("no score file was written")
+            return 2
+        load_seconds = time.perf_counter() - loading
+
     results: list[QuestionResult] = []
     keyword_results: list[QuestionResult] | None = [] if retrieval == "hybrid" else None
+    added_latency: dict[str, float] = {}
     billed = 0
     for p in plans:
         if p.missing:
@@ -575,11 +659,14 @@ def run_retrieval_only(
                 k=k,
                 retrieval=retrieval,
                 keyword_only=keyword_results,
+                reranker=reranker,
+                added_latency=added_latency,
             )
         )
     info = {
         "retrieval": retrieval,
         **(HYBRID_SETTINGS if retrieval == "hybrid" else {}),
+        **(RERANK_SETTINGS if retrieval == "rerank" else {}),
         "embedding_model": EMBEDDING_MODEL,
         "k": k,
         "question_vectors_stored_before": len(questions) - missing,
@@ -588,7 +675,32 @@ def run_retrieval_only(
         "spent_this_run_usd": round(embedding_cost_usd(billed), 9),
     }
     diagnostics = None if keyword_results is None else keyword_diagnostic(keyword_results, k)
+    if retrieval == "rerank":
+        diagnostics = rerank_diagnostic(added_latency, load_seconds)
     return results, info, diagnostics
+
+
+def rerank_diagnostic(added_latency: dict[str, float], load_seconds: float) -> dict[str, Any]:
+    """What the reranker cost: the time it added to each question, and the process's peak memory."""
+    try:
+        import torch
+
+        threads: int | None = torch.get_num_threads()
+    except ImportError:
+        threads = None
+    memory = peak_memory()
+    peak_bytes = memory["peak_memory_bytes"]
+    return {
+        "rerank": {
+            "added_latency_seconds": latency_summary(list(added_latency.values())),
+            "added_latency_by_question": {q: round(v, 6) for q, v in added_latency.items()},
+            "model_load_seconds": round(load_seconds, 3),
+            "torch_threads": threads,
+            **memory,
+            "peak_memory_mb": None if peak_bytes is None else round(peak_bytes / 1e6, 1),
+            "peak_memory_limit_mb": RERANK_PEAK_MEMORY_LIMIT_MB,
+        }
+    }
 
 
 # --- the score file --------------------------------------------------------------------------
@@ -695,8 +807,14 @@ def print_summary(report: dict[str, Any], out_path: Path) -> None:
         f"{summary['n_errors']} errors)"
     )
     print(f"recall@{run['k']}: {_fmt(summary['recall_at_k'])}   MRR: {_fmt(summary['mrr'])}")
-    if run.get("pipeline_details", {}).get("retrieval") == "hybrid":
+    retrieval = run.get("pipeline_details", {}).get("retrieval")
+    if retrieval == "hybrid":
         print("retrieval: hybrid (vector list + keyword list, reciprocal rank fusion)")
+    elif retrieval == "rerank":
+        print(
+            f"retrieval: rerank (top {reranking.CANDIDATES} vector candidates, "
+            f"{reranking.MODEL_NAME}, on the CPU)"
+        )
     if run.get("retrieval_only"):
         print_retrieval_only_summary(report, out_path)
         return
@@ -767,6 +885,20 @@ def print_retrieval_only_summary(report: dict[str, Any], out_path: Path) -> None
         print(
             f"  {name}: n={group['n_questions']} ({group['n_answerable']} answerable)  "
             f"recall={_fmt(group['recall_at_k'])}  mrr={_fmt(group['mrr'])}"
+        )
+    cost = report.get("diagnostics", {}).get("rerank")
+    if cost:
+        latency = cost["added_latency_seconds"]
+        print(
+            f"added latency per question (reranking step only): median {_fmt(latency['median'])}s, "
+            f"slowest {_fmt(latency['slowest'])}s, mean {_fmt(latency['mean'])}s; "
+            f"model load {cost['model_load_seconds']}s"
+        )
+        peak = cost["peak_memory_mb"]
+        print(
+            "peak memory of this process: "
+            + ("unknown (psutil is not installed)" if peak is None else f"{peak:,.0f} MB")
+            + f" (limit {cost['peak_memory_limit_mb']:,} MB; source: {cost['peak_memory_source']})"
         )
     keyword = report.get("diagnostics", {}).get("keyword_only")
     if keyword:
@@ -893,6 +1025,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-cost-usd must be positive")
     if args.judge and args.judge_dry_run:
         parser.error("use either --judge or --judge-dry-run, not both")
+    if args.retrieval == "rerank" and not args.retrieval_only:
+        parser.error(
+            "--retrieval rerank is for --retrieval-only runs: a paid, reranked run exists only "
+            "if the change is kept"
+        )
     if args.retrieval != "vector" and args.pipeline != "naive":
         parser.error("--retrieval is for the naive pipeline: add --pipeline naive")
     if args.retrieval_only and args.pipeline != "naive":
@@ -922,9 +1059,9 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(outcome, int):
             return outcome
         results, info, diagnostics = outcome
-        # Vector files keep the name they had; a hybrid file never matches a vector file's name.
-        hybrid_part = "-hybrid" if args.retrieval == "hybrid" else ""
-        pipeline_name = args.pipeline + hybrid_part + RETRIEVAL_ONLY_SUFFIX
+        # Vector files keep the name they had; others never match a vector file's name.
+        retrieval_part = "" if args.retrieval == "vector" else f"-{args.retrieval}"
+        pipeline_name = args.pipeline + retrieval_part + RETRIEVAL_ONLY_SUFFIX
         report = build_report(
             results,
             pipeline_name=pipeline_name,
