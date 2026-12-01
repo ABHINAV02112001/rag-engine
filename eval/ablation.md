@@ -559,6 +559,42 @@ is off by default.
 | Long chunks | the model reads at most 512 tokens and a chunk has up to 800, so each chunk is scored twice, on its first 512 and its last 512 tokens (question included in the limit), and keeps the higher score |
 | Measured | added latency per question (median and slowest) and the process's peak memory |
 
+How these settings are carried out, written before any row 6 run:
+
+- **The model.** `BAAI/bge-reranker-base` at commit `2cfc18c9415c912f9d8155881c133215df768a70`,
+  in 32-bit floats, read from the local Hugging Face cache and never downloaded by a run. The
+  cached weights (1,112,206,140 bytes) have the same SHA-256 as Hugging Face's
+  (`ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd`), checked on 2026-12-01.
+- **Candidates.** The top 30 of plain vector search, because hybrid search (row 5) was dropped and
+  vector search is the last kept retrieval. The stored question vectors are the ones every other
+  retrieval-only run used. The comparison is with the vector-only retrieval baseline above.
+- **The 512-token limit and the windows.** The limit covers the question, the passage window and
+  the 4 special tokens a pair gets (`<s>` question `</s></s>` passage `</s>`), all counted with the
+  model's own tokenizer, not the one that cut the chunks. A window therefore holds at most
+  512 - 4 - (question tokens) passage tokens. For the 197 questions the question takes 10 to 173
+  tokens (median 29), so a window holds 335 to 498 tokens (median 479). A chunk that fits in one
+  window is scored once. A longer chunk is scored on its first window and on its last window, and
+  keeps the higher of the two scores.
+- **A known limit.** A chunk of 800 tokens of the chunker is often longer in the reranker's tokens.
+  When it is longer than two windows, the tokens in the middle are never read: with a 12-token
+  question, a chunk of 1,100 tokens leaves 108 unseen. The rule is not changed for this.
+- **The score and the order.** The score is the model's raw output for a pair (not squashed to
+  between 0 and 1). The 30 candidates are ordered by score, best first, and the top 5 are kept.
+  Equal scores are ordered by the smaller chunk id.
+- **Added latency.** The time of the reranking step alone, for each question: encoding the 30
+  candidates, scoring every window and ordering. Vector search is not included. Questions are
+  handled one at a time, on this laptop's CPU with torch's default of 10 threads, with whatever else
+  the machine is doing. The median (which the keep rule uses), the slowest and the mean are
+  reported. Loading the model is timed separately and is not part of the added latency.
+- **Peak memory.** The peak working set of the whole evaluation process, read with `psutil` at the
+  end of the run, so it includes the model, the libraries and the database driver. The limit
+  "2 GB" means 2,000 MB (1 GB is 1,000 MB), the stricter reading.
+- **What does not change a score.** Batches of 16 pairs, longest first to save padding. They affect
+  speed and memory only.
+- **Retrieval only.** Row 6 is first scored on retrieval only, for free, on all 197 questions. A
+  paid run (answers and judge) exists only if the change is kept; a dropped change keeps its
+  retrieval-only row, as rows 2 to 5 did.
+
 ### Row 7: embedding model (fixed settings)
 
 `text-embedding-3-large` with its `dimensions` setting at 1536, against the model of the last
