@@ -1,0 +1,770 @@
+"""Judge calibration: hand labels against the judge's verdicts on 50 of row 1's judged answers.
+
+The rules (the draw of the 50, the pass marks) are written in eval/ablation.md, "Judge
+calibration", before any label was made. This file carries them out in three commands:
+
+  prepare        draw the 50 answers; write the labelling page, the list of drawn question ids and
+                 the judge's verdicts, as three separate local files in eval/results/calibration/
+                 (ignored by git)
+  import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
+  report         compare the labels with the judge's verdicts and apply the pass marks
+
+Safety and privacy:
+  * The page shows the question, the reference answer, the model's answer and the 5 passages. It
+    never holds the judge's verdicts, reasons or group names: it is built from ``PageItem``, which
+    has no field for them, and a test checks the written file.
+  * Passage text is read from the database in a read-only transaction, filtered by workspace.
+    Nothing is written there and nothing is sent to OpenAI. The passages are checked against the
+    judge's saved cache keys, so the page shows exactly the text the judge saw.
+  * The labels file holds question ids, two marks and a one-word reason only.
+  * Nothing here prints a question, an answer or document text: only counts and question ids.
+  * Retrieved text is untrusted. The page puts every text on screen as plain text, never as HTML,
+    and the embedded data cannot close its own script block.
+"""
+
+import argparse
+import hashlib
+import html
+import json
+import random
+import re
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from eval.judge import JudgeCache, cache_key, faithfulness_cache_key
+from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, percentile
+
+EVAL_DIR = Path(__file__).parent
+RESULTS_DIR = EVAL_DIR / "results"  # ignored by git
+CALIBRATION_DIR = RESULTS_DIR / "calibration"
+ROW1_RUN_FILE = RESULTS_DIR / "20261129T045027Z_golden+financebench_naive.json"
+JUDGE_CACHE_FILE = RESULTS_DIR / "judge_cache.jsonl"
+LABELS_FILE = EVAL_DIR / "judge_labels_v0.json"  # the committed output
+PAGE_NAME = "labelling_page.html"
+SAMPLE_NAME = "sample.json"
+VERDICTS_NAME = "judge_verdicts.json"
+REPORT_NAME = "report.json"
+DATASETS = ["golden", "financebench"]
+WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}  # as in eval/run.py
+
+# Pre-registered in eval/ablation.md. A change to any of these is a new calibration.
+SEED = BOOTSTRAP_SEED  # 20261201: the draw, the page order and the bootstrap
+GROUP_QUOTAS: dict[str, int] = {
+    "correct_supported": 14,
+    "correct_unsupported": 14,
+    "wrong_supported": 11,
+    "wrong_unsupported": 11,
+}
+SAMPLE_SIZE = sum(GROUP_QUOTAS.values())
+PASS_CORRECT = 43  # of 50 (0.85)
+PASS_SUPPORTED = 40  # of 50 (0.80)
+
+LABELS_VERSION = "v0"
+MARKS_FORMAT = "judge-calibration-marks-v0"
+# A reason is one word: lower-case letters, digits and hyphens, at most 24 characters, or empty.
+REASON_PATTERN = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,23})?")
+
+# The labelling guide at the top of the page. It uses the judge's own definitions (correctness
+# prompt v1, faithfulness prompt f1) so that the labels and the verdicts answer the same question.
+# The examples are made up, one per question type, and are not taken from any evaluation question.
+GUIDE_PARAGRAPHS = [
+    "Mark each answer twice. The two marks are separate: an answer can be correct but not "
+    "supported, or supported but wrong.",
+    "Correct? Compare the answer with the reference answer only. Mark yes if it states the same "
+    "facts. Compare facts, not wording: different phrasing, order or formatting is fine. Numbers "
+    "must agree; rounding or a change of units is fine only when the value is the same. Extra "
+    "correct detail is fine. Mark no if the answer contradicts the reference, leaves out a "
+    "required part of it, or says it cannot answer.",
+    "Supported? Compare the answer with the 5 passages only. Mark yes if every factual claim in "
+    "it (every number, name, date and conclusion) is stated in the passages or follows directly "
+    "from them. Do not use outside knowledge, even when the answer is true in the real world. "
+    "Mark no if any claim is missing from the passages, goes beyond them or contradicts them. "
+    "Rounding or a change of units is fine only when the value is the same.",
+    "Reason: optional, one word, such as number, missing, extra, units, memory or partial.",
+]
+GUIDE_EXAMPLES = [
+    "Single fact. Reference: $1,577 million. Answer: $1.577 billion. Correct: yes, the same "
+    "value in other units.",
+    "Several sections. Reference: revenue rose and the margin fell. Answer: revenue rose. "
+    "Correct: no, it leaves out a required part.",
+    "Table lookup. The answer gives the right figure, but no passage shows that figure. "
+    "Supported: no, even though the answer is correct.",
+]
+
+
+def group_of(correct: bool, supported: bool) -> str:
+    return f"{'correct' if correct else 'wrong'}_{'supported' if supported else 'unsupported'}"
+
+
+# --- reading row 1 and drawing the 50 ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class JudgedAnswer:
+    """One judged answer of the run, with the judge's two verdicts. Never put on the page."""
+
+    id: str
+    dataset: str
+    answer: str
+    chunk_ids: tuple[int, ...]  # the passages shown to the model, in rank order
+    judge_correct: bool
+    judge_supported: bool
+
+    @property
+    def group(self) -> str:
+        return group_of(self.judge_correct, self.judge_supported)
+
+
+def judged_answers(run: Mapping[str, Any]) -> list[JudgedAnswer]:
+    """The answers the judge saw: every answer except "I don't know" (and empty answers)."""
+    answers = []
+    for r in run["results"]:
+        if not r.get("judged"):
+            continue
+        if r.get("correct") is None or r.get("faithful") is None:
+            raise ValueError(f"question {r['id']}: a judged answer has no verdict")
+        ordered = sorted(r["retrieved"], key=lambda c: c["rank"])
+        answers.append(
+            JudgedAnswer(
+                id=r["id"],
+                dataset=r["dataset"],
+                answer=r["answer_text"],
+                chunk_ids=tuple(c["chunk_id"] for c in ordered),
+                judge_correct=bool(r["correct"]),
+                judge_supported=bool(r["faithful"]),
+            )
+        )
+    return answers
+
+
+def draw_sample(answers: Sequence[JudgedAnswer], seed: int = SEED) -> list[str]:
+    """The drawn question ids, in the shuffled order the labelling page shows them.
+
+    One generator on the seed draws each group's quota from its sorted ids, in the order of
+    GROUP_QUOTAS. The 50 are then sorted and shuffled by a fresh generator on the same seed, so the
+    page does not show the groups in sequence. The same seed always gives the same list.
+    """
+    ids = [a.id for a in answers]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate question ids among the judged answers")
+    by_group: dict[str, list[str]] = {group: [] for group in GROUP_QUOTAS}
+    for a in answers:
+        by_group[a.group].append(a.id)
+    rng = random.Random(seed)
+    drawn: list[str] = []
+    for group, quota in GROUP_QUOTAS.items():
+        members = sorted(by_group[group])
+        if len(members) < quota:
+            raise ValueError(f"group {group} has {len(members)} answers, fewer than {quota}")
+        drawn.extend(rng.sample(members, quota))
+    order = sorted(drawn)
+    random.Random(seed).shuffle(order)
+    return order
+
+
+# --- the labelling page ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PageItem:
+    """What the labelling page shows for one answer. It has no field for any verdict."""
+
+    id: str
+    question: str
+    reference: str
+    answer: str
+    passages: tuple[str, ...]
+
+
+# Chunk id -> (workspace, text), read without writing. Takes the ids and each id's workspace.
+FetchTexts = Callable[[Sequence[int], Mapping[int, str]], Mapping[int, tuple[str, str]]]
+
+
+def fetch_chunk_texts(
+    chunk_ids: Sequence[int], workspaces: Mapping[int, str]
+) -> dict[int, tuple[str, str]]:
+    """Read the passages' text from the database in a read-only transaction."""
+    from src.common.db import connect  # here, so that tests never need a database
+
+    with connect() as conn:
+        conn.read_only = True
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, workspace_id, text FROM chunks "
+                "WHERE id = ANY(%s) AND workspace_id = ANY(%s)",
+                (list(chunk_ids), sorted(set(workspaces.values()))),
+            )
+            rows = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+        conn.rollback()
+    return rows
+
+
+def _safe_json(data: Any) -> str:
+    """JSON that cannot close its <script> block or open a comment, whatever the text holds."""
+    text = json.dumps(data, ensure_ascii=False)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def build_page(items: Sequence[PageItem], sample_key: str) -> str:
+    """One self-contained HTML page that works offline. Marks are kept in the browser."""
+    data = {
+        "key": sample_key,
+        "marksFormat": MARKS_FORMAT,
+        "items": [
+            {
+                "id": item.id,
+                "question": item.question,
+                "reference": item.reference,
+                "answer": item.answer,
+                "passages": list(item.passages),
+            }
+            for item in items
+        ],
+    }
+    guide = "\n".join(f"<p>{html.escape(p, quote=False)}</p>" for p in GUIDE_PARAGRAPHS)
+    examples = "\n".join(f"<li>{html.escape(e, quote=False)}</li>" for e in GUIDE_EXAMPLES)
+    return (
+        PAGE_TEMPLATE.replace("{{GUIDE}}", guide)
+        .replace("{{EXAMPLES}}", examples)
+        .replace("{{DATA}}", _safe_json(data))
+    )
+
+
+def read_page_data(page: str) -> dict[str, Any]:
+    """The data embedded in a labelling page (used by tests and checks)."""
+    match = re.search(
+        r'<script id="page-data" type="application/json">(.*?)</script>', page, re.DOTALL
+    )
+    if match is None:
+        raise ValueError("no page data found")
+    return json.loads(match.group(1))
+
+
+def page_items(
+    sample: Sequence[str],
+    answers: Mapping[str, JudgedAnswer],
+    questions: Mapping[str, tuple[str, str]],
+    texts: Mapping[int, tuple[str, str]],
+) -> list[PageItem]:
+    items = []
+    for qid in sample:
+        a = answers[qid]
+        expected = WORKSPACES[a.dataset]
+        passages = []
+        for chunk_id in a.chunk_ids:
+            found = texts.get(chunk_id)
+            if found is None or not found[1]:
+                raise ValueError(f"question {qid}: passage {chunk_id} was not found")
+            if found[0] != expected:
+                raise ValueError(f"question {qid}: passage {chunk_id} is not in {expected}")
+            passages.append(found[1])
+        question, reference = questions[qid]
+        items.append(PageItem(qid, question, reference, a.answer, tuple(passages)))
+    return items
+
+
+def check_against_judge_cache(
+    items: Sequence[PageItem],
+    answers: Mapping[str, JudgedAnswer],
+    cache: JudgeCache,
+    model: str,
+    reasoning_effort: str | None,
+) -> None:
+    """Stop unless each item rebuilds the judge's own cache keys, with the run's verdicts.
+
+    The keys hash the exact question, reference, answer and passages the judge was given, so a
+    match proves the page shows the same text the judge saw.
+    """
+    for item in items:
+        a = answers[item.id]
+        graded = cache.get(
+            cache_key(model, reasoning_effort, item.question, item.reference, a.answer)
+        )
+        if graded is None:
+            raise ValueError(f"question {item.id}: question or answer not found in the judge cache")
+        checked = cache.get(
+            faithfulness_cache_key(model, reasoning_effort, item.passages, a.answer)
+        )
+        if checked is None:
+            raise ValueError(f"question {item.id}: the passages are not the text the judge saw")
+        if graded.correct != a.judge_correct or checked.correct != a.judge_supported:
+            raise ValueError(f"question {item.id}: the run's verdicts differ from the judge cache")
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def prepare(
+    run: Mapping[str, Any],
+    *,
+    run_file_name: str,
+    questions: Mapping[str, tuple[str, str]],
+    fetch_texts: FetchTexts,
+    cache: JudgeCache,
+    out_dir: Path,
+) -> dict[str, int]:
+    """Draw the 50, check every text against the judge cache, then write the three local files.
+
+    Nothing is written unless every check passes.
+    """
+    answers = judged_answers(run)
+    by_id = {a.id: a for a in answers}
+    sample = draw_sample(answers)
+    workspaces = {c: WORKSPACES[by_id[q].dataset] for q in sample for c in by_id[q].chunk_ids}
+    texts = fetch_texts(sorted(workspaces), workspaces)
+    items = page_items(sample, by_id, questions, texts)
+    judge = run["run"]["judge"]
+    check_against_judge_cache(items, by_id, cache, judge["model"], judge.get("reasoning_effort"))
+
+    sample_key = hashlib.sha256("\n".join(sample).encode("utf-8")).hexdigest()[:16]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        out_dir / SAMPLE_NAME,
+        {"seed": SEED, "run_file": run_file_name, "sample_key": sample_key, "question_ids": sample},
+    )
+    _write_json(
+        out_dir / VERDICTS_NAME,
+        {
+            "seed": SEED,
+            "run_file": run_file_name,
+            "judge": {"model": judge["model"], "reasoning_effort": judge.get("reasoning_effort")},
+            "items": [
+                {
+                    "id": q,
+                    "group": by_id[q].group,
+                    "judge_correct": by_id[q].judge_correct,
+                    "judge_supported": by_id[q].judge_supported,
+                }
+                for q in sample
+            ],
+        },
+    )
+    (out_dir / PAGE_NAME).write_text(build_page(items, sample_key), encoding="utf-8")
+    return {"judged": len(answers), "drawn": len(sample), "passages": len(workspaces)}
+
+
+# --- the marks and the labels file -------------------------------------------------------------
+
+
+def parse_marks(raw: Any, sample: Sequence[str]) -> list[dict[str, Any]]:
+    """Check a marks file downloaded from the page. Returns the marks in page order."""
+    if not isinstance(raw, dict) or raw.get("format") != MARKS_FORMAT:
+        raise ValueError("this is not a marks file downloaded from the labelling page")
+    marks = raw.get("marks")
+    if not isinstance(marks, list):
+        raise ValueError("the marks file has no list of marks")
+    wanted = set(sample)
+    seen: dict[str, dict[str, Any]] = {}
+    for mark in marks:
+        if not isinstance(mark, dict) or set(mark) != {"id", "correct", "supported", "reason"}:
+            raise ValueError("a mark has missing or unexpected fields")
+        qid = mark["id"]
+        if qid not in wanted:
+            raise ValueError(f"a mark is for question {qid!r}, which is not in the sample")
+        if qid in seen:
+            raise ValueError(f"question {qid} is marked twice")
+        for field in ("correct", "supported"):
+            if not isinstance(mark[field], bool):
+                raise ValueError(f"question {qid}: '{field}' is not marked yes or no")
+        reason = mark["reason"]
+        if not isinstance(reason, str) or not REASON_PATTERN.fullmatch(reason):
+            raise ValueError(
+                f"question {qid}: the reason must be one word "
+                "(lower-case letters, digits or hyphens, at most 24 characters)"
+            )
+        seen[qid] = mark
+    missing = [qid for qid in sample if qid not in seen]
+    if missing:
+        raise ValueError(f"{len(missing)} of {len(sample)} answers are not fully marked")
+    return [
+        {
+            "id": qid,
+            "correct": seen[qid]["correct"],
+            "supported": seen[qid]["supported"],
+            "reason": seen[qid]["reason"],
+        }
+        for qid in sample
+    ]
+
+
+def labels_document(marks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The committed labels: question ids, two marks and a one-word reason. No text."""
+    return {
+        "version": LABELS_VERSION,
+        "seed": SEED,
+        "labels": [
+            {
+                "id": m["id"],
+                "correct": m["correct"],
+                "supported": m["supported"],
+                "reason": m["reason"],
+            }
+            for m in marks
+        ],
+    }
+
+
+# --- the agreement report ----------------------------------------------------------------------
+
+
+def cohen_kappa(a: Sequence[bool], b: Sequence[bool]) -> float | None:
+    """Agreement beyond chance between two yes/no raters. None when chance agreement is 1."""
+    if len(a) != len(b) or not a:
+        raise ValueError("kappa needs two equally long, non-empty lists")
+    n = len(a)
+    observed = sum(x == y for x, y in zip(a, b, strict=True)) / n
+    a_yes, b_yes = sum(a) / n, sum(b) / n
+    chance = a_yes * b_yes + (1 - a_yes) * (1 - b_yes)
+    if chance == 1:
+        return None
+    return (observed - chance) / (1 - chance)
+
+
+def bootstrap_interval(
+    values: Sequence[float], resamples: int = BOOTSTRAP_RESAMPLES, seed: int = SEED
+) -> list[float]:
+    """A 95% interval for the mean, by the same resampling as eval.metrics.paired_bootstrap."""
+    n = len(values)
+    rng = random.Random(seed)
+    means = [sum(rng.choices(values, k=n)) / n for _ in range(resamples)]
+    return [percentile(means, 2.5), percentile(means, 97.5)]
+
+
+def measure_agreement(
+    human: Mapping[str, bool],
+    judge: Mapping[str, bool],
+    groups: Mapping[str, str],
+    *,
+    pass_mark: int,
+) -> dict[str, Any]:
+    if set(human) != set(judge) or set(human) != set(groups):
+        raise ValueError("the labels and the verdicts must cover the same questions")
+    ids = sorted(human)
+    agree = [human[i] == judge[i] for i in ids]
+    by_group = {
+        group: {
+            "agree": sum(ok for i, ok in zip(ids, agree, strict=True) if groups[i] == group),
+            "n": sum(1 for i in ids if groups[i] == group),
+        }
+        for group in GROUP_QUOTAS
+    }
+    k = sum(agree)
+    return {
+        "agree": k,
+        "n": len(ids),
+        "rate": k / len(ids),
+        "kappa": cohen_kappa([human[i] for i in ids], [judge[i] for i in ids]),
+        "interval": bootstrap_interval([float(x) for x in agree]),
+        "by_group": by_group,
+        "human_yes_judge_no": sum(1 for i in ids if human[i] and not judge[i]),
+        "human_no_judge_yes": sum(1 for i in ids if not human[i] and judge[i]),
+        "pass_mark": pass_mark,
+        "passed": k >= pass_mark,
+    }
+
+
+def report(labels: Mapping[str, Any], verdicts: Mapping[str, Any]) -> dict[str, Any]:
+    human = {x["id"]: x for x in labels["labels"]}
+    judge = {x["id"]: x for x in verdicts["items"]}
+    if len(human) != SAMPLE_SIZE or set(human) != set(judge):
+        raise ValueError(f"the labels and the verdicts must cover the same {SAMPLE_SIZE} questions")
+    groups = {i: judge[i]["group"] for i in judge}
+    correctness = measure_agreement(
+        {i: human[i]["correct"] for i in human},
+        {i: judge[i]["judge_correct"] for i in judge},
+        groups,
+        pass_mark=PASS_CORRECT,
+    )
+    faithfulness = measure_agreement(
+        {i: human[i]["supported"] for i in human},
+        {i: judge[i]["judge_supported"] for i in judge},
+        groups,
+        pass_mark=PASS_SUPPORTED,
+    )
+    return {
+        "seed": SEED,
+        "resamples": BOOTSTRAP_RESAMPLES,
+        "correctness": correctness,
+        "faithfulness": faithfulness,
+        "passed": correctness["passed"] and faithfulness["passed"],
+    }
+
+
+def _print_measure(name: str, m: Mapping[str, Any]) -> None:
+    kappa = "undefined" if m["kappa"] is None else f"{m['kappa']:.3f}"
+    low, high = m["interval"]
+    verdict = "PASS" if m["passed"] else "FAIL"
+    print(
+        f"{name}: agree on {m['agree']} of {m['n']} ({m['rate']:.3f}), pass mark {m['pass_mark']}: "
+        f"{verdict}. kappa {kappa}; 95% interval {low:.3f} to {high:.3f}"
+    )
+    for group, g in m["by_group"].items():
+        print(f"  {group}: {g['agree']} of {g['n']}")
+
+
+# --- command line ------------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m eval.calibrate", description=__doc__.split("\n")[0]
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("prepare", help="draw the 50 and write the labelling page (reads only)")
+    p.add_argument("--run-file", type=Path, default=ROW1_RUN_FILE)
+    p.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
+    p.add_argument("--out-dir", type=Path, default=CALIBRATION_DIR)
+
+    m = sub.add_parser("import-marks", help="check downloaded marks and write the labels file")
+    m.add_argument("marks", type=Path)
+    m.add_argument("--sample", type=Path, default=CALIBRATION_DIR / SAMPLE_NAME)
+    m.add_argument("--out", type=Path, default=LABELS_FILE)
+
+    r = sub.add_parser("report", help="compare the labels with the judge's verdicts")
+    r.add_argument("--labels", type=Path, default=LABELS_FILE)
+    r.add_argument("--verdicts", type=Path, default=CALIBRATION_DIR / VERDICTS_NAME)
+    r.add_argument("--out", type=Path, default=CALIBRATION_DIR / REPORT_NAME)
+    return parser
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "prepare":
+            from eval.datasets import load_datasets
+
+            questions = {
+                q.id: (q.question, q.expected_answer or "") for q in load_datasets(DATASETS)
+            }
+            counts = prepare(
+                _read_json(args.run_file),
+                run_file_name=args.run_file.name,
+                questions=questions,
+                fetch_texts=fetch_chunk_texts,
+                cache=JudgeCache(args.judge_cache),
+                out_dir=args.out_dir,
+            )
+            print(
+                f"{counts['judged']} judged answers; drew {counts['drawn']}; "
+                f"{counts['passages']} passages read and matched to the judge cache."
+            )
+            print(f"Wrote {PAGE_NAME}, {SAMPLE_NAME} and {VERDICTS_NAME} to {args.out_dir}")
+        elif args.command == "import-marks":
+            if args.out.exists():
+                print(f"{args.out} already exists; it is not overwritten.", file=sys.stderr)
+                return 1
+            sample = _read_json(args.sample)["question_ids"]
+            marks = parse_marks(_read_json(args.marks), sample)
+            _write_json(args.out, labels_document(marks))
+            print(f"Wrote {len(marks)} labels to {args.out}")
+        else:
+            result = report(_read_json(args.labels), _read_json(args.verdicts))
+            _print_measure("Correctness", result["correctness"])
+            _print_measure("Faithfulness", result["faithfulness"])
+            print("Calibration:", "PASS" if result["passed"] else "FAIL")
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(args.out, result)
+    except (ValueError, KeyError, OSError) as exc:
+        print(f"Stopped: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+PAGE_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Labelling: judge calibration</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 980px; margin: 0 auto; padding: 16px;
+         color: #1c1c1c; background: #fafafa; }
+  h1 { font-size: 1.3em; margin: 0 0 8px; }
+  h2 { font-size: 1.05em; margin: 18px 0 6px; }
+  details { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 8px 14px; }
+  summary { cursor: pointer; font-weight: 600; }
+  .bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 14px 0;
+         position: sticky; top: 0; background: #fafafa; padding: 8px 0; z-index: 1;
+         border-bottom: 1px solid #ddd; }
+  .text { white-space: pre-wrap; overflow-wrap: anywhere; background: #fff; border: 1px solid #ddd;
+          border-radius: 6px; padding: 10px 12px; }
+  .passage { margin-bottom: 10px; font-size: 0.93em; }
+  .passage b { display: block; margin-bottom: 4px; }
+  .marks { display: grid; grid-template-columns: max-content auto; gap: 10px 14px;
+           align-items: center; background: #fff; border: 1px solid #bbb; border-radius: 6px;
+           padding: 12px; margin: 12px 0; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid #888; border-radius: 6px;
+           background: #fff; cursor: pointer; }
+  button[aria-pressed="true"] { background: #1c1c1c; color: #fff; border-color: #1c1c1c; }
+  input { font: inherit; padding: 5px 8px; width: 14em; }
+  .muted { color: #555; }
+</style>
+</head>
+<body>
+<h1>Labelling: judge calibration</h1>
+<details open>
+<summary>How to mark</summary>
+{{GUIDE}}
+<p>Examples (made up, not from the answers below):</p>
+<ul>
+{{EXAMPLES}}
+</ul>
+<p class="muted">Your marks are kept in this browser as you go, so you can close the page and come
+back. Open the same file in the same browser to resume. Use "Download marks" to save them as a
+file.</p>
+</details>
+
+<div class="bar">
+  <button id="back" type="button">Back</button>
+  <button id="next" type="button">Next</button>
+  <span id="progress"></span>
+  <button id="download" type="button">Download marks</button>
+</div>
+
+<div class="marks">
+  <span>Correct? (against the reference)</span>
+  <span><button type="button" data-field="correct" data-value="yes">Yes</button>
+        <button type="button" data-field="correct" data-value="no">No</button></span>
+  <span>Every claim supported by the passages?</span>
+  <span><button type="button" data-field="supported" data-value="yes">Yes</button>
+        <button type="button" data-field="supported" data-value="no">No</button></span>
+  <label for="reason">Reason (one word, optional)</label>
+  <input id="reason" maxlength="24" autocomplete="off" spellcheck="false">
+</div>
+
+<h2>Question</h2>
+<div class="text" id="question"></div>
+<h2>Reference answer</h2>
+<div class="text" id="reference"></div>
+<h2>Model's answer</h2>
+<div class="text" id="answer"></div>
+<h2>The 5 passages the model was shown</h2>
+<div id="passages"></div>
+
+<script id="page-data" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("page-data").textContent);
+const ITEMS = DATA.items;
+const STORE = "judge-calibration-v0:" + DATA.key;
+const saved = (() => {
+  try { return JSON.parse(localStorage.getItem(STORE) || "{}"); } catch (e) { return {}; }
+})();
+const marks = saved.marks || {};
+let position = Math.min(Math.max(saved.position || 0, 0), ITEMS.length - 1);
+
+function store() {
+  try {
+    localStorage.setItem(STORE, JSON.stringify({ marks: marks, position: position }));
+  } catch (e) {
+    alert("The browser would not save your marks. Use Download marks to keep them.");
+  }
+}
+
+function markOf(id) {
+  if (!marks[id]) { marks[id] = { correct: null, supported: null, reason: "" }; }
+  return marks[id];
+}
+
+function done(id) {
+  const m = marks[id];
+  return !!m && typeof m.correct === "boolean" && typeof m.supported === "boolean";
+}
+
+function cleanReason(value) {
+  return value.toLowerCase().replace(/[^a-z0-9-]/g, "").replace(/^-+/, "").slice(0, 24);
+}
+
+function setText(id, text) { document.getElementById(id).textContent = text; }
+
+function show() {
+  const item = ITEMS[position];
+  const m = markOf(item.id);
+  setText("question", item.question);
+  setText("reference", item.reference);
+  setText("answer", item.answer);
+  const box = document.getElementById("passages");
+  box.replaceChildren();
+  item.passages.forEach((text, i) => {
+    const div = document.createElement("div");
+    div.className = "text passage";
+    const label = document.createElement("b");
+    label.textContent = "Passage " + (i + 1);
+    div.appendChild(label);
+    div.appendChild(document.createTextNode(text));
+    box.appendChild(div);
+  });
+  document.querySelectorAll("button[data-field]").forEach((b) => {
+    const value = m[b.dataset.field];
+    const pressed = value !== null && (value ? "yes" : "no") === b.dataset.value;
+    b.setAttribute("aria-pressed", pressed ? "true" : "false");
+  });
+  document.getElementById("reason").value = m.reason;
+  const finished = ITEMS.filter((x) => done(x.id)).length;
+  setText("progress", "Answer " + (position + 1) + " of " + ITEMS.length + ". Fully marked: "
+    + finished + " of " + ITEMS.length + ".");
+  document.getElementById("back").disabled = position === 0;
+  document.getElementById("next").disabled = position === ITEMS.length - 1;
+  window.scrollTo(0, 0);
+}
+
+document.querySelectorAll("button[data-field]").forEach((b) => {
+  b.addEventListener("click", () => {
+    markOf(ITEMS[position].id)[b.dataset.field] = b.dataset.value === "yes";
+    store();
+    show();
+  });
+});
+
+document.getElementById("reason").addEventListener("input", (event) => {
+  const value = cleanReason(event.target.value);
+  event.target.value = value;
+  markOf(ITEMS[position].id).reason = value;
+  store();
+});
+
+document.getElementById("back").addEventListener("click", () => {
+  if (position > 0) { position -= 1; store(); show(); }
+});
+document.getElementById("next").addEventListener("click", () => {
+  if (position < ITEMS.length - 1) { position += 1; store(); show(); }
+});
+
+document.getElementById("download").addEventListener("click", () => {
+  const out = ITEMS.filter((x) => done(x.id)).map((x) => ({
+    id: x.id, correct: marks[x.id].correct, supported: marks[x.id].supported,
+    reason: marks[x.id].reason || "",
+  }));
+  if (out.length < ITEMS.length && !confirm("Only " + out.length + " of " + ITEMS.length
+      + " answers are fully marked. Download anyway?")) { return; }
+  const blob = new Blob([JSON.stringify({ format: DATA.marksFormat, marks: out }, null, 2)],
+    { type: "application/json" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "judge_marks_v0.json";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
+
+show();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
