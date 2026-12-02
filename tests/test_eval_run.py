@@ -22,7 +22,7 @@ from src.common.models import Chunk
 from src.common.types import Answer, RetrievedChunk
 from src.generation.llm import LLMResult
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, EmbeddingResult
+from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, META_EMBEDDING_MODEL, EmbeddingResult
 from src.retrieval.rerank import RerankerUnavailable
 from tests.test_eval_judge import FakeInvoke
 from tests.test_ingestion_chunking import WordEncoder
@@ -276,9 +276,11 @@ PASSAGE_B = "PASSAGE-B secret filing text"
 class FakeEmbedder:
     built = 0
     sent = 0  # texts sent for embedding, over all instances
+    models: list[str] = []  # the model each instance was built for
 
     def __init__(self, key, model: str = EMBEDDING_MODEL) -> None:
         FakeEmbedder.built += 1
+        FakeEmbedder.models.append(model)
         self.model = model
         self.reported_models: list[str] = []  # as the real embedder: what the API's replies said
 
@@ -309,6 +311,7 @@ class FakeAnswerLLM:
 def naive(monkeypatch: pytest.MonkeyPatch, engine, session):
     """The command wired to the throwaway database and fake models: nothing real is touched."""
     FakeEmbedder.built = FakeEmbedder.sent = FakeAnswerLLM.instances = FakeAnswerLLM.calls = 0
+    FakeEmbedder.models = []
     settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
     monkeypatch.setattr(run_module, "make_engine", lambda: engine)
     monkeypatch.setattr(run_module, "get_settings", lambda: settings)
@@ -1260,3 +1263,109 @@ def test_a_large_run_needs_large_rows_in_every_workspace_and_says_what_to_run(
     assert "No documents are stored in workspace 'eval-financebench'" in out
     assert "text-embedding-3-large@1536" in out and "eval.reembed" in out
     assert FakeEmbedder.sent == 0 and list(tmp_path.iterdir()) == []
+
+
+# --- --embedding-model text-embedding-3-small+meta-v1: the labelled chunks, the plain questions ---
+
+META = META_EMBEDDING_MODEL
+META_FILE = "*_naive-text-embedding-3-small-meta-v1-retrieval-only.json"
+
+
+def add_meta_rows(session, *, workspaces=("eval-golden", "eval-financebench")) -> None:
+    """Rows of the labelled variant beside the small ones, on pages the small rows do not have."""
+    for workspace in workspaces:
+        store_chunks(
+            session,
+            workspace=workspace,
+            document="docX",
+            model=META,
+            chunks=[(unit(0), [7], "META-A secret text"), (blend(0, 1, 0.8), [8], "META-B")],
+        )
+
+
+def meta_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob(META_FILE))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def test_the_labelled_variant_is_a_choice_of_the_embedding_model() -> None:
+    parsed = run_module.build_parser().parse_args(["--embedding-model", META])
+    assert parsed.embedding_model == "text-embedding-3-small+meta-v1"
+    assert META in run_module.EMBEDDING_MODELS
+
+
+def test_a_labelled_run_searches_only_the_labelled_rows_with_the_baselines_question_vectors(
+    retrieval, tmp_path
+) -> None:
+    add_meta_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes")) == 0  # the baseline first: 4 small vectors
+    small = retrieval_report(tmp_path)
+    sent, built, models = FakeEmbedder.sent, FakeEmbedder.built, list(FakeEmbedder.models)
+
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", META)) == 0
+    labelled = meta_report(tmp_path)
+    assert (FakeEmbedder.sent, FakeEmbedder.built) == (sent, built)  # nothing was embedded
+    assert FakeEmbedder.models == models  # no embedder was even built for the labelled name
+    details = labelled["run"]["pipeline_details"]
+    assert details["embedding_model"] == META
+    assert details["question_model"] == EMBEDDING_MODEL  # the questions are the baseline's
+    assert details["question_vectors_stored_before"] == 4
+    assert details["question_vectors_embedded_now"] == 0
+    assert details["spent_this_run_usd"] == 0.0
+    pages = {p for r in labelled["results"] for c in r["retrieved"] for p in c["pages"]}
+    assert pages == {7, 8}  # only the labelled rows
+    small_pages = {p for r in small["results"] for c in r["retrieved"] for p in c["pages"]}
+    assert small_pages == {1, 2}
+    assert cache_rows(retrieval.engine, META) == 0  # no question vector under the labelled name
+    assert cache_rows(retrieval.engine, EMBEDDING_MODEL) == 4
+
+
+def test_missing_question_vectors_are_made_and_priced_with_the_plain_small_model(
+    retrieval, tmp_path, capsys
+) -> None:
+    add_meta_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--embedding-model", META)) == 2  # no --yes: it stops
+    out = capsys.readouterr().out
+    assert f"4 of 4 question vectors are not stored yet ({EMBEDDING_MODEL})" in out
+    tokens = int(out.split("would send ")[1].split(" tokens")[0].replace(",", ""))
+    assert f"about ${tokens * 0.02 / 1_000_000:.6f}" in out  # the small model's price
+    assert FakeEmbedder.sent == 0
+
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", META)) == 0
+    assert FakeEmbedder.models == [EMBEDDING_MODEL]  # built for the small model, never META
+    assert cache_rows(retrieval.engine, EMBEDDING_MODEL) == 4
+    assert cache_rows(retrieval.engine, META) == 0
+
+
+def test_the_labelled_run_has_its_own_file_name(retrieval, tmp_path) -> None:
+    add_meta_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", META)) == 0
+    (path,) = tmp_path.glob("*.json")
+    assert path.name.endswith("_naive-text-embedding-3-small-meta-v1-retrieval-only.json")
+    assert not fnmatch.fnmatch(path.name, "*_golden+financebench_naive-retrieval-only.json")
+
+
+def test_a_labelled_run_needs_labelled_rows_and_says_what_to_run(naive, tmp_path, capsys) -> None:
+    add_meta_rows(naive.session, workspaces=("eval-golden",))  # financebench has none
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", META)) == 2
+    out = capsys.readouterr().out
+    assert "No documents are stored in workspace 'eval-financebench'" in out
+    assert "text-embedding-3-small+meta-v1" in out and "eval.reembed --variant meta" in out
+    assert FakeEmbedder.sent == 0 and list(tmp_path.iterdir()) == []
+
+
+def test_rows_of_the_labelled_variant_do_not_make_a_workspace_stored_for_the_small_model(
+    naive, tmp_path, capsys
+) -> None:
+    naive.session.execute(delete(Chunk).where(Chunk.workspace_id == "eval-financebench"))
+    naive.session.commit()
+    add_meta_rows(naive.session, workspaces=("eval-financebench",))
+    assert main(naive_args(tmp_path, "--yes")) == 2  # a paid run searches the small model
+    assert "No documents are stored in workspace 'eval-financebench'" in capsys.readouterr().out
+    assert FakeAnswerLLM.calls == 0
+
+
+def test_the_labelled_variant_is_for_retrieval_only_runs(tmp_path) -> None:
+    for extra in (["--pipeline", "naive", "--yes"], ["--pipeline", "stub"]):
+        with pytest.raises(SystemExit):
+            main([*extra, "--embedding-model", META, "--out-dir", str(tmp_path)])

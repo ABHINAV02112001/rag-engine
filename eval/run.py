@@ -99,6 +99,8 @@ RERANK_SETTINGS = {
 # The keep rule's memory limit: 2 GB means 2,000 MB (decimal), measured as the peak working set
 # of the whole evaluation process.
 RERANK_PEAK_MEMORY_LIMIT_MB = 2000
+# What to run to store the rows of a model other than the default one.
+REEMBED_COMMAND = {"text-embedding-3-small+meta-v1": "python -m eval.reembed --variant meta"}
 # Each question set searches its own workspace of stored documents.
 WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}
 DEFAULT_MAX_COST_USD = 1.50
@@ -608,15 +610,18 @@ def run_retrieval_only(
         print(problem)
         return 2
     cache = EmbeddingCache(sessions)
-    # Both models count tokens with the same tokenizer (cl100k_base), so one encoder serves.
-    plans = plan_question_vectors(questions, cache, TiktokenEncoder(), embedding_model)
+    # The questions are embedded with the model the chosen one names for them: itself, except for
+    # the labelled variant of row 8, whose questions are the plain small model's (the baseline's).
+    question_model = embedding_spec(embedding_model).questions_with
+    # All models count tokens with the same tokenizer (cl100k_base), so one encoder serves.
+    plans = plan_question_vectors(questions, cache, TiktokenEncoder(), question_model)
     missing = sum(p.missing for p in plans)
     missing_tokens = sum(p.missing_tokens for p in plans)
     embedder: OpenAIEmbedder | None = None
     if missing:
-        estimate = embedding_cost_usd(missing_tokens, embedding_model)
+        estimate = embedding_cost_usd(missing_tokens, question_model)
         print(
-            f"{missing} of {len(questions)} question vectors are not stored yet ({embedding_model})"
+            f"{missing} of {len(questions)} question vectors are not stored yet ({question_model})"
         )
         print(
             f"embedding them would send {missing_tokens:,} tokens to OpenAI: about ${estimate:.6f}"
@@ -631,7 +636,7 @@ def run_retrieval_only(
         if settings.openai_api_key is None:
             print("OPENAI_API_KEY is not set in .env")
             return 2
-        embedder = OpenAIEmbedder(settings.openai_api_key, embedding_model)
+        embedder = OpenAIEmbedder(settings.openai_api_key, question_model)
 
     reranker: Reranker | None = None
     load_seconds = 0.0
@@ -654,7 +659,7 @@ def run_retrieval_only(
             assert embedder is not None
             texts = [q.question for q in p.questions]
             bought = embed_with_cache(
-                embedder, cache, p.workspace, embedding_model, texts, p.token_counts
+                embedder, cache, p.workspace, question_model, texts, p.token_counts
             )
             billed += bought.billed_tokens
             vectors = bought.vectors
@@ -681,6 +686,7 @@ def run_retrieval_only(
         **(HYBRID_SETTINGS if retrieval == "hybrid" else {}),
         **(RERANK_SETTINGS if retrieval == "rerank" else {}),
         "embedding_model": embedding_model,
+        "question_model": question_model,
         # The model names the API replies gave, as recorded by the embedder (empty if nothing
         # was embedded in this run).
         "embedding_model_reported_by_api": list(getattr(embedder, "reported_models", [])),
@@ -688,11 +694,11 @@ def run_retrieval_only(
         "question_vectors_stored_before": len(questions) - missing,
         "question_vectors_embedded_now": missing,
         "embedding_tokens_billed": billed,
-        "spent_this_run_usd": round(embedding_cost_usd(billed, embedding_model), 9),
+        "spent_this_run_usd": round(embedding_cost_usd(billed, question_model), 9),
         # Reported, not part of any rule: what embedding one question costs with this model.
         "question_tokens_mean": round(mean_tokens, 2),
         "embedding_cost_per_question_usd": round(
-            mean_tokens * embedding_spec(embedding_model).price_per_million / 1_000_000, 9
+            mean_tokens * embedding_spec(question_model).price_per_million / 1_000_000, 9
         ),
     }
     diagnostics = None if keyword_results is None else keyword_diagnostic(keyword_results, k)
@@ -983,7 +989,8 @@ def check_workspaces(
                         )
                     return (
                         f"No documents are stored in workspace '{WORKSPACES[dataset]}' for "
-                        f"embedding model '{embedding_model}'. Run python -m eval.reembed first."
+                        f"embedding model '{embedding_model}'. Run "
+                        f"{REEMBED_COMMAND.get(embedding_model, 'python -m eval.reembed')} first."
                     )
     except Exception as exc:
         return (

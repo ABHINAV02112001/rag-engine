@@ -11,6 +11,7 @@ from src.ingestion.embedder import (
     EMBEDDING_MODELS,
     EMBEDDING_PRICE_PER_MILLION,
     LARGE_EMBEDDING_MODEL,
+    META_EMBEDDING_MODEL,
     EmbeddingError,
     EmbeddingResult,
     OpenAIEmbedder,
@@ -390,7 +391,11 @@ def test_the_large_model_costs_thirteen_cents_per_million_tokens() -> None:
 
 
 def test_every_stored_name_is_listed_once_and_matches_its_description() -> None:
-    assert set(EMBEDDING_MODELS) == {"text-embedding-3-small", "text-embedding-3-large@1536"}
+    assert set(EMBEDDING_MODELS) == {
+        "text-embedding-3-small",
+        "text-embedding-3-large@1536",
+        "text-embedding-3-small+meta-v1",
+    }
     for name, spec in EMBEDDING_MODELS.items():
         assert spec.name == name
     assert EMBEDDING_MODELS[LARGE_EMBEDDING_MODEL].dimensions == EMBEDDING_DIMENSIONS
@@ -402,3 +407,50 @@ def test_both_models_count_tokens_with_the_same_tokenizer() -> None:
     sample = "Net revenue for fiscal 2022 was 5.2 billion dollars."
     assert small.name == large.name == "cl100k_base"
     assert small.encode(sample) == large.encode(sample)
+
+
+# --- the labelled variant of the small model (row 8) ---------------------------------------------
+
+
+def test_the_labelled_variant_is_the_small_model_under_another_stored_name() -> None:
+    assert META_EMBEDDING_MODEL == "text-embedding-3-small+meta-v1"
+    spec = embedding_model(META_EMBEDDING_MODEL)
+    small = embedding_model(EMBEDDING_MODEL)
+    assert (spec.api_name, spec.dimensions, spec.price_per_million) == (
+        small.api_name,
+        None,  # no dimensions setting: exactly the small model's request
+        small.price_per_million,
+    )
+    assert spec.name != small.name
+
+
+def test_the_labelled_variants_questions_are_embedded_with_the_plain_small_model() -> None:
+    assert embedding_model(META_EMBEDDING_MODEL).questions_with == EMBEDDING_MODEL
+    # the other models embed their own questions, as they always did
+    assert embedding_model(EMBEDDING_MODEL).questions_with == EMBEDDING_MODEL
+    assert embedding_model(LARGE_EMBEDDING_MODEL).questions_with == LARGE_EMBEDDING_MODEL
+
+
+def test_the_labelled_variants_request_is_exactly_the_small_models_request(fake_openai) -> None:
+    texts = ["Document: X.\n\nchunk one", "chunk two"]  # the first one carries a label
+    fake_openai.reply = reply([vector(), vector()])
+    OpenAIEmbedder(SecretStr(KEY)).embed_batch(texts)
+    labelled = OpenAIEmbedder(SecretStr(KEY), META_EMBEDDING_MODEL)
+    labelled.embed_batch(texts)
+    plain_request, labelled_request = fake_openai.requests
+    assert (
+        labelled_request
+        == plain_request
+        == {
+            "model": "text-embedding-3-small",
+            "input": texts,
+            "encoding_format": "float",
+        }
+    )
+    assert "dimensions" not in labelled_request
+    assert labelled.model == "text-embedding-3-small+meta-v1"  # what is stored with the vector
+
+
+def test_the_labelled_variant_costs_what_the_small_model_costs() -> None:
+    assert cost_usd(1_000_000, META_EMBEDDING_MODEL) == pytest.approx(0.02)
+    assert cost_usd(11_661_599, META_EMBEDDING_MODEL) == pytest.approx(0.233232, abs=1e-6)

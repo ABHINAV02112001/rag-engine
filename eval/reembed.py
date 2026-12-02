@@ -10,6 +10,11 @@ paid step would embed and cost, and sends and writes nothing. The paid steps are
   refused until the golden pilot is finished;
 * ``--questions --yes``: the 197 question vectors (cap $0.005).
 
+``--variant meta`` runs row 8 instead of row 7: the same machinery, but what is embedded is the
+document's label (eval/labels.py), a blank line and the chunk, and what is stored is the chunk
+alone, under the name text-embedding-3-small+meta-v1. Caps $0.01 for the pilot and $0.26 for the
+whole chunk step, and no question step: its questions are the baseline's stored vectors.
+
 What it does to the data. The chunks already stored for the small model are copied: the same
 document, chunk number, text, token count, pages and section, under the stored name
 ``text-embedding-3-large@1536``, with a vector made by the large model from exactly the stored
@@ -41,15 +46,17 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from eval.datasets import DATASET_FILES, load_datasets
+from eval.labels import embedded_text, label_for
 from eval.run import RESULTS_DIR, plan_question_vectors
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory
-from src.common.models import EMBEDDING_DIMENSIONS, Chunk
+from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.ingestion.cache import EmbeddingCache, embed_with_cache, text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.embedder import (
     LARGE_EMBEDDING_MODEL,
     MAX_TEXTS_PER_REQUEST,
+    META_EMBEDDING_MODEL,
     EmbeddingError,
     EmbeddingResult,
     OpenAIEmbedder,
@@ -66,6 +73,9 @@ PILOT_WORKSPACE = "eval-golden"
 PILOT_CAP_USD = 0.02
 CHUNKS_CAP_USD = 1.60
 QUESTIONS_CAP_USD = 0.005
+# Row 8 (the labelled variant): no question step, so no questions cap.
+META_PILOT_CAP_USD = 0.01
+META_CHUNKS_CAP_USD = 0.26
 NORM_TOLERANCE = 0.01  # a vector's length must be within this of 1
 BILLED_TOLERANCE = 0.01  # billed tokens must be within this share of the stored counts
 PRICE_READ_ON = "2026-12-01"  # when the price in src/ingestion/embedder.py was read
@@ -130,15 +140,73 @@ class MissingChunk:
     token_count: int
     pages: tuple[int, ...]
     section: tuple[str, ...] | None
+    document: str = ""  # the stored name of the document: what a label is made from
 
 
-def missing_chunks(sessions: sessionmaker[Session], workspace: str) -> list[MissingChunk]:
-    """The small model's chunks of a workspace that have no large-model twin yet, in order."""
-    small, large = aliased(Chunk), aliased(Chunk)
+@dataclass(frozen=True)
+class Variant:
+    """What a run embeds and stores: the name of the new rows, what is sent, and the caps."""
+
+    key: str  # "large" (row 7) or "meta" (row 8)
+    name: str  # the stored name of the new rows
+    # (pilot cap, whole chunk step cap, questions cap or None when there is no question step),
+    # read when used so that a cap changed at run time is honoured.
+    caps: Callable[[], tuple[float, float, float | None]]
+    sends_label: bool = False  # True: the document's label goes in front of every chunk
+
+    def text_for(self, chunk: MissingChunk) -> str:
+        """What is embedded for a chunk. The stored text is never this: it is ``chunk.text``."""
+        if not self.sends_label:
+            return chunk.text
+        return embedded_text(label_for(chunk.document), chunk.text)
+
+    @property
+    def command(self) -> str:
+        return "python -m eval.reembed" + ("" if self.key == "large" else f" --variant {self.key}")
+
+
+LARGE_VARIANT = Variant(
+    "large", TARGET_MODEL, lambda: (PILOT_CAP_USD, CHUNKS_CAP_USD, QUESTIONS_CAP_USD)
+)
+META_VARIANT = Variant(
+    "meta",
+    META_EMBEDDING_MODEL,
+    lambda: (META_PILOT_CAP_USD, META_CHUNKS_CAP_USD, None),
+    sends_label=True,
+)
+VARIANTS = {"large": LARGE_VARIANT, "meta": META_VARIANT}
+
+
+def _variant(variant: Variant | None) -> Variant:
+    return variant or LARGE_VARIANT  # row 7's behaviour is the default
+
+
+def embedded_texts(
+    chunks: Sequence[MissingChunk], variant: Variant | None
+) -> tuple[list[str], list[int]]:
+    """The exact text to embed for each chunk, and its token count.
+
+    Row 7 sends the chunk as stored, so its count is the one stored with it. Row 8 sends the label
+    too, so its tokens are counted on the exact text that is sent.
+    """
+    v = _variant(variant)
+    texts = [v.text_for(c) for c in chunks]
+    if not v.sends_label:
+        return texts, [c.token_count for c in chunks]
+    encoder = TiktokenEncoder()
+    return texts, [len(encoder.encode(t)) for t in texts]
+
+
+def missing_chunks(
+    sessions: sessionmaker[Session], workspace: str, variant: Variant | None = None
+) -> list[MissingChunk]:
+    """The small model's chunks of a workspace that have no twin yet under the variant's name."""
+    v = _variant(variant)
+    small, twin_row = aliased(Chunk), aliased(Chunk)
     twin = exists().where(
-        large.document_id == small.document_id,
-        large.chunk_index == small.chunk_index,
-        large.embedding_model == TARGET_MODEL,
+        twin_row.document_id == small.document_id,
+        twin_row.chunk_index == small.chunk_index,
+        twin_row.embedding_model == v.name,
     )
     query = (
         select(
@@ -148,7 +216,9 @@ def missing_chunks(sessions: sessionmaker[Session], workspace: str) -> list[Miss
             small.token_count,
             small.pages,
             small.section,
+            Document.name.label("document_name"),
         )
+        .join(Document, Document.id == small.document_id)
         .where(small.workspace_id == workspace, small.embedding_model == SOURCE_MODEL, ~twin)
         .order_by(small.document_id, small.chunk_index)
     )
@@ -161,6 +231,7 @@ def missing_chunks(sessions: sessionmaker[Session], workspace: str) -> list[Miss
                 r.token_count,
                 tuple(r.pages),
                 None if r.section is None else tuple(r.section),
+                r.document_name,
             )
             for r in session.execute(query)
         ]
@@ -179,48 +250,75 @@ def _count_rows(sessions: sessionmaker[Session], workspace: str, model: str) -> 
 class WorkspacePlan:
     workspace: str
     small_rows: int
-    large_rows: int
-    missing: int  # small chunks without a large twin
+    large_rows: int  # rows under the variant's name (the large model's, or the labelled ones)
+    missing: int  # small chunks without a twin
     reused: int  # of those, how many need no request (their vector is already in the cache)
     tokens_to_send: int
+    model: str = TARGET_MODEL
 
     @property
     def cost_usd(self) -> float:
-        return cost_usd(self.tokens_to_send, TARGET_MODEL)
+        return cost_usd(self.tokens_to_send, self.model)
 
 
 def plan_workspace(
-    sessions: sessionmaker[Session], cache: EmbeddingCache, workspace: str
+    sessions: sessionmaker[Session],
+    cache: EmbeddingCache,
+    workspace: str,
+    variant: Variant | None = None,
 ) -> WorkspacePlan:
     """Count what is stored and what a run would still send. Reads only."""
-    todo = missing_chunks(sessions, workspace)
-    plan = cache.plan(
-        workspace, TARGET_MODEL, [c.text for c in todo], [c.token_count for c in todo]
-    )
+    v = _variant(variant)
+    todo = missing_chunks(sessions, workspace, v)
+    texts, counts = embedded_texts(todo, v)
+    plan = cache.plan(workspace, v.name, texts, counts)
     return WorkspacePlan(
         workspace=workspace,
         small_rows=_count_rows(sessions, workspace, SOURCE_MODEL),
-        large_rows=_count_rows(sessions, workspace, TARGET_MODEL),
+        large_rows=_count_rows(sessions, workspace, v.name),
         missing=len(todo),
         reused=plan.reused_chunks,
-        tokens_to_send=sum(c.token_count for c in todo) - plan.saved_tokens,
+        tokens_to_send=sum(counts) - plan.saved_tokens,
+        model=v.name,
     )
 
 
-def plan_all(sessions: sessionmaker[Session], cache: EmbeddingCache) -> list[WorkspacePlan]:
-    return [plan_workspace(sessions, cache, w) for w in WORKSPACES]
+def plan_all(
+    sessions: sessionmaker[Session], cache: EmbeddingCache, variant: Variant | None = None
+) -> list[WorkspacePlan]:
+    return [plan_workspace(sessions, cache, w, variant) for w in WORKSPACES]
 
 
-def large_tokens(sessions: sessionmaker[Session]) -> int:
-    """Stored tokens of the large rows of the two workspaces: what earlier steps have spent."""
-    with sessions() as session:
-        return int(
-            session.scalar(
-                select(func.coalesce(func.sum(Chunk.token_count), 0)).where(
-                    Chunk.workspace_id.in_(WORKSPACES), Chunk.embedding_model == TARGET_MODEL
+def large_tokens(sessions: sessionmaker[Session], variant: Variant | None = None) -> int:
+    """Tokens of the variant's rows in the two workspaces: what earlier steps have spent.
+
+    For the large model that is the stored token counts. For the labelled variant the label of each
+    document was sent with each of its chunks too, so it is counted on top.
+    """
+    v = _variant(variant)
+    if not v.sends_label:
+        with sessions() as session:
+            return int(
+                session.scalar(
+                    select(func.coalesce(func.sum(Chunk.token_count), 0)).where(
+                        Chunk.workspace_id.in_(WORKSPACES), Chunk.embedding_model == v.name
+                    )
                 )
             )
+    encoder = TiktokenEncoder()
+    with sessions() as session:
+        rows = session.execute(
+            select(Document.name, func.count(), func.sum(Chunk.token_count))
+            .join(Document, Document.id == Chunk.document_id)
+            .where(Chunk.workspace_id.in_(WORKSPACES), Chunk.embedding_model == v.name)
+            .group_by(Document.name)
+        ).all()
+    return int(
+        sum(
+            chunks_stored_tokens + n * len(encoder.encode(embedded_text(label_for(name), "")))
+            for name, n, chunks_stored_tokens in rows
         )
+    )
 
 
 def small_fingerprint(sessions: sessionmaker[Session]) -> tuple[int, str]:
@@ -250,10 +348,11 @@ class WorkspaceResult:
     stopped_because: str | None = None
     failed: bool = False  # stopped by an error, not by a cap
     processed_hashes: set[str] = field(default_factory=set)
+    model: str = TARGET_MODEL
 
     @property
     def cost_usd(self) -> float:
-        return cost_usd(self.billed_tokens, TARGET_MODEL)
+        return cost_usd(self.billed_tokens, self.model)
 
 
 def store_rows(
@@ -261,8 +360,12 @@ def store_rows(
     workspace: str,
     chunks: Sequence[MissingChunk],
     vectors: Sequence[Sequence[float]],
+    model: str | None = None,
 ) -> int:
-    """Insert the large-model twins of these chunks. A twin that exists is left exactly as it is."""
+    """Insert the twins of these chunks, with the chunk text as stored (never a label).
+
+    A twin that exists is left exactly as it is.
+    """
     values = [
         {
             "workspace_id": workspace,
@@ -273,7 +376,7 @@ def store_rows(
             "pages": list(c.pages),
             "section": None if c.section is None else list(c.section),
             "embedding": list(v),
-            "embedding_model": TARGET_MODEL,
+            "embedding_model": model or TARGET_MODEL,
         }
         for c, v in zip(chunks, vectors, strict=True)
     ]
@@ -299,41 +402,47 @@ def reembed_workspace(
     base_tokens: int = 0,
     max_texts: int = MAX_TEXTS_PER_REQUEST,
     progress: Callable[[str], None] | None = None,
+    variant: Variant | None = None,
 ) -> WorkspaceResult:
-    """Embed and store the large twin of every chunk of a workspace that has none yet.
+    """Embed and store the twin of every chunk of a workspace that has none yet.
 
     ``base_tokens`` is what earlier steps already spent: the cap counts it, so a cap on a whole
     step still holds when the work is split over several runs. A request that would pass the cap
     is not sent. Every request is cached and stored before the next one is made.
     """
+    v = _variant(variant)
     say = progress or (lambda message: None)
-    result = WorkspaceResult(workspace)
-    todo = missing_chunks(sessions, workspace)
-    by_document: dict[int, list[MissingChunk]] = {}
-    for chunk in todo:
-        by_document.setdefault(chunk.document_id, []).append(chunk)
+    result = WorkspaceResult(workspace, model=v.name)
+    todo = missing_chunks(sessions, workspace, v)
+    texts, token_counts = embedded_texts(todo, v)
+    by_document: dict[int, list[int]] = {}  # document id -> positions in ``todo``
+    for position, chunk in enumerate(todo):
+        by_document.setdefault(chunk.document_id, []).append(position)
     wasted_at_start = getattr(embedder, "wasted_tokens", 0)
 
     def guard(tokens_in_this_call: int) -> None:
         projected = base_tokens + result.billed_tokens + tokens_in_this_call
-        if cost_usd(projected, TARGET_MODEL) > cap_usd:
+        if cost_usd(projected, v.name) > cap_usd:
             raise CapReached(
                 f"the next request would pass the cost cap of ${cap_usd:.4g} "
                 f"({workspace}: {result.chunks_stored:,} of {len(todo):,} chunks stored so far)"
             )
 
     try:
-        for chunks in by_document.values():
-            for positions in make_batches([c.token_count for c in chunks], max_texts=max_texts):
-                part = [chunks[i] for i in positions]
-                counts = [c.token_count for c in part]
+        for positions_in_document in by_document.values():
+            sizes = [token_counts[i] for i in positions_in_document]
+            for batch in make_batches(sizes, max_texts=max_texts):
+                chosen = [positions_in_document[i] for i in batch]
+                part = [todo[i] for i in chosen]
+                part_texts = [texts[i] for i in chosen]
+                counts = [token_counts[i] for i in chosen]
                 try:
                     got = embed_with_cache(
                         embedder,
                         cache,
                         workspace,
-                        TARGET_MODEL,
-                        [c.text for c in part],
+                        v.name,
+                        part_texts,
                         counts,
                         before_request=guard,
                     )
@@ -343,8 +452,8 @@ def reembed_workspace(
                 result.billed_tokens += got.billed_tokens
                 result.tokens_expected += sum(counts) - got.saved_tokens
                 result.reused_chunks += got.reused_chunks
-                result.processed_hashes.update(text_sha256(c.text) for c in part)
-                result.chunks_stored += store_rows(sessions, workspace, part, got.vectors)
+                result.processed_hashes.update(text_sha256(t) for t in part_texts)
+                result.chunks_stored += store_rows(sessions, workspace, part, got.vectors, v.name)
                 say(f"  {workspace}: {result.chunks_stored:,} of {len(todo):,} chunks stored")
     except CapReached as exc:
         result.stopped_because = str(exc)
@@ -373,20 +482,25 @@ def pilot_checks(
     workspace: str,
     result: WorkspaceResult,
     reported_models: Sequence[str],
+    variant: Variant | None = None,
 ) -> list[Check]:
     """What the pilot must show before anything more is spent."""
+    v = _variant(variant)
+    kind = "labelled" if v.sends_label else "large"
     checks = []
     small = _count_rows(sessions, workspace, SOURCE_MODEL)
-    large = _count_rows(sessions, workspace, TARGET_MODEL)
+    large = _count_rows(sessions, workspace, v.name)
     checks.append(
-        Check("every chunk has a large row", small == large, f"{large:,} large rows for {small:,}")
+        Check(
+            f"every chunk has a {kind} row", small == large, f"{large:,} {kind} rows for {small:,}"
+        )
     )
 
     lengths, bad, wrong_size = [], 0, 0
     with sessions() as session:
         stored = session.execute(
             select(Chunk.embedding).where(
-                Chunk.workspace_id == workspace, Chunk.embedding_model == TARGET_MODEL
+                Chunk.workspace_id == workspace, Chunk.embedding_model == v.name
             )
         )
         for (vector,) in stored:
@@ -407,6 +521,7 @@ def pilot_checks(
         )
     )
 
+    basis = "counted in the texts sent" if v.sends_label else "stored"
     expected = result.tokens_expected
     if expected == 0:
         checks.append(Check("billed tokens", result.billed_tokens == 0, "nothing needed sending"))
@@ -416,12 +531,12 @@ def pilot_checks(
             Check(
                 "billed tokens",
                 gap <= BILLED_TOLERANCE,
-                f"{result.billed_tokens:,} billed, {expected:,} stored: {gap:.2%} apart "
+                f"{result.billed_tokens:,} billed, {expected:,} {basis}: {gap:.2%} apart "
                 f"(limit {BILLED_TOLERANCE:.0%})",
             )
         )
 
-    found = cache.lookup(workspace, TARGET_MODEL, sorted(result.processed_hashes))
+    found = cache.lookup(workspace, v.name, sorted(result.processed_hashes))
     checks.append(
         Check(
             "cache",
@@ -447,21 +562,64 @@ def write_log(out_dir: Path, entry: dict[str, Any]) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def question_plans(cache: EmbeddingCache):
+def question_plans(cache: EmbeddingCache, model: str = TARGET_MODEL):
     questions = load_datasets(list(DATASET_FILES))
-    return questions, plan_question_vectors(questions, cache, TiktokenEncoder(), TARGET_MODEL)
+    return questions, plan_question_vectors(questions, cache, TiktokenEncoder(), model)
+
+
+def document_names(sessions: sessionmaker[Session]) -> list[str]:
+    """The stored names of the documents of the two workspaces."""
+    with sessions() as session:
+        return sorted(
+            session.scalars(
+                select(Document.name).where(Document.workspace_id.in_(WORKSPACES)).distinct()
+            )
+        )
+
+
+def label_problems(sessions: sessionmaker[Session]) -> list[str]:
+    """A message for every stored document that has no label (the labelled variant needs one)."""
+    problems = []
+    for name in document_names(sessions):
+        try:
+            label_for(name)
+        except ValueError as exc:
+            problems.append(f"no label for document {name!r}: {exc}")
+    return problems
+
+
+def print_labels(sessions: sessionmaker[Session]) -> None:
+    """Every document and the label that would go in front of its chunks. Names only."""
+    encoder = TiktokenEncoder()
+    names = document_names(sessions)
+    sizes = []
+    print(f"labels of the {len(names)} documents of the two workspaces:")
+    for name in names:
+        label = label_for(name)
+        sizes.append(len(encoder.encode(embedded_text(label, ""))))
+        print(f"  {name}  {label}")
+    if sizes:
+        print(
+            f"label tokens with the blank line: {min(sizes)} to {max(sizes)} per document, "
+            f"{sum(sizes) / len(sizes):.1f} on average"
+        )
 
 
 def print_plan(
-    sessions: sessionmaker[Session], cache: EmbeddingCache, heading: str
+    sessions: sessionmaker[Session],
+    cache: EmbeddingCache,
+    heading: str,
+    variant: Variant | None = None,
 ) -> list[WorkspacePlan]:
-    spec = embedding_model(TARGET_MODEL)
+    v = _variant(variant)
+    pilot_cap, chunks_cap, questions_cap = v.caps()
+    spec = embedding_model(v.name)
     print(f"{heading}: nothing is sent, nothing is written")
     print(
         f"model: {spec.name} (OpenAI model {spec.api_name}, dimensions {spec.dimensions}), "
         f"${spec.price_per_million} per million tokens (read {PRICE_READ_ON})"
     )
-    plans = plan_all(sessions, cache)
+    plans = plan_all(sessions, cache, v)
     print(
         f"{'workspace':<20}{'small rows':>11}{'large rows':>11}{'to embed':>10}"
         f"{'no request':>11}{'tokens to send':>16}{'est. cost':>12}"
@@ -472,30 +630,41 @@ def print_plan(
             f"{p.reused:>11,}{p.tokens_to_send:>16,}{money(p.cost_usd):>12}"
         )
     total_tokens = sum(p.tokens_to_send for p in plans)
-    total_cost = cost_usd(total_tokens, TARGET_MODEL)
+    total_cost = cost_usd(total_tokens, v.name)
     print(f"{'total':<20}{'':>33}{total_tokens:>16,}{money(total_cost):>12}")
-    print(
-        f"caps: pilot ${PILOT_CAP_USD:.2f}, chunks ${CHUNKS_CAP_USD:.2f}, "
-        f"questions ${QUESTIONS_CAP_USD:.3f}"
-    )
+    caps = f"caps: pilot ${pilot_cap:.2f}, chunks ${chunks_cap:.2f}"
+    if questions_cap is not None:
+        caps += f", questions ${questions_cap:.3f}"
+    print(caps)
     pilot = next(p for p in plans if p.workspace == PILOT_WORKSPACE)
-    pilot_fits = pilot.cost_usd <= PILOT_CAP_USD
-    spent_before = cost_usd(large_tokens(sessions), TARGET_MODEL)
-    chunks_fit = spent_before + total_cost <= CHUNKS_CAP_USD
+    pilot_fits = pilot.cost_usd <= pilot_cap
+    spent_before = cost_usd(large_tokens(sessions, v), v.name)
+    chunks_fit = spent_before + total_cost <= chunks_cap
     print(
         f"pilot ({PILOT_WORKSPACE} only): {money(pilot.cost_usd)}, "
         f"{'fits' if pilot_fits else 'DOES NOT FIT'} its cap; "
         f"chunks (whole step): {money(spent_before + total_cost)} with {money(spent_before)} "
         f"already stored, {'fits' if chunks_fit else 'DOES NOT FIT'} its cap"
     )
+    if v.sends_label:
+        print_labels(sessions)
+        questions = load_datasets(list(DATASET_FILES))
+        _, qplans = question_plans(cache, EMBEDDING_MODEL)
+        stored = len(questions) - sum(p.missing for p in qplans)
+        print(
+            f"questions: {stored} of {len(questions)} small-model question vectors are stored; the "
+            "labelled run reuses them and sends nothing for questions"
+        )
+        return plans
+    assert questions_cap is not None
     questions, qplans = question_plans(cache)
     missing = sum(p.missing for p in qplans)
     tokens = sum(p.missing_tokens for p in qplans)
     q_cost = cost_usd(tokens, TARGET_MODEL)
     print(
         f"questions: {missing} of {len(questions)} vectors are not stored yet: {tokens:,} tokens, "
-        f"{money(q_cost)} (cap ${QUESTIONS_CAP_USD:.3f}, "
-        f"{'fits' if q_cost <= QUESTIONS_CAP_USD else 'DOES NOT FIT'})"
+        f"{money(q_cost)} (cap ${questions_cap:.3f}, "
+        f"{'fits' if q_cost <= questions_cap else 'DOES NOT FIT'})"
     )
     with sessions() as session:
         all_chunks, all_tokens = session.execute(
@@ -520,38 +689,51 @@ def build_parser() -> argparse.ArgumentParser:
     step.add_argument("--pilot", action="store_true", help="embed the golden workspace, then stop")
     step.add_argument("--chunks", action="store_true", help="embed the rest of the chunks")
     step.add_argument("--questions", action="store_true", help="embed the 197 question vectors")
+    parser.add_argument(
+        "--variant",
+        choices=list(VARIANTS),
+        default="large",
+        help="large: row 7, the large model (the default); meta: row 8, the small model with the "
+        "document's label in front of each chunk",
+    )
     parser.add_argument("--yes", action="store_true", help="confirm that a paid step may spend")
     parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR, help="where the log goes")
     return parser
 
 
-def _embedder() -> CheckedEmbedder | None:
+def _embedder(variant: Variant | None = None) -> CheckedEmbedder | None:
     settings = get_settings()
     if settings.openai_api_key is None:
         print("OPENAI_API_KEY is not set in .env")
         return None
-    return CheckedEmbedder(OpenAIEmbedder(settings.openai_api_key, TARGET_MODEL))
+    return CheckedEmbedder(OpenAIEmbedder(settings.openai_api_key, _variant(variant).name))
 
 
 def run_chunk_step(
-    args: argparse.Namespace, sessions: sessionmaker[Session], cache: EmbeddingCache
+    args: argparse.Namespace,
+    sessions: sessionmaker[Session],
+    cache: EmbeddingCache,
+    variant: Variant | None = None,
 ) -> int:
+    v = _variant(variant)
+    kind = "labelled" if v.sends_label else "large"
     step = "pilot" if args.pilot else "chunks"
     workspaces = (PILOT_WORKSPACE,) if args.pilot else WORKSPACES
     if step == "chunks":
-        left = len(missing_chunks(sessions, PILOT_WORKSPACE))
+        left = len(missing_chunks(sessions, PILOT_WORKSPACE, v))
         if left:
             print(
                 f"the pilot is not finished: {PILOT_WORKSPACE} still has {left:,} chunks without "
-                "a large vector. Run python -m eval.reembed --pilot --yes first, and look at it."
+                f"a {kind} vector. Run {v.command} --pilot --yes first, and look at it."
             )
             return 2
-    embedder = _embedder()
+    embedder = _embedder(v)
     if embedder is None:
         return 2
-    cap = PILOT_CAP_USD if step == "pilot" else CHUNKS_CAP_USD
+    pilot_cap, chunks_cap, _ = v.caps()
+    cap = pilot_cap if step == "pilot" else chunks_cap
     small_before = small_fingerprint(sessions)
-    spent_tokens = large_tokens(sessions) if step == "chunks" else 0
+    spent_tokens = large_tokens(sessions, v) if step == "chunks" else 0
     results: list[WorkspaceResult] = []
     checks: list[Check] = []
     for workspace in workspaces:
@@ -563,11 +745,12 @@ def run_chunk_step(
             cap_usd=cap,
             base_tokens=spent_tokens,
             progress=print,
+            variant=v,
         )
         results.append(result)
         spent_tokens += result.billed_tokens
         if step == "pilot":
-            checks = pilot_checks(sessions, cache, workspace, result, embedder.reported_models)
+            checks = pilot_checks(sessions, cache, workspace, result, embedder.reported_models, v)
         if result.stopped_because:
             break
 
@@ -578,7 +761,7 @@ def run_chunk_step(
     print(
         f"{step}: {sum(r.chunks_stored for r in results):,} chunks stored, "
         f"{billed:,} tokens billed, "
-        f"{money(cost_usd(billed, TARGET_MODEL))} (cap ${cap:.2f})"
+        f"{money(cost_usd(billed, v.name))} (cap ${cap:.2f})"
     )
     print(f"model name the API reported: {', '.join(embedder.reported_models) or 'not reported'}")
     print(
@@ -587,7 +770,7 @@ def run_chunk_step(
     )
     for c in checks:
         print(f"  {'PASS' if c.ok else 'FAIL'}  {c.name}: {c.detail}")
-    plans = plan_all(sessions, cache)
+    plans = plan_all(sessions, cache, v)
     large_total = sum(p.large_rows for p in plans)
     small_total = sum(p.small_rows for p in plans)
     if step == "chunks":
@@ -598,11 +781,12 @@ def run_chunk_step(
         {
             "date": datetime.now(UTC).isoformat(timespec="seconds"),
             "step": step,
-            "embedding_model": TARGET_MODEL,
+            "variant": v.key,
+            "embedding_model": v.name,
             "workspaces": [r.workspace for r in results],
             "chunks_stored": sum(r.chunks_stored for r in results),
             "billed_tokens": billed,
-            "cost_usd": round(cost_usd(billed, TARGET_MODEL), 9),
+            "cost_usd": round(cost_usd(billed, v.name), 9),
             "cap_usd": cap,
             "reported_models": embedder.reported_models,
             "stopped_because": stopped.stopped_because if stopped else None,
@@ -622,7 +806,7 @@ def run_chunk_step(
         print(
             "PILOT DONE: stop here and look at the checks above. "
             + (
-                "Next, if you approve: python -m eval.reembed --chunks --yes"
+                f"Next, if you approve: {v.command} --chunks --yes"
                 if ok
                 else "A check FAILED: do not go on."
             )
@@ -690,21 +874,35 @@ def run_questions_step(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    v = VARIANTS[args.variant]
+    if args.questions and v.caps()[2] is None:
+        parser.error(
+            f"the {v.key} variant has no question step: its questions are the baseline's stored "
+            "small-model vectors"
+        )
     sessions = make_session_factory(make_engine())
     cache = EmbeddingCache(sessions)
+    if v.sends_label:  # every document needs a label before anything is planned or sent
+        problems = label_problems(sessions)
+        if problems:
+            for problem in problems:
+                print(problem)
+            print("nothing was sent and nothing was written")
+            return 2
     paid = args.pilot or args.chunks or args.questions
     if not paid:
-        print_plan(sessions, cache, "RE-EMBEDDING DRY RUN")
-        print("next, if you approve: python -m eval.reembed --pilot --yes")
+        print_plan(sessions, cache, "RE-EMBEDDING DRY RUN", v)
+        print(f"next, if you approve: {v.command} --pilot --yes")
         return 0
     if not args.yes:
-        print_plan(sessions, cache, "RE-EMBEDDING PLAN")
+        print_plan(sessions, cache, "RE-EMBEDDING PLAN", v)
         print("nothing was sent and nothing was written; add --yes to run this step")
         return 2
     if args.questions:
         return run_questions_step(args, sessions, cache)
-    return run_chunk_step(args, sessions, cache)
+    return run_chunk_step(args, sessions, cache, v)
 
 
 if __name__ == "__main__":

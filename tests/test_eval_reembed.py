@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 
 import eval.reembed as reembed
 from eval.datasets import EvalQuestion
+from eval.labels import embedded_text, label_for
 from eval.reembed import (
     CHUNKS_CAP_USD,
     PILOT_CAP_USD,
@@ -28,7 +29,13 @@ from src.common.config import Settings
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.ingestion.cache import EmbeddingCache, text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, EmbeddingError, EmbeddingResult
+from src.ingestion.embedder import (
+    LARGE_EMBEDDING_MODEL,
+    META_EMBEDDING_MODEL,
+    EmbeddingError,
+    EmbeddingResult,
+    cost_usd,
+)
 from tests.test_ingestion_chunking import WordEncoder
 from tests.test_retrieval_vector import unit
 
@@ -85,7 +92,16 @@ class FakeLarge:
 
     model = TARGET_MODEL
 
-    def __init__(self, *, scale: float = 1.0, bill: float = 1.0, fail_on_request=None) -> None:
+    def __init__(
+        self,
+        *,
+        scale: float = 1.0,
+        bill: float = 1.0,
+        fail_on_request=None,
+        model: str | None = None,
+    ) -> None:
+        if model is not None:
+            self.model = model
         self.scale, self.bill, self.fail_on_request = scale, bill, fail_on_request
         self.requests: list[list[str]] = []
         self.reported_models: list[str] = []
@@ -640,3 +656,288 @@ def test_inserting_a_twin_that_already_exists_leaves_the_existing_row_exactly_as
     stored = reembed.store_rows(tool.sessions, "eval-golden", [offered], [unit(3)])
     assert stored == 0  # nothing was inserted
     assert rows(tool.engine, TARGET_MODEL, "eval-golden") == before  # and nothing was changed
+
+
+# --- row 8: the labelled variant (`--variant meta`) --------------------------------------------
+#
+# The same machinery, but what is embedded is the document's label, a blank line and the chunk, and
+# what is stored is the chunk alone, under the name text-embedding-3-small+meta-v1.
+
+META_NAME = META_EMBEDDING_MODEL
+GOLDEN_DOCS = {"nist-ai-rmf-1-0": 3, "lost-in-the-middle": 2}  # 5 chunks
+FINANCE_DOCS = {"3M_2018_10K": 4, "AMCOR_2023Q2_10Q": 5}  # 9 chunks
+
+
+@pytest.fixture
+def meta(monkeypatch, engine, session, tmp_path):
+    """The command wired to the throwaway database, with documents that have real names."""
+    add_corpus(session, "eval-golden", GOLDEN_DOCS)
+    add_corpus(session, "eval-financebench", FINANCE_DOCS)
+    add_corpus(session, "bakeoff-x", {"b1": 2})  # not an evaluation workspace
+    fake = FakeLarge(model=META_NAME)
+    built: list[str] = []
+
+    def make_embedder(key, model):
+        built.append(model)
+        return fake
+
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    monkeypatch.setattr(reembed, "make_engine", lambda: engine)
+    monkeypatch.setattr(reembed, "get_settings", lambda: settings)
+    monkeypatch.setattr(reembed, "OpenAIEmbedder", make_embedder)
+    monkeypatch.setattr(reembed, "TiktokenEncoder", WordEncoder)
+    return SimpleNamespace(
+        fake=fake,
+        built=built,
+        out=tmp_path,
+        engine=engine,
+        monkeypatch=monkeypatch,
+        sessions=sessionmaker(engine, expire_on_commit=False),
+    )
+
+
+def meta_args(meta, *extra: str) -> list[str]:
+    return args(meta, "--variant", "meta", *extra)
+
+
+def label_words(document: str) -> int:
+    return len(label_for(document).split())
+
+
+def chunks_of(engine, workspace: str, model: str = EMBEDDING_MODEL) -> list[tuple]:
+    """(document name, chunk index, text, token count, pages, section) of a workspace's rows."""
+    with engine.connect() as connection:
+        return [
+            tuple(r)
+            for r in connection.execute(
+                text(
+                    "SELECT d.name, c.chunk_index, c.text, c.token_count, c.pages, c.section "
+                    "FROM chunks c JOIN documents d ON d.id = c.document_id "
+                    "WHERE c.workspace_id = :w AND c.embedding_model = :m "
+                    "ORDER BY d.name, c.chunk_index"
+                ),
+                {"w": workspace, "m": model},
+            )
+        ]
+
+
+def expected_texts(engine, workspace: str) -> list[str]:
+    return sorted(
+        embedded_text(label_for(doc), body) for doc, _, body, *_ in chunks_of(engine, workspace)
+    )
+
+
+def test_the_labelled_variants_settings_are_the_ones_fixed_before_any_run() -> None:
+    assert META_NAME == "text-embedding-3-small+meta-v1"
+    assert (reembed.META_PILOT_CAP_USD, reembed.META_CHUNKS_CAP_USD) == (0.01, 0.26)
+    assert reembed.META_VARIANT.name == META_NAME and reembed.META_VARIANT.sends_label
+    assert reembed.LARGE_VARIANT.name == TARGET_MODEL and not reembed.LARGE_VARIANT.sends_label
+    assert set(reembed.VARIANTS) == {"large", "meta"}
+    assert reembed.build_parser().parse_args([]).variant == "large"  # row 7's behaviour is default
+    with pytest.raises(SystemExit):
+        reembed.build_parser().parse_args(["--variant", "other"])
+
+
+def test_meta_the_dry_run_shows_every_label_and_sends_nothing(meta, capsys) -> None:
+    before = (rows(meta.engine, EMBEDDING_MODEL), count(meta.engine, "SELECT count(*) FROM chunks"))
+    assert main(meta_args(meta)) == 0
+    out = capsys.readouterr().out
+    assert meta.built == [] and meta.fake.requests == []
+    assert (
+        rows(meta.engine, EMBEDDING_MODEL),
+        count(meta.engine, "SELECT count(*) FROM chunks"),
+    ) == before
+    assert count(meta.engine, "SELECT count(*) FROM embedding_cache") == 0
+    for document in [*GOLDEN_DOCS, *FINANCE_DOCS]:
+        assert f"{document}  {label_for(document)}" in out  # every document and its label
+    assert out.count("Document: ") == 4  # and no label for the workspace that is not evaluated
+    assert "text-embedding-3-small+meta-v1" in out and "$0.02 per million" in out
+    assert "pilot $0.01" in out and "chunks $0.26" in out and "questions" in out
+    assert "-w0" not in out and "Item 7" not in out  # no chunk text
+
+
+def test_meta_the_plan_counts_the_label_in_the_tokens_to_send(meta) -> None:
+    plans = {
+        p.workspace: p
+        for p in plan_all(meta.sessions, EmbeddingCache(meta.sessions), reembed.META_VARIANT)
+    }
+    golden = 3 * (WORDS + label_words("nist-ai-rmf-1-0")) + 2 * (
+        WORDS + label_words("lost-in-the-middle")
+    )
+    finance = 4 * (WORDS + label_words("3M_2018_10K")) + 5 * (
+        WORDS + label_words("AMCOR_2023Q2_10Q")
+    )
+    assert plans["eval-golden"].tokens_to_send == golden
+    assert plans["eval-financebench"].tokens_to_send == finance
+    assert plans["eval-golden"].cost_usd == pytest.approx(golden * 0.02 / 1e6)
+    assert (plans["eval-golden"].missing, plans["eval-financebench"].missing) == (5, 9)
+
+
+def test_meta_the_pilot_sends_label_blank_line_chunk_and_stores_the_chunk_alone(
+    meta, capsys
+) -> None:
+    small_before = rows(meta.engine, EMBEDDING_MODEL)
+    assert main(meta_args(meta, "--pilot", "--yes")) == 0
+    out = capsys.readouterr().out
+    assert meta.built == [META_NAME]  # the embedder is for the labelled name
+
+    sent = sorted(meta.fake.sent_texts)
+    assert sent == expected_texts(meta.engine, "eval-golden")  # label, a blank line, the chunk
+    assert all("\n\n" in t and t.startswith("Document: ") for t in sent)
+
+    small = chunks_of(meta.engine, "eval-golden", EMBEDDING_MODEL)
+    stored = chunks_of(meta.engine, "eval-golden", META_NAME)
+    assert len(stored) == len(small) == 5
+    assert stored == small  # the stored text, token count, pages and section are the original's
+    assert not any(t.startswith("Document: ") for _, _, t, *_ in stored)  # no label stored
+    assert chunks_of(meta.engine, "eval-financebench", META_NAME) == []  # the pilot is golden only
+    assert rows(meta.engine, META_NAME, "bakeoff-x") == []
+    assert rows(meta.engine, EMBEDDING_MODEL) == small_before  # the small rows are untouched
+
+    cache = EmbeddingCache(meta.sessions)
+    found = cache.lookup("eval-golden", META_NAME, [text_sha256(t) for t in sent])
+    assert len(found) == 5  # the vectors are cached under the hash of the text that was sent
+    plain = [text_sha256(body) for _, _, body, *_ in small]
+    assert cache.lookup("eval-golden", META_NAME, plain) == {}
+    assert "PILOT DONE" in out and "--variant meta --chunks --yes" in out
+    assert out.count("PASS") >= 4 and "FAIL" not in out
+
+
+def test_meta_the_stored_token_count_is_the_chunks_and_the_label_is_billed_on_top(meta) -> None:
+    assert main(meta_args(meta, "--pilot", "--yes")) == 0
+    (entry,) = log_entries(meta)
+    golden_label_tokens = 3 * label_words("nist-ai-rmf-1-0") + 2 * label_words("lost-in-the-middle")
+    assert entry["billed_tokens"] == 5 * WORDS + golden_label_tokens
+    assert entry["variant"] == "meta" and entry["embedding_model"] == META_NAME
+    assert entry["workspaces"] == ["eval-golden"] and entry["cap_usd"] == 0.01
+    assert all(c["ok"] for c in entry["checks"])
+
+
+def test_meta_a_pilot_that_bills_only_the_chunk_and_not_the_label_fails_its_check(
+    meta, capsys
+) -> None:
+    meta.fake.bill = 0.5  # about the share of the text that is not label
+    assert main(meta_args(meta, "--pilot", "--yes")) == 2
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "billed tokens" in out and "PILOT DONE" in out
+
+
+def test_meta_a_pilot_cap_stops_it_before_a_request_that_would_pass_it(meta, capsys) -> None:
+    meta.monkeypatch.setattr(reembed, "META_PILOT_CAP_USD", 20 * 0.02 / 1e6)  # room for 20 tokens
+    assert main(meta_args(meta, "--pilot", "--yes")) == 2
+    assert "cost cap" in capsys.readouterr().out
+    assert meta.fake.requests == [] and rows(meta.engine, META_NAME) == []
+
+
+def test_meta_the_chunk_cap_counts_what_earlier_steps_already_spent(meta) -> None:
+    per_chunk = WORDS + label_words("3M_2018_10K")
+    cap = cost_usd(40 + 2 * per_chunk, META_NAME)  # earlier spend 40 tokens, room for one request
+    result = reembed_workspace(
+        "eval-financebench",
+        sessions=meta.sessions,
+        embedder=meta.fake,
+        cache=EmbeddingCache(meta.sessions),
+        cap_usd=cap,
+        base_tokens=40,
+        max_texts=2,
+        variant=reembed.META_VARIANT,
+    )
+    assert result.chunks_stored == 2 and result.billed_tokens == 2 * per_chunk
+    assert result.stopped_because and "cost cap" in result.stopped_because
+
+
+def test_meta_earlier_spend_is_the_stored_chunks_plus_their_labels(meta) -> None:
+    assert reembed.large_tokens(meta.sessions, reembed.META_VARIANT) == 0
+    assert main(meta_args(meta, "--pilot", "--yes")) == 0
+    expected = (
+        5 * WORDS + 3 * label_words("nist-ai-rmf-1-0") + 2 * label_words("lost-in-the-middle")
+    )
+    assert reembed.large_tokens(meta.sessions, reembed.META_VARIANT) == expected
+    assert reembed.large_tokens(meta.sessions) == 0  # the large model has no rows here
+
+
+def test_meta_the_chunks_step_is_refused_until_the_golden_pilot_is_done(meta, capsys) -> None:
+    assert main(meta_args(meta, "--chunks", "--yes")) == 2
+    out = capsys.readouterr().out
+    assert "the pilot is not finished" in out and "eval-golden" in out
+    assert "--variant meta --pilot --yes" in out
+    assert meta.built == [] and rows(meta.engine, META_NAME) == []
+
+
+def test_meta_the_chunks_step_finishes_the_job_with_each_documents_own_label(meta, capsys) -> None:
+    main(meta_args(meta, "--pilot", "--yes"))
+    pilot_sent = len(meta.fake.sent_texts)
+    small_before = rows(meta.engine, EMBEDDING_MODEL)
+    assert main(meta_args(meta, "--chunks", "--yes")) == 0
+    out = capsys.readouterr().out
+    later = sorted(meta.fake.sent_texts[pilot_sent:])
+    assert later == expected_texts(meta.engine, "eval-financebench")
+    assert any(t.startswith(label_for("3M_2018_10K") + "\n\n") for t in later)
+    assert any(t.startswith(label_for("AMCOR_2023Q2_10Q") + "\n\n") for t in later)
+    assert rows(meta.engine, EMBEDDING_MODEL) == small_before
+    assert "large rows now: 14 of 14 chunks" in out and "small-model rows unchanged: yes" in out
+    assert chunks_of(meta.engine, "eval-financebench", META_NAME) == chunks_of(
+        meta.engine, "eval-financebench", EMBEDDING_MODEL
+    )
+
+
+def test_meta_running_it_again_sends_nothing(meta) -> None:
+    main(meta_args(meta, "--pilot", "--yes"))
+    main(meta_args(meta, "--chunks", "--yes"))
+    sent, stored = len(meta.fake.requests), rows(meta.engine, META_NAME)
+    assert main(meta_args(meta, "--chunks", "--yes")) == 0
+    assert len(meta.fake.requests) == sent and rows(meta.engine, META_NAME) == stored
+
+
+def test_meta_there_is_no_question_step(meta) -> None:
+    with pytest.raises(SystemExit):
+        main(meta_args(meta, "--questions", "--yes"))
+    assert meta.built == [] and meta.fake.requests == []
+
+
+@pytest.mark.parametrize("step", [[], ["--pilot", "--yes"], ["--chunks", "--yes"]])
+def test_meta_a_document_without_a_label_stops_everything_before_anything_is_sent(
+    meta, session, capsys, step
+) -> None:
+    add_corpus(session, "eval-financebench", {"report_final_v2": 1})
+    assert main(meta_args(meta, *step)) == 2
+    out = capsys.readouterr().out
+    assert "report_final_v2" in out and "no label" in out
+    assert meta.built == [] and meta.fake.requests == []
+    assert rows(meta.engine, META_NAME) == []
+
+
+def test_meta_a_document_without_a_label_does_not_matter_to_the_large_variant(
+    tool, session, capsys
+) -> None:
+    add_corpus(session, "eval-financebench", {"report_final_v2": 1})  # no rule fits this name
+    assert main(args(tool)) == 0  # row 7's variant never looks at labels
+    assert "no label" not in capsys.readouterr().out
+
+
+def test_meta_both_variants_can_sit_beside_each_other_and_neither_disturbs_the_other(
+    meta,
+) -> None:
+    sessions, cache = meta.sessions, EmbeddingCache(meta.sessions)
+    large = reembed_workspace(
+        "eval-golden", sessions=sessions, embedder=FakeLarge(), cache=cache, cap_usd=1.0
+    )
+    assert large.chunks_stored == 5  # row 7's rows, made as before
+    large_rows = rows(meta.engine, TARGET_MODEL)
+    assert main(meta_args(meta, "--pilot", "--yes")) == 0
+    assert rows(meta.engine, TARGET_MODEL) == large_rows  # row 7's rows: byte for byte the same
+    assert len(rows(meta.engine, META_NAME, "eval-golden")) == 5
+    assert reembed.missing_chunks(sessions, "eval-golden") == []  # nothing left for row 7
+    assert reembed.missing_chunks(sessions, "eval-golden", reembed.META_VARIANT) == []
+    assert len(reembed.missing_chunks(sessions, "eval-financebench")) == 9  # row 7 still has all
+    assert len(reembed.missing_chunks(sessions, "eval-financebench", reembed.META_VARIANT)) == 9
+
+
+def test_meta_the_label_is_part_of_the_cache_key_so_a_label_change_is_paid_for_again(meta) -> None:
+    main(meta_args(meta, "--pilot", "--yes"))
+    sent = len(meta.fake.sent_texts)
+    meta.monkeypatch.setattr(reembed, "label_for", lambda name: label_for(name) + " X")
+    with meta.engine.begin() as connection:  # as if the twins did not exist yet
+        connection.execute(text("DELETE FROM chunks WHERE embedding_model = :m"), {"m": META_NAME})
+    assert main(meta_args(meta, "--pilot", "--yes")) == 0
+    assert len(meta.fake.sent_texts) - sent == 5  # a different text: nothing was found in the cache

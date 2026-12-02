@@ -33,14 +33,32 @@ class EmbeddingModel:
     api_name: str  # sent to OpenAI as ``model``
     dimensions: int | None  # sent as ``dimensions``; None means the setting is not sent at all
     price_per_million: float  # dollars per million tokens
+    # The stored name of the model that embeds the QUESTIONS searched against these vectors.
+    # None means the model itself. The labelled variant (row 8) changes only what is put in
+    # front of a chunk, so its questions are embedded with the plain small model.
+    question_model: str | None = None
+
+    @property
+    def questions_with(self) -> str:
+        return self.question_model or self.name
 
 
 # Prices are from OpenAI's pricing page (small 2026-11-27, large 2026-12-01). The large model is
 # asked for 1,536 numbers, which is the width of the vector column, and its stored name says so.
 SMALL = EmbeddingModel(EMBEDDING_MODEL, "text-embedding-3-small", None, 0.02)
 LARGE = EmbeddingModel("text-embedding-3-large@1536", "text-embedding-3-large", 1536, 0.13)
-EMBEDDING_MODELS: dict[str, EmbeddingModel] = {m.name: m for m in (SMALL, LARGE)}
+# Row 8: the same model and the same request as the small model, but the vectors are of a chunk
+# with its document's label in front (eval/labels.py), so they are stored under their own name.
+META = EmbeddingModel(
+    f"{EMBEDDING_MODEL}+meta-v1",
+    "text-embedding-3-small",
+    None,
+    0.02,
+    question_model=EMBEDDING_MODEL,
+)
+EMBEDDING_MODELS: dict[str, EmbeddingModel] = {m.name: m for m in (SMALL, LARGE, META)}
 LARGE_EMBEDDING_MODEL = LARGE.name
+META_EMBEDDING_MODEL = META.name
 EMBEDDING_PRICE_PER_MILLION = SMALL.price_per_million  # of the default model
 
 
