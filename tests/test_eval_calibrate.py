@@ -584,3 +584,124 @@ def test_import_marks_and_report_from_the_command_line(tmp_path, capsys):
 def test_judged_answer_group_names():
     a = JudgedAnswer("q", "golden", "A.", (1,), judge_correct=False, judge_supported=True)
     assert a.group == "wrong_supported"
+
+
+# --- the demo page ---------------------------------------------------------------------------
+
+
+def code_block(page: str) -> str:
+    """The page's own code: everything after the data block."""
+    return page.split('<script id="page-data"', 1)[1].split("</script>", 1)[1]
+
+
+def test_the_demo_uses_the_same_page_code_with_a_demo_banner(tmp_path):
+    calibrate.write_demo(tmp_path)
+    demo = (tmp_path / calibrate.DEMO_PAGE_NAME).read_text(encoding="utf-8")
+    real = build_page([PageItem("q-1", "Q?", "R.", "A.", ("P1",))], sample_key="k")
+    assert code_block(demo) == code_block(real)
+    assert demo.count("DEMO") >= 2 and "DEMO" not in real  # in the title and the banner
+    assert real.count('class="demo"') == 0
+    data = calibrate.read_page_data(demo)
+    assert data["marksFormat"] == calibrate.DEMO_MARKS_FORMAT
+    assert data["key"].startswith("demo-")  # its own place in the browser's storage
+    assert [x["id"] for x in data["items"]] == [f"demo-{n}" for n in range(1, 6)]
+    for item in data["items"]:
+        assert item["question"].startswith("(Demo) ")
+        assert len(item["passages"]) == 5
+        assert all(p.startswith("(Demo) ") for p in item["passages"])
+
+
+def test_the_demo_page_holds_no_verdicts_and_its_verdicts_file_covers_every_group(tmp_path):
+    calibrate.write_demo(tmp_path)
+    page = (tmp_path / calibrate.DEMO_PAGE_NAME).read_text(encoding="utf-8")
+    for text in [*GROUPS, "judge_correct", "judge_supported", "faithful"]:
+        assert text not in page
+    verdicts = json.loads((tmp_path / calibrate.DEMO_VERDICTS_NAME).read_text(encoding="utf-8"))
+    assert {v["group"] for v in verdicts["items"]} == set(GROUPS)
+    sample = json.loads((tmp_path / calibrate.DEMO_SAMPLE_NAME).read_text(encoding="utf-8"))
+    assert sample["question_ids"] == [v["id"] for v in verdicts["items"]]
+
+
+def demo_marks(sample: list[str]) -> dict:
+    return {
+        "format": calibrate.DEMO_MARKS_FORMAT,
+        "marks": [{"id": i, "correct": True, "supported": True, "reason": "demo"} for i in sample],
+    }
+
+
+def test_the_demo_runs_end_to_end_without_touching_the_real_labels(tmp_path, capsys):
+    real_before = calibrate.LABELS_FILE.read_bytes() if calibrate.LABELS_FILE.exists() else None
+    assert calibrate.main(["demo", "--out-dir", str(tmp_path)]) == 0
+    sample_path = tmp_path / calibrate.DEMO_SAMPLE_NAME
+    sample = json.loads(sample_path.read_text(encoding="utf-8"))["question_ids"]
+    marks_path = tmp_path / "judge_marks_v0.json"  # the name the page downloads
+    marks_path.write_text(json.dumps(demo_marks(sample)), encoding="utf-8")
+    labels_path = tmp_path / calibrate.DEMO_LABELS_NAME
+
+    args = ["import-marks", str(marks_path), "--demo", "--sample", str(sample_path)]
+    assert calibrate.main([*args, "--out", str(labels_path)]) == 0
+    assert (
+        calibrate.main(
+            [
+                "report",
+                "--demo",
+                "--labels",
+                str(labels_path),
+                "--verdicts",
+                str(tmp_path / calibrate.DEMO_VERDICTS_NAME),
+                "--out",
+                str(tmp_path / "r.json"),
+            ]
+        )
+        == 0
+    )
+    printed = capsys.readouterr().out
+    assert "no pass mark (demo)" in printed and "Demo: no pass or fail." in printed
+    assert "PASS" not in printed and "FAIL" not in printed
+    assert json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))["passed"] is None
+    after = calibrate.LABELS_FILE.read_bytes() if calibrate.LABELS_FILE.exists() else None
+    assert after == real_before
+
+
+def test_demo_labels_are_never_written_to_the_real_labels_file(tmp_path):
+    real_before = calibrate.LABELS_FILE.read_bytes() if calibrate.LABELS_FILE.exists() else None
+    calibrate.write_demo(tmp_path)
+    sample_path = tmp_path / calibrate.DEMO_SAMPLE_NAME
+    sample = json.loads(sample_path.read_text(encoding="utf-8"))["question_ids"]
+    marks_path = tmp_path / "marks.json"
+    marks_path.write_text(json.dumps(demo_marks(sample)), encoding="utf-8")
+    args = ["import-marks", str(marks_path), "--demo", "--sample", str(sample_path), "--out"]
+    # The real path itself, and any file with its name.
+    assert calibrate.main([*args, str(calibrate.LABELS_FILE)]) == 1
+    copy = tmp_path / calibrate.LABELS_FILE.name
+    assert calibrate.main([*args, str(copy)]) == 1
+    assert not copy.exists()
+    after = calibrate.LABELS_FILE.read_bytes() if calibrate.LABELS_FILE.exists() else None
+    assert after == real_before
+
+
+def test_demo_and_real_marks_are_never_taken_for_each_other():
+    demo_sample = [f"demo-{n}" for n in range(1, 6)]
+    real_sample = [f"q-{n:03d}" for n in range(1, 51)]
+    with pytest.raises(ValueError, match="labelling page"):
+        parse_marks(demo_marks(demo_sample) | {"format": calibrate.DEMO_MARKS_FORMAT}, real_sample)
+    with pytest.raises(ValueError, match="demo page"):
+        parse_marks(marks_file(real_sample) | {}, demo_sample, demo=True)
+    with pytest.raises(ValueError, match="does not match --demo"):
+        parse_marks(demo_marks(demo_sample), demo_sample)  # demo ids without --demo
+    with pytest.raises(ValueError, match="does not match --demo"):
+        parse_marks(marks_file(real_sample), real_sample, demo=True)
+
+
+def test_the_report_refuses_demo_labels_without_demo(tmp_path):
+    calibrate.write_demo(tmp_path)
+    verdicts = json.loads((tmp_path / calibrate.DEMO_VERDICTS_NAME).read_text(encoding="utf-8"))
+    labels = labels_document(
+        [
+            {"id": v["id"], "correct": True, "supported": True, "reason": ""}
+            for v in verdicts["items"]
+        ]
+    )
+    assert report(labels, verdicts, demo=True)["passed"] is None
+    with pytest.raises(ValueError):
+        report(labels, verdicts)  # 5 answers, not the 50

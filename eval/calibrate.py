@@ -8,6 +8,10 @@ calibration", before any label was made. This file carries them out in three com
                  (ignored by git)
   import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
   report         compare the labels with the judge's verdicts and apply the pass marks
+  demo           write a demo page from made-up answers, to try the page before the real one
+
+import-marks and report take --demo to work on the demo files instead. Demo marks have their own
+format and "demo-" ids, and the demo can never write eval/judge_labels_v0.json.
 
 Safety and privacy:
   * The page shows the question, the reference answer, the model's answer and the 5 passages. It
@@ -47,6 +51,11 @@ PAGE_NAME = "labelling_page.html"
 SAMPLE_NAME = "sample.json"
 VERDICTS_NAME = "judge_verdicts.json"
 REPORT_NAME = "report.json"
+DEMO_PAGE_NAME = "demo_page.html"
+DEMO_SAMPLE_NAME = "demo_sample.json"
+DEMO_VERDICTS_NAME = "demo_verdicts.json"
+DEMO_LABELS_NAME = "demo_labels.json"
+DEMO_REPORT_NAME = "demo_report.json"
 DATASETS = ["golden", "financebench"]
 WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}  # as in eval/run.py
 
@@ -64,6 +73,8 @@ PASS_SUPPORTED = 40  # of 50 (0.80)
 
 LABELS_VERSION = "v0"
 MARKS_FORMAT = "judge-calibration-marks-v0"
+DEMO_MARKS_FORMAT = "judge-calibration-marks-demo"
+DEMO_PREFIX = "demo-"
 # A reason is one word: lower-case letters, digits and hyphens, at most 24 characters, or empty.
 REASON_PATTERN = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,23})?")
 
@@ -93,6 +104,14 @@ GUIDE_EXAMPLES = [
     "Table lookup. The answer gives the right figure, but no passage shows that figure. "
     "Supported: no, even though the answer is correct.",
 ]
+
+
+PAGE_TITLE = "Labelling: judge calibration"
+DEMO_TITLE = "DEMO - Labelling: judge calibration"
+DEMO_BANNER = (
+    '<p class="demo">DEMO: 5 made-up answers about an invented company, for trying the page. '
+    "Nothing here comes from the evaluation, and these marks are not used.</p>\n"
+)
 
 
 def group_of(correct: bool, supported: bool) -> str:
@@ -179,6 +198,85 @@ class PageItem:
     passages: tuple[str, ...]
 
 
+_FILLER = (
+    "(Demo) Harbourline Ferries is an invented ferry operator used only in this demo page.",
+    "(Demo) The company's head office is in the invented town of Saltmere.",
+    "(Demo) Crossings were delayed by fog on 14 days during the year.",
+    "(Demo) The board met eight times during the year.",
+)
+
+
+def _demo_item(n: int, question: str, reference: str, answer: str, key_passage: str) -> PageItem:
+    return PageItem(
+        id=f"{DEMO_PREFIX}{n}",
+        question=f"(Demo) {question}",
+        reference=reference,
+        answer=answer,
+        passages=(f"(Demo) {key_passage}", *_FILLER),
+    )
+
+
+# Made-up answers with made-up verdicts (correct, supported): every group appears at least once.
+# All invented: the company, the numbers and the passages come from no document.
+DEMO_ITEMS: list[tuple[PageItem, bool, bool]] = [
+    (
+        _demo_item(
+            1,
+            "What was Harbourline Ferries' total revenue in fiscal 2031?",
+            "$412 million.",
+            "Revenue was $0.412 billion in fiscal 2031.",
+            "Total revenue for fiscal 2031 was $412 million, up from $389 million.",
+        ),
+        True,
+        True,
+    ),
+    (
+        _demo_item(
+            2,
+            "How many vessels did Harbourline operate at the end of 2031?",
+            "38 vessels.",
+            "It operated 38 vessels and carried 2.1 million passengers.",
+            "At year end the fleet counted 38 vessels.",
+        ),
+        True,
+        False,
+    ),
+    (
+        _demo_item(
+            3,
+            "What were Harbourline's operating margin and net debt at the end of 2031?",
+            "An operating margin of 11.2% and net debt of $96 million.",
+            "The operating margin was 11.2%.",
+            "The operating margin for 2031 was 11.2%.",
+        ),
+        False,
+        True,
+    ),
+    (
+        _demo_item(
+            4,
+            "Which port did Harbourline add to its routes in 2031?",
+            "Port Ellery.",
+            "Harbourline added Cape Morrow in 2031.",
+            "In 2031 the company added Port Ellery to its routes.",
+        ),
+        False,
+        False,
+    ),
+    (
+        _demo_item(
+            5,
+            "What dividend per share did Harbourline declare for 2031?",
+            "$0.48 per share.",
+            "A dividend of $0.48 per share.",
+            "The board approved a new ticketing system for 2032.",
+        ),
+        True,
+        False,
+    ),
+]
+
+
 # Chunk id -> (workspace, text), read without writing. Takes the ids and each id's workspace.
 FetchTexts = Callable[[Sequence[int], Mapping[int, str]], Mapping[int, tuple[str, str]]]
 
@@ -208,11 +306,15 @@ def _safe_json(data: Any) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def build_page(items: Sequence[PageItem], sample_key: str) -> str:
-    """One self-contained HTML page that works offline. Marks are kept in the browser."""
+def build_page(items: Sequence[PageItem], sample_key: str, *, demo: bool = False) -> str:
+    """One self-contained HTML page that works offline. Marks are kept in the browser.
+
+    The demo page uses the same template and code, with a DEMO banner, its own marks format and
+    its own place in the browser's storage, so demo marks never mix with real ones.
+    """
     data = {
-        "key": sample_key,
-        "marksFormat": MARKS_FORMAT,
+        "key": (DEMO_PREFIX + sample_key) if demo else sample_key,
+        "marksFormat": DEMO_MARKS_FORMAT if demo else MARKS_FORMAT,
         "items": [
             {
                 "id": item.id,
@@ -227,7 +329,9 @@ def build_page(items: Sequence[PageItem], sample_key: str) -> str:
     guide = "\n".join(f"<p>{html.escape(p, quote=False)}</p>" for p in GUIDE_PARAGRAPHS)
     examples = "\n".join(f"<li>{html.escape(e, quote=False)}</li>" for e in GUIDE_EXAMPLES)
     return (
-        PAGE_TEMPLATE.replace("{{GUIDE}}", guide)
+        PAGE_TEMPLATE.replace("{{TITLE}}", DEMO_TITLE if demo else PAGE_TITLE)
+        .replace("{{BANNER}}", DEMO_BANNER if demo else "")
+        .replace("{{GUIDE}}", guide)
         .replace("{{EXAMPLES}}", examples)
         .replace("{{DATA}}", _safe_json(data))
     )
@@ -347,13 +451,51 @@ def prepare(
     return {"judged": len(answers), "drawn": len(sample), "passages": len(workspaces)}
 
 
+# --- the demo page ------------------------------------------------------------------------------
+
+
+def write_demo(out_dir: Path) -> None:
+    """Write the demo page, its sample list and its made-up verdicts. Reads nothing real."""
+    sample = [item.id for item, _, _ in DEMO_ITEMS]
+    sample_key = hashlib.sha256("\n".join(sample).encode("utf-8")).hexdigest()[:16]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        out_dir / DEMO_SAMPLE_NAME,
+        {"demo": True, "sample_key": sample_key, "question_ids": sample},
+    )
+    _write_json(
+        out_dir / DEMO_VERDICTS_NAME,
+        {
+            "demo": True,
+            "items": [
+                {
+                    "id": item.id,
+                    "group": group_of(correct, supported),
+                    "judge_correct": correct,
+                    "judge_supported": supported,
+                }
+                for item, correct, supported in DEMO_ITEMS
+            ],
+        },
+    )
+    page = build_page([item for item, _, _ in DEMO_ITEMS], sample_key, demo=True)
+    (out_dir / DEMO_PAGE_NAME).write_text(page, encoding="utf-8")
+
+
 # --- the marks and the labels file -------------------------------------------------------------
 
 
-def parse_marks(raw: Any, sample: Sequence[str]) -> list[dict[str, Any]]:
-    """Check a marks file downloaded from the page. Returns the marks in page order."""
-    if not isinstance(raw, dict) or raw.get("format") != MARKS_FORMAT:
-        raise ValueError("this is not a marks file downloaded from the labelling page")
+def parse_marks(raw: Any, sample: Sequence[str], *, demo: bool = False) -> list[dict[str, Any]]:
+    """Check a marks file downloaded from the page. Returns the marks in page order.
+
+    Real marks and demo marks have different formats and ids, so neither is taken for the other.
+    """
+    if not all(qid.startswith(DEMO_PREFIX) == demo for qid in sample):
+        raise ValueError("the sample file does not match --demo")
+    expected = DEMO_MARKS_FORMAT if demo else MARKS_FORMAT
+    if not isinstance(raw, dict) or raw.get("format") != expected:
+        page = "demo page" if demo else "labelling page"
+        raise ValueError(f"this is not a marks file downloaded from the {page}")
     marks = raw.get("marks")
     if not isinstance(marks, list):
         raise ValueError("the marks file has no list of marks")
@@ -439,7 +581,7 @@ def measure_agreement(
     judge: Mapping[str, bool],
     groups: Mapping[str, str],
     *,
-    pass_mark: int,
+    pass_mark: int | None,
 ) -> dict[str, Any]:
     if set(human) != set(judge) or set(human) != set(groups):
         raise ValueError("the labels and the verdicts must cover the same questions")
@@ -463,44 +605,54 @@ def measure_agreement(
         "human_yes_judge_no": sum(1 for i in ids if human[i] and not judge[i]),
         "human_no_judge_yes": sum(1 for i in ids if not human[i] and judge[i]),
         "pass_mark": pass_mark,
-        "passed": k >= pass_mark,
+        "passed": None if pass_mark is None else k >= pass_mark,
     }
 
 
-def report(labels: Mapping[str, Any], verdicts: Mapping[str, Any]) -> dict[str, Any]:
+def report(
+    labels: Mapping[str, Any], verdicts: Mapping[str, Any], *, demo: bool = False
+) -> dict[str, Any]:
+    """Agreement on both measures. The demo has 5 answers, so no pass mark is applied to it."""
     human = {x["id"]: x for x in labels["labels"]}
     judge = {x["id"]: x for x in verdicts["items"]}
-    if len(human) != SAMPLE_SIZE or set(human) != set(judge):
-        raise ValueError(f"the labels and the verdicts must cover the same {SAMPLE_SIZE} questions")
+    size = len(DEMO_ITEMS) if demo else SAMPLE_SIZE
+    if len(human) != size or set(human) != set(judge):
+        raise ValueError(f"the labels and the verdicts must cover the same {size} questions")
+    if not all(i.startswith(DEMO_PREFIX) == demo for i in human):
+        raise ValueError("the labels do not match --demo")
     groups = {i: judge[i]["group"] for i in judge}
     correctness = measure_agreement(
         {i: human[i]["correct"] for i in human},
         {i: judge[i]["judge_correct"] for i in judge},
         groups,
-        pass_mark=PASS_CORRECT,
+        pass_mark=None if demo else PASS_CORRECT,
     )
     faithfulness = measure_agreement(
         {i: human[i]["supported"] for i in human},
         {i: judge[i]["judge_supported"] for i in judge},
         groups,
-        pass_mark=PASS_SUPPORTED,
+        pass_mark=None if demo else PASS_SUPPORTED,
     )
     return {
+        "demo": demo,
         "seed": SEED,
         "resamples": BOOTSTRAP_RESAMPLES,
         "correctness": correctness,
         "faithfulness": faithfulness,
-        "passed": correctness["passed"] and faithfulness["passed"],
+        "passed": None if demo else correctness["passed"] and faithfulness["passed"],
     }
 
 
 def _print_measure(name: str, m: Mapping[str, Any]) -> None:
     kappa = "undefined" if m["kappa"] is None else f"{m['kappa']:.3f}"
     low, high = m["interval"]
-    verdict = "PASS" if m["passed"] else "FAIL"
+    if m["pass_mark"] is None:
+        verdict = "no pass mark (demo)"
+    else:
+        verdict = f"pass mark {m['pass_mark']}: " + ("PASS" if m["passed"] else "FAIL")
     print(
-        f"{name}: agree on {m['agree']} of {m['n']} ({m['rate']:.3f}), pass mark {m['pass_mark']}: "
-        f"{verdict}. kappa {kappa}; 95% interval {low:.3f} to {high:.3f}"
+        f"{name}: agree on {m['agree']} of {m['n']} ({m['rate']:.3f}), {verdict}. "
+        f"kappa {kappa}; 95% interval {low:.3f} to {high:.3f}"
     )
     for group, g in m["by_group"].items():
         print(f"  {group}: {g['agree']} of {g['n']}")
@@ -522,14 +674,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     m = sub.add_parser("import-marks", help="check downloaded marks and write the labels file")
     m.add_argument("marks", type=Path)
-    m.add_argument("--sample", type=Path, default=CALIBRATION_DIR / SAMPLE_NAME)
-    m.add_argument("--out", type=Path, default=LABELS_FILE)
+    m.add_argument("--demo", action="store_true", help="demo marks: write demo_labels.json")
+    m.add_argument("--sample", type=Path, help="default: the sample (or demo sample) file")
+    m.add_argument("--out", type=Path, help="default: eval/judge_labels_v0.json (demo: results)")
 
     r = sub.add_parser("report", help="compare the labels with the judge's verdicts")
-    r.add_argument("--labels", type=Path, default=LABELS_FILE)
-    r.add_argument("--verdicts", type=Path, default=CALIBRATION_DIR / VERDICTS_NAME)
-    r.add_argument("--out", type=Path, default=CALIBRATION_DIR / REPORT_NAME)
+    r.add_argument("--demo", action="store_true", help="report on the demo files")
+    r.add_argument("--labels", type=Path)
+    r.add_argument("--verdicts", type=Path)
+    r.add_argument("--out", type=Path)
+
+    d = sub.add_parser("demo", help="write the demo page from made-up answers (reads nothing)")
+    d.add_argument("--out-dir", type=Path, default=CALIBRATION_DIR)
     return parser
+
+
+def _is_real_labels_path(path: Path) -> bool:
+    """True for the committed labels file, or any file with its name."""
+    return path.name == LABELS_FILE.name or path.resolve() == LABELS_FILE.resolve()
 
 
 def _read_json(path: Path) -> Any:
@@ -559,20 +721,45 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Wrote {PAGE_NAME}, {SAMPLE_NAME} and {VERDICTS_NAME} to {args.out_dir}")
         elif args.command == "import-marks":
-            if args.out.exists():
-                print(f"{args.out} already exists; it is not overwritten.", file=sys.stderr)
+            if args.demo:
+                sample_path = args.sample or CALIBRATION_DIR / DEMO_SAMPLE_NAME
+                out = args.out or CALIBRATION_DIR / DEMO_LABELS_NAME
+                if _is_real_labels_path(out):
+                    print("Demo labels are never written to the real labels file.", file=sys.stderr)
+                    return 1
+            else:
+                sample_path = args.sample or CALIBRATION_DIR / SAMPLE_NAME
+                out = args.out or LABELS_FILE
+            if out.exists():
+                print(f"{out} already exists; it is not overwritten.", file=sys.stderr)
                 return 1
-            sample = _read_json(args.sample)["question_ids"]
-            marks = parse_marks(_read_json(args.marks), sample)
-            _write_json(args.out, labels_document(marks))
-            print(f"Wrote {len(marks)} labels to {args.out}")
-        else:
-            result = report(_read_json(args.labels), _read_json(args.verdicts))
+            sample = _read_json(sample_path)["question_ids"]
+            marks = parse_marks(_read_json(args.marks), sample, demo=args.demo)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(out, labels_document(marks))
+            print(f"Wrote {len(marks)} labels to {out}")
+        elif args.command == "report":
+            if args.demo:
+                labels = args.labels or CALIBRATION_DIR / DEMO_LABELS_NAME
+                verdicts = args.verdicts or CALIBRATION_DIR / DEMO_VERDICTS_NAME
+                out = args.out or CALIBRATION_DIR / DEMO_REPORT_NAME
+            else:
+                labels = args.labels or LABELS_FILE
+                verdicts = args.verdicts or CALIBRATION_DIR / VERDICTS_NAME
+                out = args.out or CALIBRATION_DIR / REPORT_NAME
+            result = report(_read_json(labels), _read_json(verdicts), demo=args.demo)
             _print_measure("Correctness", result["correctness"])
             _print_measure("Faithfulness", result["faithfulness"])
-            print("Calibration:", "PASS" if result["passed"] else "FAIL")
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            _write_json(args.out, result)
+            if args.demo:
+                print("Demo: no pass or fail.")
+            else:
+                print("Calibration:", "PASS" if result["passed"] else "FAIL")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(out, result)
+        else:
+            write_demo(args.out_dir)
+            names = f"{DEMO_PAGE_NAME}, {DEMO_SAMPLE_NAME} and {DEMO_VERDICTS_NAME}"
+            print(f"Wrote {names} to {args.out_dir}")
     except (ValueError, KeyError, OSError) as exc:
         print(f"Stopped: {exc}", file=sys.stderr)
         return 1
@@ -586,7 +773,7 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy"
   content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
-<title>Labelling: judge calibration</title>
+<title>{{TITLE}}</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 980px; margin: 0 auto; padding: 16px;
          color: #1c1c1c; background: #fafafa; }
@@ -609,10 +796,12 @@ PAGE_TEMPLATE = """<!DOCTYPE html>
   button[aria-pressed="true"] { background: #1c1c1c; color: #fff; border-color: #1c1c1c; }
   input { font: inherit; padding: 5px 8px; width: 14em; }
   .muted { color: #555; }
+  .demo { background: #fde68a; border: 2px solid #b45309; border-radius: 6px; padding: 10px 14px;
+          font-weight: 700; margin: 0 0 12px; }
 </style>
 </head>
 <body>
-<h1>Labelling: judge calibration</h1>
+{{BANNER}}<h1>{{TITLE}}</h1>
 <details open>
 <summary>How to mark</summary>
 {{GUIDE}}
