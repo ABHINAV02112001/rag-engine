@@ -5,7 +5,8 @@ thing that differs between rows is the change named in the first column. The exc
 rows 2, 3 and 4 were tested on a smaller set and then dropped (see "Rows 2 and 3" and "Row 4"
 below), and row 5 was scored on retrieval only, with no answer model and no judge, on all 197
 questions (see "Result of row 5"). Row 6 was dropped on speed and memory from a timing run on 10
-questions, and its recall was not measured (see "Result of row 6").
+questions, and its recall was not measured (see "Result of row 6"). Row 7 was scored on
+retrieval only, on all 197 questions, and dropped (see "Result of row 7").
 
 ## Summary
 
@@ -17,6 +18,7 @@ questions, and its recall was not measured (see "Result of row 6").
 | 4. Parent/child chunks | Search small pieces of each page, read the whole page. **No gain, dropped**: pilot on 15 documents and 81 questions, not the 197 (design, rule and result below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 5. Hybrid search | Vector list plus keyword list, merged by reciprocal rank fusion. **Worse, dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions, so the answer columns are n/a; compared with the vector-only retrieval baseline, which has recall@5 0.503 and MRR 0.332 (rule and result in "Result of row 5") | 0.365 | 0.274 | n/a | n/a | n/a | n/a | 6.19 s (median search only; baseline 0.16 s) | $0 |
 | 6. Reranker | BGE base cross-encoder reorders the top 30 vector candidates, top 5 kept. **Dropped on speed and memory**, from a timing run on 10 questions: median added latency 33.7 s against the 1.0 s limit, peak memory 2,355 MB against the 2,000 MB limit. **Recall and MRR were not measured** (see "Result of row 6") | not measured | not measured | n/a | n/a | n/a | n/a | +33.7 s (median, reranking step only) | $0 |
+| 7. Embedding model | `text-embedding-3-large` shortened to 1536 numbers instead of `text-embedding-3-small`, same chunks. **Dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions; recall@5 rose by 0.019 (95% interval -0.040 to +0.077) and two golden questions were lost, so all three conditions of the keep rule fail (rule and result in "Result of row 7") | 0.521 | 0.369 | n/a | n/a | n/a | n/a | 0.084 s (mean search only; baseline 0.143 s) | $0.0000043 to embed a question; $1.48 once for the chunks |
 
 How to read the columns:
 
@@ -692,6 +694,82 @@ How these settings are carried out, written before any row 7 run:
 - **Costs that are reported but not part of the rule.** The embedding cost per question, the cost
   of re-embedding every stored document with the large model if the change is kept, and the extra
   storage. The rule gates on recall only.
+
+### Result of row 7: embedding model, dropped
+
+Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T01:21), on commit `905865c`
+with a clean working tree, with the settings fixed above and none changed. The baseline is the
+vector-only retrieval baseline above (`20261201T194232Z_golden+financebench_naive-retrieval-only.json`).
+The large model's score file is
+`eval/results/20261202T012155Z_golden+financebench_naive-text-embedding-3-large-1536-retrieval-only.json`
+(local, git-ignored). Every question vector was already stored, so the scoring sent nothing to
+OpenAI and cost $0.
+
+How the vectors were made, and what was checked:
+
+| Step | What | Tokens billed | Cost |
+| --- | --- | --- | --- |
+| Pilot | 113 golden chunks, then a stop for approval | 89,340 | $0.011614 |
+| Chunks | 14,156 FinanceBench chunks, 660 seconds | 11,294,185 | $1.468244 |
+| Questions | the 197 question vectors | 6,464 | $0.000840 |
+
+Each step billed exactly the token counts stored with the chunks and questions. The API reported
+the model name `text-embedding-3-large`. All 14,269 chunk vectors and the 197 question vectors have
+1,536 finite numbers, with lengths between 0.9993 and 1.0007. Every large row is identical to its
+small-model twin in text, pages, section and token count (checked across all 84 FinanceBench
+filings and the 3 golden documents). The small model's rows were identical before and after every
+step, compared by a hash of each row.
+
+recall@5 and MRR, the small model (the baseline) to the large model:
+
+| | recall@5 | MRR |
+| --- | --- | --- |
+| All 197 (189 answerable) | 0.503 to **0.521** | 0.332 to **0.369** |
+| golden (39 answerable) | 1.000 to 0.949 | 0.753 to 0.818 |
+| financebench (150) | 0.373 to 0.410 | 0.222 to 0.252 |
+| multi_section (38) | 0.237 to 0.329 | 0.198 to 0.267 |
+
+The other question types did not move in recall@5 (single_fact 0.508, table_lookup 1.000,
+definition 1.000). Question by question, recall@5 was higher with the large model on 23 questions
+(all FinanceBench), lower on 17 (2 golden and 15 FinanceBench) and the same on 149. Reciprocal rank
+was higher on 42 and lower on 39. The two golden questions that were lost are `nist-01` and
+`nist-10`, both from `nist-ai-rmf-1-0`, and both went from 1.00 to 0.00.
+
+**The keep rule applied, as written above** (paired bootstrap over the 189 answerable questions,
+10,000 resamples, seed 20261201; the reranker condition does not apply):
+
+| Condition | Result | |
+| --- | --- | --- |
+| recall@5 rises by at least 0.030 | +0.0185 (0.5026 to 0.5212) | fails |
+| the 95% interval of the gain lies entirely above 0 | -0.040 to +0.077, which includes 0 | fails |
+| golden recall@5 falls by at most one question | it fell by two (`nist-01` and `nist-10`) | fails |
+
+**Verdict: dropped. The small model stays.** All three conditions fail. No answer or judge run was
+made, because the rule stops a change at the retrieval step.
+
+**An observation that does not change the verdict.** For the multi-section questions recall@5 rose
+from 0.237 to 0.329 (38 questions). The rule gates on recall over all 189 answerable questions,
+and 38 questions cannot carry that on their own, so this is recorded as something seen, not as a
+reason to keep the change. It was not tested further.
+
+**Speed, not part of the rule.** A search took 0.084 s per question on average with the large model
+against 0.143 s with the small one.
+
+**Cost, not part of the rule.** The large model's chunk vectors cost $1.48 ($0.012 for the pilot
+and $1.468 for the rest) and its question vectors $0.0008. Embedding one question costs about
+$0.0000043 with it (32.8 tokens on average), against about $0.0000007 with the small model.
+Embedding every stored document with it would cost about $2.00 against $0.31 with the small model.
+
+**What stays in the database.** The large model's vectors are kept in the evaluation database but
+are not used: 14,269 chunk rows beside the small model's, and 14,466 entries in the embedding cache.
+Every search filters by embedding model, so none of them can be found by a search with the small
+model, and the checks that count stored chunks count each model's rows separately.
+
+**What this result does and does not show.** It covers one setting: the large model shortened to
+1536 numbers, which is what fits the vector column. It does not test the large model at its full
+width, other chunk sizes with it, or it combined with another change. The golden set has 39
+answerable questions, so one question moves its recall by 0.026, and both lost questions come from
+one document.
 
 ### Row 8: contextual enrichment
 
