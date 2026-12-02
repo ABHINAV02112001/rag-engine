@@ -1178,6 +1178,7 @@ supported, 11 wrong and unsupported (by the judge's verdict).
   of the four row 1 groups.
 - 10 of the 50 are labelled again about a week later, still blind, to check the labeller's own
   consistency.
+- How the 10 are chosen: 10 of the 50, drawn with seed 20261201, shown in a separate page in a new shuffled order, about a week after the first labelling, still without the judge's verdicts; consistency is the agreement between the labeller's first and second marks.
 - Cost $0: the judge's verdicts are saved.
 
 ### Judge fix (only if the calibration fails)
