@@ -1110,8 +1110,218 @@ the same information would have to come from the text of the document. The resul
 about labels built that way. The golden set has 39 answerable questions, so one question moves its
 recall by 0.026, and the two lost questions come from two different documents.
 
-### Row 9: contextual enrichment, part two: model-written notes (not started)
+### Row 9: contextual enrichment, part two: model-written notes (not run)
 
 A short note per chunk, written from the neighbouring pages (not the whole document). It gets
 its own fixed settings and cost cap in this file before any run. It comes only after the result of
 row 8, and needs its own settings and approval.
+
+## Answers, verifier and agent loop (rows 10 onward): decision rules and fixed settings, written before any run
+
+Everything in this section was committed before any judge calibration and before any run of rows
+10 onward. A row that departs from it says so and why. Row 9 was not run: it is an option that was
+not taken, and it is left open.
+
+### The row to beat
+
+Row 1, the paid run, on the 189 answerable questions:
+
+| Judge's verdict | Questions | Share of 189 |
+| --- | --- | --- |
+| Correct and supported | 64 | 0.339 |
+| Correct but unsupported | 28 | 0.148 |
+| Wrong but supported | 13 | 0.069 |
+| Wrong and unsupported | 14 | 0.074 |
+| "I don't know" | 70 | 0.370 |
+
+So 42 answers (0.222) were given without support. All 8 unanswerable questions were refused.
+Golden "correct" is 37 of 39 (0.949). Mean latency 1.41 s per question.
+
+### Common settings
+
+- **Pairing.** Each row is paired by question id with the current best kept row: row 1, or row 10
+  or row 11 once kept. Each row tests one change.
+- **Bootstrap.** Paired bootstrap over the questions of the rule (per-question value of the new arm
+  minus the old), 10,000 resamples with replacement, seed 20261201; the 95% interval is the 2.5th
+  to 97.5th percentile of the mean difference.
+- **Questions.** The 189 answerable questions, unless a rule says otherwise.
+- **Scoring.** Each question scores 0 or 1 from the judge, as calibrated below.
+- **Measures.**
+  - **CS** (correct and supported): the judge says the answer is correct and every claim is
+    supported. Row 1: 0.339.
+  - **U** (unsupported answer): an answer was given, not "I don't know", and the judge finds it
+    unsupported. Row 1: 0.222.
+
+### Must stay unchanged from row 1
+
+- The same 197 questions and answer keys.
+- The same 87 documents with the same stored chunks: 800-token chunks with 100 tokens of overlap
+  from `pypdf`, embedded with `text-embedding-3-small`.
+- Vector search only: top 5 by exact cosine distance, filtered by workspace and embedding model;
+  5 passages given to the answer model.
+- The answer model `gpt-6.1-terra`, reasoning effort `none`, at most 600 output tokens.
+- The judge `gpt-6-luna` with correctness prompt `v1` and faithfulness prompt `f1`, unless the
+  judge fix below changes it.
+- No wrapping of retrieved text as untrusted data (that is Phase 5).
+- No tracing.
+- Every row's score file records its commit, with a clean working tree.
+
+### Judge calibration (a pass-or-fail gate, not a row)
+
+50 of row 1's 119 judged answers are labelled by hand, without seeing the judge's verdicts. The 50
+are drawn with seed 20261201: 14 correct and supported, 14 correct but unsupported, 11 wrong but
+supported, 11 wrong and unsupported (by the judge's verdict).
+
+- **Pass** if the hand labels and the judge agree on at least 43 of the 50 pairs for correctness
+  (0.85) and at least 40 of the 50 for faithfulness (0.80).
+- Also reported: Cohen's kappa, the bootstrap interval of the agreement, and the agreement in each
+  of the four row 1 groups.
+- 10 of the 50 are labelled again about a week later, still blind, to check the labeller's own
+  consistency.
+- Cost $0: the judge's verdicts are saved.
+
+### Judge fix (only if the calibration fails)
+
+- One judge fix is chosen using 30 of the 50 labels and tested once on the other 20.
+- **Pass** if it agrees on at least 17 of the 20 held-out pairs on both correctness and
+  faithfulness.
+- One attempt only. A second failure stops the work for a decision.
+- If it passes, row 1 is judged again with the fixed judge, so the baseline and every later row
+  use the same judge.
+- Cost: about $0.08 with a cheaper prompt on `gpt-6-luna`, about $1.50 with `gpt-6.2-sol`. Cap
+  $2.00.
+- Stop points: after the held-out test, and again after row 1 is judged again.
+
+### The baseline as a graph (a check, not a row)
+
+The row 1 pipeline is run as a graph of steps, with every new step off and the prompts byte for
+byte the same, so all 197 answers come from the answer cache. This shows that the graph itself
+changes nothing.
+
+- Cost $0, cap $0.01.
+- A dry run first shows that nothing would be paid for. Stop if any answer would be.
+
+### Row 10: answers with citations (fixed settings)
+
+Answer prompt `v2` returns structured output in which every claim cites a chunk id and a page.
+This row exists to make row 11 possible, so its rule asks for no harm, not for a gain.
+
+**Kept only if all of these hold:**
+
+1. CS falls by at most 0.020, and the lower end of its 95% interval is above -0.050;
+2. golden "correct" falls by at most one question (0.026);
+3. at least 7 of the 8 unanswerable questions are still refused;
+4. at most 2 of the 197 answers fail to parse (a failure counts as wrong and is never left out);
+5. at least 95% of citations point to one of the 5 passages shown.
+
+If row 10 is dropped, the work stops for a decision.
+
+- Cost: about $1.09 (197 x $0.00495, plus about $0.11 for the judge). Golden pilot about $0.24.
+- The full run takes the golden pilot's answers from the answer cache and pays only for the other
+  questions. The expected costs assume this reuse.
+- Caps: pilot $0.35, full run $1.50, counted separately, so the row's cap is $1.85.
+- Stop points: after the pilot and after the full run.
+
+### Row 11: verifier (fixed settings)
+
+Three layers, cheapest first:
+
+- (a) checks with no model: the cited chunk is among the 5 shown, quoted text appears in it, and
+  numbers match exactly;
+- (b) no local NLI model (for memory and speed, as with the reranker in row 6);
+- (c) one batched check per answer by `gpt-5-nano`, a different model from the scoring judge
+  `gpt-6-luna`.
+
+At most two retries. After that, unsupported claims are dropped or the system says "I don't know".
+
+**Kept only if all of these hold:**
+
+1. U falls by at least 0.050, which means at least 10 of the 42 answers (10 of 189 is 0.053; 9 is
+   0.048 and fails), and the 95% interval of the change lies entirely below 0;
+2. CS falls by at most 0.020;
+3. golden "correct" falls by at most one question;
+4. at least 7 of the 8 unanswerable questions are still refused;
+5. mean cost per question is at most $0.010, and mean latency is at most 5.0 s.
+
+Faithfulness and "wrongly abstains" are reported with and without the verifier.
+
+- The checking model is first calibrated on the same 50 hand labels (about $0.0125), for "every
+  claim supported". It passes if it agrees with the labels on at least 40 of the 50 (0.80). If it
+  fails, row 11 stops for a decision. At most one substitute model, different from the scoring
+  judge, is tested on the same 50 labels with the same pass mark; cap $0.10.
+- Cost about $0.61 expected. Cap $1.50.
+- Stop points: after the pilot and after the full run.
+
+### Row 12: agent loop (fixed settings)
+
+A rule-based router decides whether a question is simple (no rewriting) or complex (rewritten, or
+split into 2 or 3 sub-questions). The answer model still gets exactly 5 passages, merged by taking
+each sub-question's results in turn.
+
+**Gate A, retrieval only,** with the keep rule of rows 5 onward unchanged:
+
+1. recall@5 of the 5 passages given to the answer model rises by at least 0.030;
+2. the 95% interval lies entirely above 0;
+3. golden recall falls by at most one question.
+
+Cost about $0.02, cap $0.05. If gate A fails, there is no paid run.
+
+**Gate B, paid, only if gate A passes:**
+
+1. CS rises by at least 0.030 (about 6 questions), and the 95% interval lies entirely above 0;
+2. golden "correct" falls by at most one question;
+3. at least 7 of the 8 unanswerable questions are still refused;
+4. mean cost per question at most $0.012, and mean latency at most 6.0 s.
+
+Cost about $1.10 to $1.20. Cap $1.50.
+
+**A free control.** Plain vector search with the top 10 and the top 15 passages, so these notes can
+say whether any gain comes from seeing more passages rather than from the loop.
+
+**Reported alongside, as observations only (they decide nothing):**
+
+- a right page in the top 5 for 70 or more of the 150 FinanceBench questions (row 1: 61);
+- on the 38 multi-section questions, recall 0.33 or more and "correct" 0.25 or more (row 1: 0.237
+  and 0.158).
+
+### Extra unanswerable questions (a separate set)
+
+About 30 extra unanswerable questions, written by hand, as a separate set reported apart from the
+197. They are run after row 10 and before row 11.
+
+- **The set.** About 30 questions about the 87 documents whose answer is not in them: a missing
+  fact, a wrong year, a wrong company, or a false premise, each with a one-line reason. The set is
+  committed before any run and never edited after. Before any paid run, a free, read-only search
+  checks each question; a question whose top 5 passages contain an answer is replaced at that
+  point, and the replacement is recorded.
+- **What is measured.** R, the share refused. A question counts as refused only if the answer is
+  exactly "I don't know"; a partial answer counts as answered, and no judge is needed. R is
+  reported with a 95% interval (bootstrap, 10,000 resamples, seed 20261201).
+- **The arms.** The row 1 pipeline with answer prompt `v1`, and row 10 if it is kept. Every later
+  row is also run on this set.
+- **The rule.** This step keeps or drops nothing; it is a guard. A later row (11 or 12) that
+  refuses at least 3 fewer of these questions than the current kept row, paired by question, stops
+  for a decision; it is not dropped automatically. Results are always reported apart from the 197.
+- **Cost.** About 30 x $0.005 per arm, about $0.30 for two arms. Cap $0.50.
+- **Stop points.** After the set is committed, after the search check, and after the paid run.
+
+### Diagnostic, not a row
+
+Refusing when the retrieval score is low, scored for free from the saved retrieval scores.
+
+### Costs
+
+Expected about $2.9 without the judge fix and about $4.4 with it. The caps add up to $7.51, counting the $0.10 for a possible substitute checking model.
+
+### Risks and limits
+
+- **There is no held-out question set.** Prompts are written before any scoring and never revised
+  after it. A revision is a new row.
+- **Only 8 unanswerable questions,** too few to measure refusing.
+- **Answers are not exactly repeatable.** The answer cache makes reruns reproduce saved answers;
+  row 1's drift was checked on 20 questions.
+- **Structured output may fail to parse.** Failures are counted, never dropped.
+- **Retries multiply cost.** The caps and the limit of two retries bound it.
+- **The labels are one person's.** The 10 pairs labelled again check that person's consistency.
+- **Retrieved text is untrusted,** and now also reaches the checking model. The defence is Phase 5.
+- **Latency will rise** from 1.41 s.
