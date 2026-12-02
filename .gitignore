@@ -222,12 +222,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Local-only planning files
-CLAUDE.md
-CLAUDE.local.md
-.claude/
-docs/ROADMAP.md
-
 # Secret variants (the template .env.example stays tracked)
 .env.*
 !.env.example
