@@ -4,7 +4,8 @@ One row per change. Every row uses the same 197 questions and the same judge, so
 thing that differs between rows is the change named in the first column. The exceptions say so:
 rows 2, 3 and 4 were tested on a smaller set and then dropped (see "Rows 2 and 3" and "Row 4"
 below), and row 5 was scored on retrieval only, with no answer model and no judge, on all 197
-questions (see "Result of row 5").
+questions (see "Result of row 5"). Row 6 was dropped on speed and memory from a timing run on 10
+questions, and its recall was not measured (see "Result of row 6").
 
 ## Summary
 
@@ -15,6 +16,7 @@ questions (see "Result of row 5").
 | 3. Structure-aware chunks | Chunks split on headings, tables kept whole, on Docling's text. **Worse, dropped**: tested on 15 documents and 81 questions, not the 197 (see below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 4. Parent/child chunks | Search small pieces of each page, read the whole page. **No gain, dropped**: pilot on 15 documents and 81 questions, not the 197 (design, rule and result below) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | 5. Hybrid search | Vector list plus keyword list, merged by reciprocal rank fusion. **Worse, dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions, so the answer columns are n/a; compared with the vector-only retrieval baseline, which has recall@5 0.503 and MRR 0.332 (rule and result in "Result of row 5") | 0.365 | 0.274 | n/a | n/a | n/a | n/a | 6.19 s (median search only; baseline 0.16 s) | $0 |
+| 6. Reranker | BGE base cross-encoder reorders the top 30 vector candidates, top 5 kept. **Dropped on speed and memory**, from a timing run on 10 questions: median added latency 33.7 s against the 1.0 s limit, peak memory 2,355 MB against the 2,000 MB limit. **Recall and MRR were not measured** (see "Result of row 6") | not measured | not measured | n/a | n/a | n/a | n/a | +33.7 s (median, reranking step only) | $0 |
 
 How to read the columns:
 
@@ -594,6 +596,50 @@ How these settings are carried out, written before any row 6 run:
 - **Retrieval only.** Row 6 is first scored on retrieval only, for free, on all 197 questions. A
   paid run (answers and judge) exists only if the change is kept; a dropped change keeps its
   retrieval-only row, as rows 2 to 5 did.
+
+### Result of row 6: reranker, dropped on speed and memory
+
+The reranker was **dropped because it failed the two limits the keep rule sets for it**, measured
+in a timing run on 10 questions. **Recall, MRR and the paired bootstrap were not measured**, so
+this row has no retrieval score and no gain to report. This differs from rows 2 to 5, which each
+kept a retrieval-only row.
+
+The timing run was made once, on 2026-12-01, with the settings fixed above and none changed (code
+commit `4e4534c`): `--retrieval rerank --limit 5`, which is 5 golden and 5 FinanceBench questions
+spread evenly through each file, using the stored question vectors, so it embedded nothing and
+cost $0. Its score file was deleted unread, so no retrieval score exists for it.
+
+| Measure | Result | Limit in the keep rule | |
+| --- | --- | --- | --- |
+| Added latency per question, median | **33.7 s** (golden 32.8 to 36.5 s, FinanceBench 31.8 to 34.0 s) | 1.0 s | fails, 34 times over |
+| Added latency per question, slowest | 36.5 s | none | |
+| Added latency per question, mean | 33.7 s | none | |
+| Peak memory of the evaluation process | **2,355 MB** (peak working set, read with `psutil`) | 2,000 MB | fails, 18% over |
+| Model load | 8.7 s, once per run, not part of the added latency | none | |
+| All 197 questions, extrapolated | about 111 minutes (197 questions at the median) | none | |
+
+The keep rule needs every condition to hold, so a failure of either limit drops the change, whatever
+the recall would have been. The other conditions (a recall@5 gain of at least 0.030, a bootstrap
+interval above 0, golden recall falling by at most one question) were not evaluated.
+
+What happened, and what this does not show:
+
+- A first run on all 197 questions was started and **stopped after about an hour because the
+  machine was running low on memory**, with no result saved (a retrieval-only run writes its score
+  file only at the end). Its monitor saw a peak of 2,372 MB, in line with the timing run. The decision
+  was then made **not to repeat it, because the rule had already failed on speed and memory**, and
+  a recall figure could not change the verdict.
+- The timing run was made **with other programs open**: before it, overall CPU load was 20 to 26%
+  and 4.2 GB of 16.9 GB of memory was free, with the editor and git processes busy. That can
+  make times somewhat worse, but not by a factor of 34, and the memory figure is the process's own.
+  It is one run on 10 questions on one laptop, not a benchmark.
+- **Faster or smaller variants were not tested**: fewer candidates than 30, a smaller reranking
+  model, a graphics card, or a hosted reranking service. Nothing in this row says whether the
+  reranker would improve recall, or that it could not meet the limits in another form. The row
+  covers the one design fixed above, run on this laptop's CPU.
+- The code (`src/retrieval/rerank.py` and `--retrieval rerank`) stays in the repository and is off
+  by default. A check on three made-up sentences showed that it scores a relevant sentence above
+  unrelated ones; that is a test that the code works, not a measure of retrieval quality.
 
 ### Row 7: embedding model (fixed settings)
 
