@@ -771,7 +771,267 @@ width, other chunk sizes with it, or it combined with another change. The golden
 answerable questions, so one question moves its recall by 0.026, and both lost questions come from
 one document.
 
-### Row 8: contextual enrichment
+### Row 8: contextual enrichment, part one: a fixed label from the document's name
+
+Settings fixed before any row 8 run. Row 8 puts a short label in front of each chunk before the
+chunk is embedded: the company, the kind of filing and the period, all taken from the document's
+own stored name. No language model is used. The chunk text that is stored, shown to the answer
+model and cited is not changed; the label is used only to make the vector. Model-written notes,
+which can use the pages around a chunk, are row 9 and have not been started.
+
+#### What a free check of the stored documents showed, made before row 8
+
+Nothing was sent to OpenAI and nothing was written. The pages of the 84 FinanceBench PDFs were
+read again with the same reader and cleaning as ingestion, after checking that each file has the
+SHA-256 stored in the database (84 of 84 did, and every page count matched). A page has the
+company when the company name from the file name is found in its text (names of four characters or
+fewer, such as 3M, AES, AMD and Nike, only as whole words), and has the year when one of the
+4-digit years of the file name is found in it. A chunk's window is the page before it, the pages it
+touches and the page after it; the window has the company or the year when any of its pages does.
+
+| FinanceBench chunks (14,156) | Chunks | Window has the company | Window has a year | Both |
+| --- | --- | --- | --- | --- |
+| All | 14,156 | 10,390 (73.4%) | 11,763 (83.1%) | 8,935 (63.1%) |
+| First 10% of the document | 1,711 | 1,356 (79.3%) | 1,534 (89.7%) | 1,234 (72.1%) |
+| Middle 80% | 11,484 | 8,190 (71.3%) | 9,573 (83.4%) | 7,101 (61.8%) |
+| Last 10% | 961 | 844 (87.8%) | 656 (68.3%) | 600 (62.4%) |
+
+The position is that of the chunk's first page within the document. For the 150 FinanceBench
+questions, 132 (88.0%) have an expected page whose window has both the company and the year, and
+130 (86.7%) have it for every expected page. The expected page alone has the company in 112
+(74.7%), a year in 142 (94.7%) and both in 108 (72.0%). On the cover page (page 1) of the 84
+documents, 81 (96.4%) have the company, 80 (95.2%) have a year and 78 (92.9%) have both.
+
+Limits of this check. It matches the company and year as written in the file name, so it
+undercounts where a filing prints something else, and "has a year" counts any appearance, also a
+comparison year, so it can overstate having the right fiscal year. Of the six cover pages that
+lack one of the two, three print a different year from the one in the file name (the file name
+gives the fiscal year), the two `BLOCK` filings do not contain the name Block (the company was
+then called Square), and the cover page of `NIKE_2023_10K` has no text. About a third of the
+chunks (36.9%) have a window that lacks the company or the year, so a note written from that
+window could not supply it, while the document's name always can. That is why row 8 uses the name
+and row 9 comes after it.
+
+What row 1 already showed: the right filing was among the top 5 for 132 of the 150 FinanceBench
+questions, and a right page for 61. A label can help mainly with the other 18, where the right
+filing is not found; it does not by itself choose the right page inside a filing.
+
+#### The label
+
+The embedded text is the label, then a blank line (two newline characters), then the chunk text
+exactly as stored. The label is one line:
+
+`Document: <company>, <filing>, <period>.`
+
+For the FinanceBench documents the stored name must fit
+`<COMPANY>_<YYYY>[Q<n>]_<TYPE>[_dated-<YYYY-MM-DD>]`, with `<TYPE>` one of `10K`, `10Q`, `8K` and
+`EARNINGS`; the date part may use `_dated_` instead of `_dated-`. The rules:
+
+- **Company.** The company part of the name, in capitals or not, is looked up in this table, which
+  was written by hand. A company that is not in the table is an error: nothing is guessed.
+
+| Company part of the name (any capitals) | Shown as |
+| --- | --- |
+| `3M` | 3M |
+| `ACTIVISIONBLIZZARD` | Activision Blizzard |
+| `ADOBE` | Adobe |
+| `AES` | AES |
+| `AMAZON` | Amazon |
+| `AMCOR` | Amcor |
+| `AMD` | AMD |
+| `AMERICANEXPRESS` | American Express |
+| `AMERICANWATERWORKS` | American Water Works |
+| `BESTBUY` | Best Buy |
+| `BLOCK` | Block (formerly Square) |
+| `BOEING` | Boeing |
+| `COCACOLA` | Coca-Cola |
+| `CORNING` | Corning |
+| `COSTCO` | Costco |
+| `CVSHEALTH` | CVS Health |
+| `FOOTLOCKER` | Foot Locker |
+| `GENERALMILLS` | General Mills |
+| `JOHNSON_JOHNSON` | Johnson & Johnson |
+| `JPMORGAN` | JPMorgan Chase |
+| `KRAFTHEINZ` | Kraft Heinz |
+| `LOCKHEEDMARTIN` | Lockheed Martin |
+| `MGMRESORTS` | MGM Resorts |
+| `MICROSOFT` | Microsoft |
+| `NETFLIX` | Netflix |
+| `NIKE` | Nike |
+| `PAYPAL` | PayPal |
+| `PEPSICO` | PepsiCo |
+| `PFIZER` | Pfizer |
+| `ULTABEAUTY` | Ulta Beauty |
+| `VERIZON` | Verizon |
+| `WALMART` | Walmart |
+
+- **Filing.** `10K` gives "annual report (Form 10-K)", `10Q` gives "quarterly report (Form 10-Q)",
+  `8K` gives "current report (Form 8-K)" and `EARNINGS` gives "earnings release".
+- **Period.** A `10K` has no quarter and gives "fiscal year <YYYY>". A `10Q` or `EARNINGS` needs a
+  quarter and gives "fiscal year <YYYY>, quarter <n>". An `8K` needs a date, whose year must be the
+  year of the name, and gives "dated <YYYY-MM-DD>". The year is the one in the name; it is not
+  checked against the dates printed in the filing.
+- **A name that follows none of these rules is an error.** All 84 names follow them (64 annual
+  reports, 8 quarterly reports, 6 earnings releases and 6 current reports with a date).
+- **The three golden documents** are not company filings, so their labels are written by hand, from
+  their names and file names, and are part of the table below. They were checked against the first
+  page of each document (the title words are there).
+- **Version.** This is `meta-v1`. Any change to a rule or to a label makes a new version, which is
+  a new row.
+
+The label of every document, written out, is the definition. The code that makes labels must
+produce exactly this table, and a test compares the two:
+
+| Stored document name | Label put in front of every chunk of it |
+| --- | --- |
+| `3M_2018_10K` | Document: 3M, annual report (Form 10-K), fiscal year 2018. |
+| `3M_2022_10K` | Document: 3M, annual report (Form 10-K), fiscal year 2022. |
+| `3M_2023Q2_10Q` | Document: 3M, quarterly report (Form 10-Q), fiscal year 2023, quarter 2. |
+| `ACTIVISIONBLIZZARD_2019_10K` | Document: Activision Blizzard, annual report (Form 10-K), fiscal year 2019. |
+| `ADOBE_2015_10K` | Document: Adobe, annual report (Form 10-K), fiscal year 2015. |
+| `ADOBE_2016_10K` | Document: Adobe, annual report (Form 10-K), fiscal year 2016. |
+| `ADOBE_2017_10K` | Document: Adobe, annual report (Form 10-K), fiscal year 2017. |
+| `ADOBE_2022_10K` | Document: Adobe, annual report (Form 10-K), fiscal year 2022. |
+| `AES_2022_10K` | Document: AES, annual report (Form 10-K), fiscal year 2022. |
+| `AMAZON_2017_10K` | Document: Amazon, annual report (Form 10-K), fiscal year 2017. |
+| `AMAZON_2019_10K` | Document: Amazon, annual report (Form 10-K), fiscal year 2019. |
+| `AMCOR_2020_10K` | Document: Amcor, annual report (Form 10-K), fiscal year 2020. |
+| `AMCOR_2022_8K_dated-2022-07-01` | Document: Amcor, current report (Form 8-K), dated 2022-07-01. |
+| `AMCOR_2023Q2_10Q` | Document: Amcor, quarterly report (Form 10-Q), fiscal year 2023, quarter 2. |
+| `AMCOR_2023Q4_EARNINGS` | Document: Amcor, earnings release, fiscal year 2023, quarter 4. |
+| `AMCOR_2023_10K` | Document: Amcor, annual report (Form 10-K), fiscal year 2023. |
+| `AMD_2015_10K` | Document: AMD, annual report (Form 10-K), fiscal year 2015. |
+| `AMD_2022_10K` | Document: AMD, annual report (Form 10-K), fiscal year 2022. |
+| `AMERICANEXPRESS_2022_10K` | Document: American Express, annual report (Form 10-K), fiscal year 2022. |
+| `AMERICANWATERWORKS_2020_10K` | Document: American Water Works, annual report (Form 10-K), fiscal year 2020. |
+| `AMERICANWATERWORKS_2021_10K` | Document: American Water Works, annual report (Form 10-K), fiscal year 2021. |
+| `AMERICANWATERWORKS_2022_10K` | Document: American Water Works, annual report (Form 10-K), fiscal year 2022. |
+| `BESTBUY_2017_10K` | Document: Best Buy, annual report (Form 10-K), fiscal year 2017. |
+| `BESTBUY_2019_10K` | Document: Best Buy, annual report (Form 10-K), fiscal year 2019. |
+| `BESTBUY_2023_10K` | Document: Best Buy, annual report (Form 10-K), fiscal year 2023. |
+| `BESTBUY_2024Q2_10Q` | Document: Best Buy, quarterly report (Form 10-Q), fiscal year 2024, quarter 2. |
+| `BLOCK_2016_10K` | Document: Block (formerly Square), annual report (Form 10-K), fiscal year 2016. |
+| `BLOCK_2020_10K` | Document: Block (formerly Square), annual report (Form 10-K), fiscal year 2020. |
+| `BOEING_2018_10K` | Document: Boeing, annual report (Form 10-K), fiscal year 2018. |
+| `BOEING_2022_10K` | Document: Boeing, annual report (Form 10-K), fiscal year 2022. |
+| `COCACOLA_2017_10K` | Document: Coca-Cola, annual report (Form 10-K), fiscal year 2017. |
+| `COCACOLA_2021_10K` | Document: Coca-Cola, annual report (Form 10-K), fiscal year 2021. |
+| `COCACOLA_2022_10K` | Document: Coca-Cola, annual report (Form 10-K), fiscal year 2022. |
+| `CORNING_2020_10K` | Document: Corning, annual report (Form 10-K), fiscal year 2020. |
+| `CORNING_2021_10K` | Document: Corning, annual report (Form 10-K), fiscal year 2021. |
+| `CORNING_2022_10K` | Document: Corning, annual report (Form 10-K), fiscal year 2022. |
+| `COSTCO_2021_10K` | Document: Costco, annual report (Form 10-K), fiscal year 2021. |
+| `CVSHEALTH_2018_10K` | Document: CVS Health, annual report (Form 10-K), fiscal year 2018. |
+| `CVSHEALTH_2022_10K` | Document: CVS Health, annual report (Form 10-K), fiscal year 2022. |
+| `FOOTLOCKER_2022_8K_dated-2022-05-20` | Document: Foot Locker, current report (Form 8-K), dated 2022-05-20. |
+| `FOOTLOCKER_2022_8K_dated_2022-08-19` | Document: Foot Locker, current report (Form 8-K), dated 2022-08-19. |
+| `GENERALMILLS_2019_10K` | Document: General Mills, annual report (Form 10-K), fiscal year 2019. |
+| `GENERALMILLS_2020_10K` | Document: General Mills, annual report (Form 10-K), fiscal year 2020. |
+| `GENERALMILLS_2022_10K` | Document: General Mills, annual report (Form 10-K), fiscal year 2022. |
+| `JOHNSON_JOHNSON_2022Q4_EARNINGS` | Document: Johnson & Johnson, earnings release, fiscal year 2022, quarter 4. |
+| `JOHNSON_JOHNSON_2022_10K` | Document: Johnson & Johnson, annual report (Form 10-K), fiscal year 2022. |
+| `JOHNSON_JOHNSON_2023Q2_EARNINGS` | Document: Johnson & Johnson, earnings release, fiscal year 2023, quarter 2. |
+| `JOHNSON_JOHNSON_2023_8K_dated-2023-08-30` | Document: Johnson & Johnson, current report (Form 8-K), dated 2023-08-30. |
+| `JPMORGAN_2021Q1_10Q` | Document: JPMorgan Chase, quarterly report (Form 10-Q), fiscal year 2021, quarter 1. |
+| `JPMORGAN_2022Q2_10Q` | Document: JPMorgan Chase, quarterly report (Form 10-Q), fiscal year 2022, quarter 2. |
+| `JPMORGAN_2022_10K` | Document: JPMorgan Chase, annual report (Form 10-K), fiscal year 2022. |
+| `JPMORGAN_2023Q2_10Q` | Document: JPMorgan Chase, quarterly report (Form 10-Q), fiscal year 2023, quarter 2. |
+| `KRAFTHEINZ_2019_10K` | Document: Kraft Heinz, annual report (Form 10-K), fiscal year 2019. |
+| `LOCKHEEDMARTIN_2020_10K` | Document: Lockheed Martin, annual report (Form 10-K), fiscal year 2020. |
+| `LOCKHEEDMARTIN_2021_10K` | Document: Lockheed Martin, annual report (Form 10-K), fiscal year 2021. |
+| `LOCKHEEDMARTIN_2022_10K` | Document: Lockheed Martin, annual report (Form 10-K), fiscal year 2022. |
+| `MGMRESORTS_2018_10K` | Document: MGM Resorts, annual report (Form 10-K), fiscal year 2018. |
+| `MGMRESORTS_2020_10K` | Document: MGM Resorts, annual report (Form 10-K), fiscal year 2020. |
+| `MGMRESORTS_2022Q4_EARNINGS` | Document: MGM Resorts, earnings release, fiscal year 2022, quarter 4. |
+| `MGMRESORTS_2022_10K` | Document: MGM Resorts, annual report (Form 10-K), fiscal year 2022. |
+| `MGMRESORTS_2023Q2_10Q` | Document: MGM Resorts, quarterly report (Form 10-Q), fiscal year 2023, quarter 2. |
+| `MICROSOFT_2016_10K` | Document: Microsoft, annual report (Form 10-K), fiscal year 2016. |
+| `MICROSOFT_2023_10K` | Document: Microsoft, annual report (Form 10-K), fiscal year 2023. |
+| `NETFLIX_2015_10K` | Document: Netflix, annual report (Form 10-K), fiscal year 2015. |
+| `NETFLIX_2017_10K` | Document: Netflix, annual report (Form 10-K), fiscal year 2017. |
+| `NIKE_2018_10K` | Document: Nike, annual report (Form 10-K), fiscal year 2018. |
+| `NIKE_2019_10K` | Document: Nike, annual report (Form 10-K), fiscal year 2019. |
+| `NIKE_2021_10K` | Document: Nike, annual report (Form 10-K), fiscal year 2021. |
+| `NIKE_2023_10K` | Document: Nike, annual report (Form 10-K), fiscal year 2023. |
+| `PAYPAL_2022_10K` | Document: PayPal, annual report (Form 10-K), fiscal year 2022. |
+| `PEPSICO_2021_10K` | Document: PepsiCo, annual report (Form 10-K), fiscal year 2021. |
+| `PEPSICO_2022_10K` | Document: PepsiCo, annual report (Form 10-K), fiscal year 2022. |
+| `PEPSICO_2023Q1_EARNINGS` | Document: PepsiCo, earnings release, fiscal year 2023, quarter 1. |
+| `PEPSICO_2023_8K_dated-2023-05-05` | Document: PepsiCo, current report (Form 8-K), dated 2023-05-05. |
+| `PEPSICO_2023_8K_dated-2023-05-30` | Document: PepsiCo, current report (Form 8-K), dated 2023-05-30. |
+| `PFIZER_2021_10K` | Document: Pfizer, annual report (Form 10-K), fiscal year 2021. |
+| `Pfizer_2023Q2_10Q` | Document: Pfizer, quarterly report (Form 10-Q), fiscal year 2023, quarter 2. |
+| `ULTABEAUTY_2023Q4_EARNINGS` | Document: Ulta Beauty, earnings release, fiscal year 2023, quarter 4. |
+| `ULTABEAUTY_2023_10K` | Document: Ulta Beauty, annual report (Form 10-K), fiscal year 2023. |
+| `VERIZON_2021_10K` | Document: Verizon, annual report (Form 10-K), fiscal year 2021. |
+| `VERIZON_2022_10K` | Document: Verizon, annual report (Form 10-K), fiscal year 2022. |
+| `WALMART_2018_10K` | Document: Walmart, annual report (Form 10-K), fiscal year 2018. |
+| `WALMART_2019_10K` | Document: Walmart, annual report (Form 10-K), fiscal year 2019. |
+| `WALMART_2020_10K` | Document: Walmart, annual report (Form 10-K), fiscal year 2020. |
+| `fed-mpr-2026-07` | Document: Federal Reserve Board, Monetary Policy Report, July 2026. |
+| `lost-in-the-middle` | Document: Lost in the Middle, Transactions of the Association for Computational Linguistics, 2024. |
+| `nist-ai-rmf-1-0` | Document: NIST, Artificial Intelligence Risk Management Framework (AI RMF 1.0), NIST AI 100-1. |
+
+#### The row
+
+- **Stored name:** `text-embedding-3-small+meta-v1`. Vectors are made by the same model as the
+  baseline (`text-embedding-3-small`, no `dimensions` setting), so the label is the only change.
+- **Same chunks.** The chunks already stored for the small model are copied as new rows under the
+  new name, with the same document, chunk number, text, token count, pages and section. Only the
+  vector differs. Rows are only added: none is updated or deleted, and the small model's rows must
+  be identical before and after (compared by a hash of each row). Scope: the two evaluation
+  workspaces, 14,269 chunks (113 golden and 14,156 FinanceBench).
+- **Questions.** The 197 question vectors are the baseline's stored small-model vectors, so the
+  two arms differ in the chunk vectors only, and no question is embedded again.
+- **Search and scoring.** Vector search only, exact cosine distance, top 5, filtered by workspace
+  and by embedding model, ties by chunk id, scored on retrieval only against the vector-only
+  retrieval baseline, with the arms paired by question id.
+- **Checks, as in row 7.** Every vector has exactly 1,536 finite numbers and a length within 0.01
+  of 1; the tokens billed are within 1% of the tokens of the exact texts that were embedded
+  (label included, counted with the same tokenizer); every chunk has its new row; every vector is
+  in the embedding cache; the model name the API reports is recorded.
+- **Cost, from the labels above.** A label with its blank line is 15 to 27 tokens (19.5 on average
+  over the chunks), so the labels add 278,074 tokens to the 11,383,525 tokens of the chunks:
+  11,661,599 tokens at $0.02 per million, which is $0.2332 (the chunks without labels cost
+  $0.2277, so the labels add $0.0056). The chunk counts of the two `BLOCK` documents in this
+  estimate (220 and 307) come from cutting their PDFs again; the dry run prints the counts
+  stored in the database. The worst case, every chunk carrying the longest label (27
+  tokens), is 11,768,788 tokens, $0.2354. The golden pilot is 113 chunks, 91,512 tokens, $0.0018.
+  Questions: nothing is sent, $0.
+- **Caps.** Pilot $0.01. The whole chunk step, pilot included, $0.26. Each request's vectors are
+  saved to the embedding cache and stored before the next request, so a stop loses nothing and a
+  rerun sends only what is missing.
+- **Stops.** A free dry run first (it sends nothing, prints the counts, the cost against each cap
+  and the label of every document); then the golden pilot, after which the run stops for approval;
+  then the rest of the chunks; then the free scoring and the keep rule.
+- **The keep rule, unchanged.** recall@5 rises by at least 0.030 over the 189 answerable
+  questions against the vector-only retrieval baseline; the paired bootstrap (10,000 resamples,
+  seed 20261201) gives a 95% interval entirely above 0; and golden recall@5 falls by at most one
+  question (0.026). The reranker condition does not apply. A rise of 0.030 over 189 questions is a
+  gain of about 5.7 in the sum of the questions' recall, about six questions found in full.
+- **If it is kept.** A paid run (answers and judge) from an empty answer cache for the new setup,
+  capped at $1.50. If "correct" or faithfulness falls by more than 0.05 against row 1, the run
+  stops for a decision. A dropped change keeps its retrieval-only row.
+
+#### What a result will and will not show
+
+- **The labels are easy here.** They copy the company, the kind of filing and the period from the
+  file names of the FinanceBench set, which are tidy, and the questions themselves name the
+  company and the year. Files that a user uploads may be called anything ("report_final_v2.pdf"),
+  and for them the same information would have to come from the text of the document. A gain in
+  this row would show what a label can add when the names are clean. It would not show that the
+  same gain holds for uploaded files, and a result of no gain would be informative too.
+- **The name and the filing can disagree.** The year in a name is the fiscal year, which can differ
+  from the dates a filing prints. The two `BLOCK` documents were filed when the company was called
+  Square, so their display name is written by hand as "Block (formerly Square)": the one label that
+  holds more than the file name says. Every other label follows the name.
+- **The same label sits on every chunk of a document.** That can pull the chunks of the right
+  filing together without choosing the right page among them.
+- **One wording only.** Only the label wording `meta-v1` is tested. The golden set has 39 answerable
+  questions, so one question moves its recall by 0.026.
+
+### Row 9: contextual enrichment, part two: model-written notes (not started)
 
 A short note per chunk, written from the neighbouring pages (not the whole document). It gets
-its own fixed settings and cost cap in this file before any run.
+its own fixed settings and cost cap in this file before any run. It comes only after the result of
+row 8, and needs its own settings and approval.
