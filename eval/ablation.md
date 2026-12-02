@@ -648,6 +648,51 @@ kept row (`text-embedding-3-small`, 1536). The chunks are the same; only the vec
 the questions are embedded with the same model as the chunks they are compared with. 1536 fits
 the existing columns and stays under pgvector's 2,000-dimension index limit.
 
+How these settings are carried out, written before any row 7 run:
+
+- **The two arms.** The baseline is the vector-only retrieval baseline above (`text-embedding-3-small`,
+  1536, with its stored vectors, untouched). The change is `text-embedding-3-large` with the
+  `dimensions` setting at 1536. Requests for the small model are not changed: no `dimensions`
+  setting is sent, and its stored name stays `text-embedding-3-small`.
+- **Stored name.** The large vectors are stored under the name `text-embedding-3-large@1536`, so
+  the dimension setting is part of the name kept with every vector. The request sent to the API
+  names the model `text-embedding-3-large` and sets `dimensions` to 1536. The model name that the
+  API's response reports is recorded in the run's log, next to the date.
+- **Same chunks.** The chunks already stored for the small model are re-embedded: their stored
+  text, pages and section are copied into new rows, and the text is sent exactly as stored, with
+  nothing added to it. Nothing is parsed or chunked again. Rows are only added: no existing row is
+  updated or deleted, and the small model's rows must be identical before and after.
+- **Scope.** Only the two evaluation workspaces: `eval-golden` (113 chunks, 89,340 tokens) and
+  `eval-financebench` (14,156 chunks, 11,294,185 tokens), together 14,269 chunks and 11,383,525
+  tokens. The workspaces of the parser bake-off and the parent/child pilot are not re-embedded.
+- **Questions.** The 197 questions (6,464 tokens) are embedded once with the large model and
+  stored under the large name, because a question is embedded with the same model as the chunks it
+  is compared with. The baseline arm keeps its stored small-model question vectors.
+- **Search.** Vector search only: exact cosine distance, top 5 (k stays 5), filtered by workspace
+  and by embedding model, ties broken by chunk id. Both arms are scored on retrieval only, on all
+  197 questions, and the arms are paired by question id (the chunk ids differ between the two
+  models, the questions, documents and pages do not).
+- **The keep rule.** The rule above, unchanged: recall@5 rises by at least 0.030 over the 189
+  answerable questions against the vector-only retrieval baseline; the paired bootstrap (10,000
+  resamples, seed 20261201) gives a 95% interval entirely above 0; and golden recall@5 falls by at
+  most one question. The reranker condition does not apply. A paid run (answers and judge) exists
+  only if the change is kept, and a dropped change keeps its retrieval-only row.
+- **Price, read on 2026-12-01** from the Embedding table of OpenAI's pricing page: `text-embedding-3-large`
+  $0.13 per million tokens and `text-embedding-3-small` $0.02 per million tokens (no batch price is
+  listed for either). At those prices, embedding the chunks with the large model is estimated at
+  $1.480 (golden $0.012, FinanceBench $1.468; the small model cost $0.228 for the same tokens), and
+  the 197 questions at $0.0008.
+- **Caps and stops.** A free dry run comes first, and it sends nothing. Then a pilot on the golden
+  workspace, capped at $0.02, after which the run **stops for approval**. The pilot checks that
+  every vector has exactly 1,536 finite numbers and a norm (the square root of the sum of their
+  squares) within 0.01 of 1, that the billed tokens are within 1% of the stored token counts, and
+  that the rows and the cache entries were written. Then the chunks, capped at $1.60 for the whole chunk step, saved after every request so
+  that a stop loses nothing and a rerun sends only what is missing. Then the questions, capped at
+  $0.005.
+- **Costs that are reported but not part of the rule.** The embedding cost per question, the cost
+  of re-embedding every stored document with the large model if the change is kept, and the extra
+  storage. The rule gates on recall only.
+
 ### Row 8: contextual enrichment
 
 A short note per chunk, written from the neighbouring pages (not the whole document). It gets
