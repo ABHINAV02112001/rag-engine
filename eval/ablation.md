@@ -6,7 +6,8 @@ rows 2, 3 and 4 were tested on a smaller set and then dropped (see "Rows 2 and 3
 below), and row 5 was scored on retrieval only, with no answer model and no judge, on all 197
 questions (see "Result of row 5"). Row 6 was dropped on speed and memory from a timing run on 10
 questions, and its recall was not measured (see "Result of row 6"). Row 7 was scored on
-retrieval only, on all 197 questions, and dropped (see "Result of row 7").
+retrieval only, on all 197 questions, and dropped (see "Result of row 7"). Row 8 was scored the
+same way and dropped (see "Result of row 8").
 
 ## Summary
 
@@ -19,6 +20,7 @@ retrieval only, on all 197 questions, and dropped (see "Result of row 7").
 | 5. Hybrid search | Vector list plus keyword list, merged by reciprocal rank fusion. **Worse, dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions, so the answer columns are n/a; compared with the vector-only retrieval baseline, which has recall@5 0.503 and MRR 0.332 (rule and result in "Result of row 5") | 0.365 | 0.274 | n/a | n/a | n/a | n/a | 6.19 s (median search only; baseline 0.16 s) | $0 |
 | 6. Reranker | BGE base cross-encoder reorders the top 30 vector candidates, top 5 kept. **Dropped on speed and memory**, from a timing run on 10 questions: median added latency 33.7 s against the 1.0 s limit, peak memory 2,355 MB against the 2,000 MB limit. **Recall and MRR were not measured** (see "Result of row 6") | not measured | not measured | n/a | n/a | n/a | n/a | +33.7 s (median, reranking step only) | $0 |
 | 7. Embedding model | `text-embedding-3-large` shortened to 1536 numbers instead of `text-embedding-3-small`, same chunks. **Dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions; recall@5 rose by 0.019 (95% interval -0.040 to +0.077) and two golden questions were lost, so all three conditions of the keep rule fail (rule and result in "Result of row 7") | 0.521 | 0.369 | n/a | n/a | n/a | n/a | 0.084 s (mean search only; baseline 0.143 s) | $0.0000043 to embed a question; $1.48 once for the chunks |
+| 8. Fixed label on each chunk | A line built from the document's name (company, kind of filing, period) is put in front of each chunk before it is embedded; same model, same stored text. **Dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions; recall@5 rose by 0.008 (95% interval -0.045 to +0.064) and two golden questions were lost, so all three conditions of the keep rule fail (rule and result in "Result of row 8") | 0.511 | 0.357 | n/a | n/a | n/a | n/a | 0.090 s (mean search only; baseline 0.143 s) | $0 to embed a question; $0.23 once for the chunks |
 
 How to read the columns:
 
@@ -1029,6 +1031,84 @@ produce exactly this table, and a test compares the two:
   filing together without choosing the right page among them.
 - **One wording only.** Only the label wording `meta-v1` is tested. The golden set has 39 answerable
   questions, so one question moves its recall by 0.026.
+
+### Result of row 8: a fixed label on each chunk, dropped
+
+Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T02:38), on commit `4eaf144`
+with a clean working tree, with the settings fixed above and none changed. The baseline is the
+vector-only retrieval baseline above (`20261201T194232Z_golden+financebench_naive-retrieval-only.json`).
+The score file is
+`eval/results/20261202T023812Z_golden+financebench_naive-text-embedding-3-small-meta-v1-retrieval-only.json`
+(local, git-ignored). All 197 question vectors were the baseline's stored small-model vectors, so
+the scoring sent nothing to OpenAI and cost $0.
+
+How the vectors were made, and what was checked:
+
+| Step | What | Tokens billed | Cost |
+| --- | --- | --- | --- |
+| Pilot | 113 golden chunks, then a stop for approval | 91,501 | $0.001830 |
+| Chunks | 14,156 FinanceBench chunks, 689 seconds | 11,569,749 | $0.231395 |
+| Questions | no question step | 0 | $0 |
+
+The cost in all was $0.233225, under the $0.26 cap. Each step billed exactly the tokens of the
+exact texts that were embedded (label included). The API reported the model name
+`text-embedding-3-small`. All 14,269 chunk vectors have 1,536 finite numbers, with lengths between
+0.9994 and 1.0006. Every labelled row is identical to its small-model twin in text, pages, section
+and token count (checked across all 84 FinanceBench filings and the 3 golden documents), and no
+stored text starts with the label. Every vector is in the embedding cache, and no cache entry is a
+chunk without its label. The small model's rows were identical before and after every step,
+compared by a hash of each row.
+
+recall@5 and MRR, the baseline to the labelled chunks:
+
+| | recall@5 | MRR |
+| --- | --- | --- |
+| All 197 (189 answerable) | 0.503 to **0.511** | 0.332 to **0.357** |
+| golden (39 answerable) | 1.000 to 0.949 | 0.753 to 0.738 |
+| financebench (150) | 0.373 to 0.397 | 0.222 to 0.258 |
+| multi_section (38) | 0.237 to 0.250 | 0.198 to 0.224 |
+
+The other question types did not move in recall@5 (single_fact 0.508 to 0.515, table_lookup 1.000,
+definition 1.000). Question by question, recall@5 was higher with the label on 16 questions (all
+FinanceBench), lower on 15 (2 golden and 13 FinanceBench) and the same on 158. The two golden
+questions that were lost are `paper-13` (`lost-in-the-middle`) and `nist-10` (`nist-ai-rmf-1-0`),
+both from 1.00 to 0.00.
+
+**The keep rule applied, as written above** (paired bootstrap over the 189 answerable questions,
+10,000 resamples, seed 20261201; the reranker condition does not apply):
+
+| Condition | Result | |
+| --- | --- | --- |
+| recall@5 rises by at least 0.030 | +0.0079 (0.5026 to 0.5106) | fails |
+| the 95% interval of the gain lies entirely above 0 | -0.045 to +0.064, which includes 0 | fails |
+| golden recall@5 falls by at most one question | it fell by two (`paper-13` and `nist-10`) | fails |
+
+**Verdict: dropped. The plain small model stays.** All three conditions fail. No answer or judge
+run was made, because the rule stops a change at the retrieval step.
+
+**Where the label helped: the filing, not the page.** Of the 150 FinanceBench questions, the right
+filing was among the top 5 chunks for 138, against 132 for the baseline (12 questions gained it,
+6 lost it). A right page was among the top 5 for 63, against 61 (15 gained, 13 lost). So the label
+did what it was meant to do, which is to find the right filing, but that was not the main problem:
+for 71 of the 132 questions where the baseline had the right filing, no right page was in the top
+5, and the label barely changed that. What remains is choosing the page inside a filing.
+
+**Speed and cost, not part of the rule.** A search took 0.090 s per question on average against
+0.143 s for the baseline. The labels add about 19.5 tokens to each chunk, which raised the chunk
+cost of the FinanceBench chunks from $0.2259 (11,294,185 tokens) to $0.2314. No question is embedded again.
+
+**What stays in the database.** The labelled vectors are kept in the evaluation database but are
+not used: 14,269 chunk rows beside the small model's and the large model's, and 14,269 entries in
+the embedding cache. Every search filters by embedding model, so none of them can be found by a
+search with the small model, and the checks that count stored chunks count each model's rows
+separately.
+
+**What this result does and does not show.** It covers one label wording (`meta-v1`) built from
+clean file names. The FinanceBench names are tidy and the questions themselves name the company and
+the year, so this is the easy case: files that a user uploads may be called anything, and for them
+the same information would have to come from the text of the document. The result says nothing
+about labels built that way. The golden set has 39 answerable questions, so one question moves its
+recall by 0.026, and the two lost questions come from two different documents.
 
 ### Row 9: contextual enrichment, part two: model-written notes (not started)
 
