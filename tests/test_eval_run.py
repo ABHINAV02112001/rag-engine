@@ -1,3 +1,4 @@
+import fnmatch
 import hashlib
 import json
 from pathlib import Path
@@ -21,7 +22,7 @@ from src.common.models import Chunk
 from src.common.types import Answer, RetrievedChunk
 from src.generation.llm import LLMResult
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import EmbeddingResult
+from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, EmbeddingResult
 from src.retrieval.rerank import RerankerUnavailable
 from tests.test_eval_judge import FakeInvoke
 from tests.test_ingestion_chunking import WordEncoder
@@ -273,15 +274,18 @@ PASSAGE_B = "PASSAGE-B secret filing text"
 
 
 class FakeEmbedder:
-    model = EMBEDDING_MODEL
     built = 0
     sent = 0  # texts sent for embedding, over all instances
 
-    def __init__(self, key) -> None:
+    def __init__(self, key, model: str = EMBEDDING_MODEL) -> None:
         FakeEmbedder.built += 1
+        self.model = model
+        self.reported_models: list[str] = []  # as the real embedder: what the API's replies said
 
     def embed_batch(self, texts) -> EmbeddingResult:
         FakeEmbedder.sent += len(texts)
+        if self.model == LARGE_EMBEDDING_MODEL and not self.reported_models:
+            self.reported_models.append("text-embedding-3-large")
         return EmbeddingResult(vectors=[unit(0) for _ in texts], billed_tokens=12)
 
 
@@ -637,7 +641,7 @@ class HashEmbedder:
 
     model = EMBEDDING_MODEL
 
-    def __init__(self, key) -> None:
+    def __init__(self, key, model: str = EMBEDDING_MODEL) -> None:
         pass
 
     @staticmethod
@@ -1083,3 +1087,176 @@ def test_peak_memory_is_the_process_peak_from_psutil(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(__import__("sys").modules, "psutil", None)  # as if it were not installed
     missing = run_module.peak_memory()
     assert missing == {"peak_memory_bytes": None, "peak_memory_source": "unavailable"}
+
+
+# --- --embedding-model: retrieval-only runs with the large model's vectors ------------------------
+
+LARGE = LARGE_EMBEDDING_MODEL
+LARGE_FILE = "*_naive-text-embedding-3-large-1536-retrieval-only.json"
+
+
+def add_large_rows(session, *, workspaces=("eval-golden", "eval-financebench")) -> None:
+    """Large-model rows beside the small ones, on pages the small rows do not have."""
+    for workspace in workspaces:
+        store_chunks(
+            session,
+            workspace=workspace,
+            document="docX",
+            model=LARGE,
+            chunks=[(unit(0), [5], "LARGE-A secret text"), (blend(0, 1, 0.8), [6], "LARGE-B")],
+        )
+
+
+def large_report(tmp_path: Path) -> dict:
+    newest = sorted(tmp_path.glob(LARGE_FILE))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def cache_rows(engine, model: str) -> int:
+    with engine.connect() as connection:
+        return connection.scalar(
+            sql("SELECT count(*) FROM embedding_cache WHERE embedding_model = :m"), {"m": model}
+        )
+
+
+def test_the_embedding_model_defaults_to_the_small_one_and_unknown_names_are_refused(
+    tmp_path,
+) -> None:
+    args = run_module.build_parser().parse_args([])
+    assert args.embedding_model == EMBEDDING_MODEL == "text-embedding-3-small"
+    parsed = run_module.build_parser().parse_args(["--embedding-model", LARGE])
+    assert parsed.embedding_model == "text-embedding-3-large@1536"
+    with pytest.raises(SystemExit):
+        main(["--embedding-model", "text-embedding-3-large", "--out-dir", str(tmp_path)])
+
+
+def test_a_large_model_run_searches_only_the_large_rows_with_its_own_question_vectors(
+    retrieval, tmp_path
+) -> None:
+    add_large_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes")) == 0  # the small model first
+    small = retrieval_report(tmp_path)
+    assert FakeEmbedder.sent == 4 and cache_rows(retrieval.engine, EMBEDDING_MODEL) == 4
+
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE)) == 0
+    large = large_report(tmp_path)
+    assert FakeEmbedder.sent == 8  # the small vectors were not reused for the large model
+    assert (
+        cache_rows(retrieval.engine, LARGE) == 4
+        and cache_rows(retrieval.engine, EMBEDDING_MODEL) == 4
+    )
+
+    details = large["run"]["pipeline_details"]
+    assert details["embedding_model"] == LARGE and details["retrieval"] == "vector"
+    assert details["question_vectors_stored_before"] == 0
+    assert details["question_vectors_embedded_now"] == 4
+    assert details["spent_this_run_usd"] == pytest.approx(24 * 0.13 / 1_000_000, rel=1e-6)
+    pages = {p for r in large["results"] for c in r["retrieved"] for p in c["pages"]}
+    assert pages == {5, 6}  # only the large rows
+    small_pages = {p for r in small["results"] for c in r["retrieved"] for p in c["pages"]}
+    assert small_pages == {1, 2}  # and the small run saw only the small rows
+    assert small["run"]["pipeline_details"]["embedding_model"] == EMBEDDING_MODEL
+
+
+def test_a_second_large_run_sends_nothing(retrieval, tmp_path, capsys) -> None:
+    add_large_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE)) == 0
+    capsys.readouterr()
+    sent = FakeEmbedder.sent
+    assert main(retrieval_args(tmp_path, "--embedding-model", LARGE)) == 0  # no --yes needed
+    assert FakeEmbedder.sent == sent
+    assert "nothing was sent to OpenAI" in capsys.readouterr().out
+    assert large_report(tmp_path)["run"]["pipeline_details"]["question_vectors_embedded_now"] == 0
+
+
+def test_the_missing_question_vectors_are_priced_with_the_large_models_price(
+    retrieval, tmp_path, capsys
+) -> None:
+    add_large_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--embedding-model", LARGE)) == 2  # no --yes
+    out = capsys.readouterr().out
+    assert "4 of 4 question vectors are not stored yet (text-embedding-3-large@1536)" in out
+    tokens = int(out.split("would send ")[1].split(" tokens")[0].replace(",", ""))
+    assert f"about ${tokens * 0.13 / 1_000_000:.6f}" in out  # $0.13 per million, not $0.02
+    assert FakeEmbedder.sent == 0 and list(tmp_path.iterdir()) == []
+
+
+def test_the_report_names_the_model_the_api_reported_and_the_cost_per_question(
+    retrieval, tmp_path
+) -> None:
+    add_large_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE)) == 0
+    details = large_report(tmp_path)["run"]["pipeline_details"]
+    assert details["embedding_model_reported_by_api"] == ["text-embedding-3-large"]
+    assert details["question_tokens_mean"] > 0
+    assert details["embedding_cost_per_question_usd"] == pytest.approx(
+        details["question_tokens_mean"] * 0.13 / 1_000_000, rel=1e-3
+    )
+    assert (
+        main(retrieval_args(tmp_path, "--yes")) == 0
+    )  # the small model: the same figures, its price
+    small = retrieval_report(tmp_path)["run"]["pipeline_details"]
+    assert small["embedding_cost_per_question_usd"] == pytest.approx(
+        small["question_tokens_mean"] * 0.02 / 1_000_000, rel=1e-3
+    )
+    assert small["embedding_model_reported_by_api"] == []
+
+
+def test_large_model_score_files_never_share_a_name_with_the_small_baseline(
+    retrieval, tmp_path
+) -> None:
+    add_large_rows(retrieval.session)
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE)) == 0
+    (path,) = tmp_path.glob("*.json")
+    assert path.name.endswith("_naive-text-embedding-3-large-1536-retrieval-only.json")
+    assert not fnmatch.fnmatch(path.name, "*_golden+financebench_naive-retrieval-only.json")
+    assert not fnmatch.fnmatch(path.name, "*_naive-retrieval-only.json")
+
+
+def test_the_hybrid_and_rerank_searches_use_the_chosen_models_rows_too(retrieval, tmp_path) -> None:
+    add_large_rows(retrieval.session)
+    retrieval.monkeypatch.setattr(run_module, "load_reranker", lambda: ScriptedReranker())
+    for extra in (["--retrieval", "hybrid"], ["--retrieval", "rerank"]):
+        assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE, *extra)) == 0
+        report = json.loads(
+            sorted(tmp_path.glob(f"*{extra[1]}*retrieval-only.json"))[-1].read_text("utf-8")
+        )
+        pages = {p for r in report["results"] for c in r["retrieved"] for p in c["pages"]}
+        assert pages == {5, 6}, extra
+
+
+def test_a_non_default_embedding_model_is_for_retrieval_only_runs(tmp_path) -> None:
+    for extra in (
+        ["--pipeline", "naive", "--yes"],  # a paid run
+        ["--pipeline", "naive", "--dry-run"],
+        ["--pipeline", "stub"],
+    ):
+        with pytest.raises(SystemExit):
+            main([*extra, "--embedding-model", LARGE, "--out-dir", str(tmp_path)])
+
+
+# --- the workspace check: a workspace is "stored" for a model only if it has that model's rows ----
+
+
+def test_a_workspace_with_only_large_rows_is_not_stored_for_the_small_model(
+    naive, tmp_path, capsys
+) -> None:
+    naive.session.execute(delete(Chunk).where(Chunk.workspace_id == "eval-financebench"))
+    naive.session.commit()
+    add_large_rows(naive.session, workspaces=("eval-financebench",))
+    assert main(naive_args(tmp_path, "--yes")) == 2  # a paid run searches the small model
+    assert "No documents are stored in workspace 'eval-financebench'" in capsys.readouterr().out
+    assert FakeAnswerLLM.calls == 0 and FakeEmbedder.built == 0
+    assert main(retrieval_args(tmp_path, "--yes")) == 2  # so does a small retrieval-only run
+    assert "No documents are stored in workspace 'eval-financebench'" in capsys.readouterr().out
+
+
+def test_a_large_run_needs_large_rows_in_every_workspace_and_says_what_to_run(
+    naive, tmp_path, capsys
+) -> None:
+    add_large_rows(naive.session, workspaces=("eval-golden",))  # financebench has none
+    assert main(retrieval_args(tmp_path, "--yes", "--embedding-model", LARGE)) == 2
+    out = capsys.readouterr().out
+    assert "No documents are stored in workspace 'eval-financebench'" in out
+    assert "text-embedding-3-large@1536" in out and "eval.reembed" in out
+    assert FakeEmbedder.sent == 0 and list(tmp_path.iterdir()) == []

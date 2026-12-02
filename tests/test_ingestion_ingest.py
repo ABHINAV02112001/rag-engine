@@ -21,7 +21,12 @@ from src.common.types import PageText, ParsedDocument
 from src.ingestion.cache import EmbeddingCache, file_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.corpus import CorpusDocument
-from src.ingestion.embedder import EmbeddingError, EmbeddingResult, cost_usd
+from src.ingestion.embedder import (
+    LARGE_EMBEDDING_MODEL,
+    EmbeddingError,
+    EmbeddingResult,
+    cost_usd,
+)
 from src.ingestion.formats import DocxParser, HtmlParser, MarkdownParser, TextParser
 from src.ingestion.ingest import (
     PARSER,
@@ -1621,3 +1626,143 @@ def test_without_a_database_address_the_command_says_so_plainly_and_stops(
     out = capsys.readouterr().out
     assert "DATABASE_URL is not set" in out and ".env.example" in out
     assert "Traceback" not in out
+
+
+# --- the large model's rows are invisible to the "already stored" check, the summaries and
+# --- --fill-counts: they are other rows of the same documents, under another model name --------
+
+LARGE = LARGE_EMBEDDING_MODEL
+
+
+def copy_rows_to_large(factory, *names: str) -> None:
+    """Give the named documents a second set of rows: the same chunks under the large model."""
+    with factory() as s, s.begin():
+        s.execute(
+            text(
+                "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, token_count, "
+                "pages, section, embedding, embedding_model) "
+                "SELECT c.workspace_id, c.document_id, c.chunk_index, c.text, c.token_count, "
+                "c.pages, c.section, c.embedding, :large FROM chunks c "
+                "JOIN documents d ON d.id = c.document_id "
+                "WHERE c.embedding_model = :small AND d.name = ANY(:names)"
+            ),
+            {"large": LARGE, "small": EMBEDDING_MODEL, "names": list(names)},
+        )
+
+
+def drop_small_rows(factory, name: str) -> None:
+    with factory() as s, s.begin():
+        s.execute(
+            text(
+                "DELETE FROM chunks WHERE embedding_model = :small AND document_id IN "
+                "(SELECT id FROM documents WHERE name = :n)"
+            ),
+            {"small": EMBEDDING_MODEL, "n": name},
+        )
+
+
+def all_chunk_rows(factory) -> list[tuple]:
+    """Every column of every chunk row (also where it sits on disk), in a fixed order."""
+    with factory() as s:
+        return [tuple(r) for r in s.execute(text("SELECT ctid::text, * FROM chunks ORDER BY id"))]
+
+
+def rows_of(factory, model: str) -> list[tuple]:
+    with factory() as s:
+        rows = s.execute(
+            text("SELECT ctid::text, * FROM chunks WHERE embedding_model = :m ORDER BY id"),
+            {"m": model},
+        )
+        return [tuple(r) for r in rows]
+
+
+@pytest.fixture
+def mixed_corpus(tmp_path, factory):
+    """Four documents: the first two with small AND large rows, one with only large rows, one
+    with only small rows, and a fourth that is not stored at all."""
+    both = make_doc(tmp_path, "both", [words(0, 30)])
+    large_only = make_doc(tmp_path, "large_only", [words(0, 30)])
+    small_only = make_doc(tmp_path, "small_only", [words(0, 30)])
+    fresh = make_doc(tmp_path, "fresh", [words(100, 30)])  # text nobody has embedded yet
+    run([both, large_only, small_only], factory, FakeEmbedder())
+    copy_rows_to_large(factory, "both", "large_only")
+    drop_small_rows(factory, "large_only")
+    return SimpleNamespace(docs=[both, large_only, small_only, fresh])
+
+
+def test_the_already_stored_check_looks_only_at_the_model_it_is_asked_about(
+    mixed_corpus, factory
+) -> None:
+    def states(model: str) -> dict[str, str]:
+        planned = plan_documents(mixed_corpus.docs, factory, model)
+        return {p.doc.document: p.state for p in planned}
+
+    assert states(EMBEDDING_MODEL) == {
+        "both": "stored",
+        "large_only": "pending",  # large rows do not make a document stored for the small model
+        "small_only": "stored",
+        "fresh": "pending",
+    }
+    assert states(LARGE) == {
+        "both": "stored",
+        "large_only": "stored",
+        "small_only": "pending",
+        "fresh": "pending",
+    }
+
+
+def test_the_summary_counts_only_documents_stored_under_the_model_being_ingested(
+    mixed_corpus, factory, capsys
+) -> None:
+    large_before = rows_of(factory, LARGE)
+    embedder = FakeEmbedder()
+    result = run(mixed_corpus.docs, factory, embedder)
+
+    summary = result.workspaces["ws"]
+    assert summary.documents == 4 and summary.already_stored == 2  # both, small_only
+    assert summary.to_embed == 2 and summary.stored_now == 2  # large_only, fresh
+    # large_only's text was embedded before, so its vector comes from the cache; only fresh is sent.
+    assert sum(len(r) for r in embedder.requests) == 1 and summary.reused_chunks == 1
+
+    print_result(result, dry_run=False, max_cost_usd=0.4)
+    printed = capsys.readouterr().out
+    assert "large" not in printed and "@1536" not in printed and "0.13" not in printed
+    assert "price: $0.02 per million tokens" in printed
+
+    assert rows_of(factory, LARGE) == large_before  # the large rows were not touched
+    assert len(rows_of(factory, EMBEDDING_MODEL)) == 4  # one small row per document, now
+    again = run(mixed_corpus.docs, factory, ForbiddenEmbedder())
+    assert again.workspaces["ws"].already_stored == 4 and again.workspaces["ws"].to_embed == 0
+
+
+def test_a_dry_run_counts_and_lists_only_what_the_small_model_still_needs(
+    mixed_corpus, factory, capsys
+) -> None:
+    before = all_chunk_rows(factory)
+    result = run(mixed_corpus.docs, factory, None, dry_run=True)
+    summary = result.workspaces["ws"]
+    assert (summary.already_stored, summary.to_embed, summary.chunks) == (2, 2, 2)
+    print_result(result, dry_run=True, max_cost_usd=0.4)
+    assert "large" not in capsys.readouterr().out
+    assert all_chunk_rows(factory) == before  # a dry run writes nothing
+
+
+def test_fill_counts_counts_documents_not_rows_and_leaves_every_chunk_row_alone(
+    tmp_path, factory
+) -> None:
+    docs = [make_doc(tmp_path, "a", [words(0, 30)]), make_doc(tmp_path, "b", [words(0, 30)])]
+    run(docs, factory, FakeEmbedder())
+    recorded = count_columns(factory)
+    forget_counts(factory)
+    copy_rows_to_large(factory, "a", "b")
+    chunks_before = all_chunk_rows(factory)
+    assert len(chunks_before) == 4  # two documents, each with a small row and a large row
+
+    result = fill(docs, factory)
+    assert len(result.filled) == 2 and result.already_had == 0 and result.skipped == []
+    assert count_columns(factory) == recorded  # filled with what ingestion itself recorded
+    assert all_chunk_rows(factory) == chunks_before  # neither model's rows were touched
+
+    again = fill(docs, factory)
+    assert again.filled == [] and again.already_had == 2  # documents, not 4 rows
+    assert all_chunk_rows(factory) == chunks_before

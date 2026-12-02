@@ -18,6 +18,7 @@ embedding them would cost, and stops unless ``--yes`` is given.
 import argparse
 import hashlib
 import json
+import re
 import statistics
 import subprocess
 import sys
@@ -60,8 +61,9 @@ from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
 from src.generation.naive import NaivePipeline
 from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
-from src.ingestion.embedder import OpenAIEmbedder
+from src.ingestion.embedder import EMBEDDING_MODELS, OpenAIEmbedder
 from src.ingestion.embedder import cost_usd as embedding_cost_usd
+from src.ingestion.embedder import embedding_model as embedding_spec
 from src.retrieval import rerank as reranking
 from src.retrieval.hybrid import (
     KEYWORD_LIST_SIZE,
@@ -414,15 +416,18 @@ class QuestionVectorPlan:
 
 
 def plan_question_vectors(
-    questions: list[EvalQuestion], cache: EmbeddingCache, encoder: Encoder
+    questions: list[EvalQuestion],
+    cache: EmbeddingCache,
+    encoder: Encoder,
+    model: str = EMBEDDING_MODEL,
 ) -> list[QuestionVectorPlan]:
-    """Look up every question's stored vector, per workspace. Reads only; sends nothing."""
+    """Look up every question's stored vector for this model, per workspace. Reads only."""
     plans = []
     for dataset in dict.fromkeys(q.dataset for q in questions):
         group = [q for q in questions if q.dataset == dataset]
         counts = [len(encoder.encode(q.question)) for q in group]
         workspace = WORKSPACES[dataset]
-        plan = cache.plan(workspace, EMBEDDING_MODEL, [q.question for q in group], counts)
+        plan = cache.plan(workspace, model, [q.question for q in group], counts)
         plans.append(QuestionVectorPlan(workspace, group, counts, plan))
     return plans
 
@@ -500,6 +505,7 @@ def search_only(
     keyword_only: list[QuestionResult] | None = None,
     reranker: Reranker | None = None,
     added_latency: dict[str, float] | None = None,
+    embedding_model: str = EMBEDDING_MODEL,
 ) -> list[QuestionResult]:
     """Score the search of each question, with no answer and no judge.
 
@@ -520,7 +526,7 @@ def search_only(
                     workspace_id=workspace,
                     question=q.question,
                     query_embedding=vector,
-                    embedding_model=EMBEDDING_MODEL,
+                    embedding_model=embedding_model,
                     k=k,
                 )
                 hits = reranked.hits
@@ -532,7 +538,7 @@ def search_only(
                     workspace_id=workspace,
                     question=q.question,
                     query_embedding=vector,
-                    embedding_model=EMBEDDING_MODEL,
+                    embedding_model=embedding_model,
                     k=k,
                 )
             else:
@@ -540,7 +546,7 @@ def search_only(
                     session,
                     workspace_id=workspace,
                     query_embedding=vector,
-                    embedding_model=EMBEDDING_MODEL,
+                    embedding_model=embedding_model,
                     k=k,
                 )
         results.append(retrieval_result(q, hits, k, time.perf_counter() - started))
@@ -552,7 +558,7 @@ def search_only(
                     workspace_id=workspace,
                     question=q.question,
                     query_embedding=vector,
-                    embedding_model=EMBEDDING_MODEL,
+                    embedding_model=embedding_model,
                     k=k,
                 )
             keyword_only.append(retrieval_result(q, keyword_hits, k, time.perf_counter() - started))
@@ -587,6 +593,7 @@ def run_retrieval_only(
     yes: bool,
     max_cost_usd: float,
     retrieval: str = "vector",
+    embedding_model: str = EMBEDDING_MODEL,
 ) -> tuple[list[QuestionResult], dict[str, Any], dict[str, Any] | None] | int:
     """Score the naive pipeline's search. Returns an exit code if it stopped early.
 
@@ -594,19 +601,22 @@ def run_retrieval_only(
     keyword-only scores of a hybrid run, or the added latency and peak memory of a rerank run.
     """
     sessions = make_session_factory(make_engine())
-    problem = check_workspaces(sessions, list(dict.fromkeys(q.dataset for q in questions)))
+    problem = check_workspaces(
+        sessions, list(dict.fromkeys(q.dataset for q in questions)), embedding_model
+    )
     if problem:
         print(problem)
         return 2
     cache = EmbeddingCache(sessions)
-    plans = plan_question_vectors(questions, cache, TiktokenEncoder())
+    # Both models count tokens with the same tokenizer (cl100k_base), so one encoder serves.
+    plans = plan_question_vectors(questions, cache, TiktokenEncoder(), embedding_model)
     missing = sum(p.missing for p in plans)
     missing_tokens = sum(p.missing_tokens for p in plans)
     embedder: OpenAIEmbedder | None = None
     if missing:
-        estimate = embedding_cost_usd(missing_tokens)
+        estimate = embedding_cost_usd(missing_tokens, embedding_model)
         print(
-            f"{missing} of {len(questions)} question vectors are not stored yet ({EMBEDDING_MODEL})"
+            f"{missing} of {len(questions)} question vectors are not stored yet ({embedding_model})"
         )
         print(
             f"embedding them would send {missing_tokens:,} tokens to OpenAI: about ${estimate:.6f}"
@@ -621,7 +631,7 @@ def run_retrieval_only(
         if settings.openai_api_key is None:
             print("OPENAI_API_KEY is not set in .env")
             return 2
-        embedder = OpenAIEmbedder(settings.openai_api_key)
+        embedder = OpenAIEmbedder(settings.openai_api_key, embedding_model)
 
     reranker: Reranker | None = None
     load_seconds = 0.0
@@ -644,7 +654,7 @@ def run_retrieval_only(
             assert embedder is not None
             texts = [q.question for q in p.questions]
             bought = embed_with_cache(
-                embedder, cache, p.workspace, EMBEDDING_MODEL, texts, p.token_counts
+                embedder, cache, p.workspace, embedding_model, texts, p.token_counts
             )
             billed += bought.billed_tokens
             vectors = bought.vectors
@@ -661,18 +671,29 @@ def run_retrieval_only(
                 keyword_only=keyword_results,
                 reranker=reranker,
                 added_latency=added_latency,
+                embedding_model=embedding_model,
             )
         )
+    all_counts = [n for p in plans for n in p.token_counts]
+    mean_tokens = sum(all_counts) / len(all_counts) if all_counts else 0.0
     info = {
         "retrieval": retrieval,
         **(HYBRID_SETTINGS if retrieval == "hybrid" else {}),
         **(RERANK_SETTINGS if retrieval == "rerank" else {}),
-        "embedding_model": EMBEDDING_MODEL,
+        "embedding_model": embedding_model,
+        # The model names the API replies gave, as recorded by the embedder (empty if nothing
+        # was embedded in this run).
+        "embedding_model_reported_by_api": list(getattr(embedder, "reported_models", [])),
         "k": k,
         "question_vectors_stored_before": len(questions) - missing,
         "question_vectors_embedded_now": missing,
         "embedding_tokens_billed": billed,
-        "spent_this_run_usd": round(embedding_cost_usd(billed), 9),
+        "spent_this_run_usd": round(embedding_cost_usd(billed, embedding_model), 9),
+        # Reported, not part of any rule: what embedding one question costs with this model.
+        "question_tokens_mean": round(mean_tokens, 2),
+        "embedding_cost_per_question_usd": round(
+            mean_tokens * embedding_spec(embedding_model).price_per_million / 1_000_000, 9
+        ),
     }
     diagnostics = None if keyword_results is None else keyword_diagnostic(keyword_results, k)
     if retrieval == "rerank":
@@ -873,6 +894,7 @@ def print_retrieval_only_summary(report: dict[str, Any], out_path: Path) -> None
     """The rest of a retrieval-only summary: no answers were given, so no answer scores."""
     details = report["run"]["pipeline_details"]
     print("retrieval only: no answer model, no judge")
+    print(f"embedding model: {details['embedding_model']}")
     print(
         f"question vectors: {details['question_vectors_stored_before']} already stored, "
         f"{details['question_vectors_embedded_now']} embedded now; "
@@ -931,8 +953,16 @@ def print_dry_run(judge: DryRunJudge, max_calls: int) -> int:
     return 0
 
 
-def check_workspaces(sessions: sessionmaker[Session], datasets: list[str]) -> str | None:
-    """A message if the database is unreachable or a workspace has no documents, else None."""
+def check_workspaces(
+    sessions: sessionmaker[Session],
+    datasets: list[str],
+    embedding_model: str = EMBEDDING_MODEL,
+) -> str | None:
+    """A message if the database is unreachable or a workspace has no documents, else None.
+
+    Only the rows made by ``embedding_model`` count: another model's rows are not documents a
+    search with this model can find.
+    """
     try:
         with sessions() as session:
             session.execute(text("SELECT 1"))
@@ -940,12 +970,20 @@ def check_workspaces(sessions: sessionmaker[Session], datasets: list[str]) -> st
                 stored = session.scalar(
                     select(func.count())
                     .select_from(Chunk)
-                    .where(Chunk.workspace_id == WORKSPACES[dataset])
+                    .where(
+                        Chunk.workspace_id == WORKSPACES[dataset],
+                        Chunk.embedding_model == embedding_model,
+                    )
                 )
                 if not stored:
+                    if embedding_model == EMBEDDING_MODEL:
+                        return (
+                            f"No documents are stored in workspace '{WORKSPACES[dataset]}'. "
+                            "Run python -m src.ingestion.ingest first."
+                        )
                     return (
-                        f"No documents are stored in workspace '{WORKSPACES[dataset]}'. "
-                        "Run python -m src.ingestion.ingest first."
+                        f"No documents are stored in workspace '{WORKSPACES[dataset]}' for "
+                        f"embedding model '{embedding_model}'. Run python -m eval.reembed first."
                     )
     except Exception as exc:
         return (
@@ -1009,6 +1047,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="how the naive pipeline finds its chunks: vector search alone (row 1, the default) "
         "or hybrid search (vector plus keyword, merged by reciprocal rank fusion)",
     )
+    parser.add_argument(
+        "--embedding-model",
+        choices=list(EMBEDDING_MODELS),
+        default=EMBEDDING_MODEL,
+        help="whose vectors a retrieval-only run searches with (default: the small model of "
+        "row 1). The large model's vectors must have been stored first (python -m eval.reembed)",
+    )
     return parser
 
 
@@ -1025,6 +1070,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-cost-usd must be positive")
     if args.judge and args.judge_dry_run:
         parser.error("use either --judge or --judge-dry-run, not both")
+    if args.embedding_model != EMBEDDING_MODEL and not (
+        args.retrieval_only and args.pipeline == "naive"
+    ):
+        parser.error(
+            "--embedding-model other than the default is for --pipeline naive --retrieval-only "
+            "runs: a paid run with another model exists only if the change is kept"
+        )
     if args.retrieval == "rerank" and not args.retrieval_only:
         parser.error(
             "--retrieval rerank is for --retrieval-only runs: a paid, reranked run exists only "
@@ -1055,13 +1107,17 @@ def main(argv: list[str] | None = None) -> int:
             yes=args.yes,
             max_cost_usd=args.max_cost_usd,
             retrieval=args.retrieval,
+            embedding_model=args.embedding_model,
         )
         if isinstance(outcome, int):
             return outcome
         results, info, diagnostics = outcome
         # Vector files keep the name they had; others never match a vector file's name.
         retrieval_part = "" if args.retrieval == "vector" else f"-{args.retrieval}"
-        pipeline_name = args.pipeline + retrieval_part + RETRIEVAL_ONLY_SUFFIX
+        # The default model keeps the name it always had; another model's files carry its name.
+        model_slug = re.sub(r"[^a-z0-9]+", "-", args.embedding_model.lower())
+        model_part = "" if args.embedding_model == EMBEDDING_MODEL else f"-{model_slug}"
+        pipeline_name = args.pipeline + retrieval_part + model_part + RETRIEVAL_ONLY_SUFFIX
         report = build_report(
             results,
             pipeline_name=pipeline_name,

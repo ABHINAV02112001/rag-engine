@@ -20,11 +20,38 @@ from pydantic import SecretStr
 from src.common.models import EMBEDDING_DIMENSIONS
 from src.ingestion.chunking import EMBEDDING_MODEL
 
-# Dollars per million tokens for text-embedding-3-small, from OpenAI's pricing page (2026-11-27).
-EMBEDDING_PRICE_PER_MILLION = 0.02
 MAX_TEXTS_PER_REQUEST = 100
 MAX_TOKENS_PER_REQUEST = 100_000
 MAX_TOKENS_PER_TEXT = 8_192
+
+
+@dataclass(frozen=True)
+class EmbeddingModel:
+    """One way of making vectors: what is stored, what is asked of OpenAI, and what it costs."""
+
+    name: str  # stored with every vector (chunks.embedding_model, the cache key)
+    api_name: str  # sent to OpenAI as ``model``
+    dimensions: int | None  # sent as ``dimensions``; None means the setting is not sent at all
+    price_per_million: float  # dollars per million tokens
+
+
+# Prices are from OpenAI's pricing page (small 2026-11-27, large 2026-12-01). The large model is
+# asked for 1,536 numbers, which is the width of the vector column, and its stored name says so.
+SMALL = EmbeddingModel(EMBEDDING_MODEL, "text-embedding-3-small", None, 0.02)
+LARGE = EmbeddingModel("text-embedding-3-large@1536", "text-embedding-3-large", 1536, 0.13)
+EMBEDDING_MODELS: dict[str, EmbeddingModel] = {m.name: m for m in (SMALL, LARGE)}
+LARGE_EMBEDDING_MODEL = LARGE.name
+EMBEDDING_PRICE_PER_MILLION = SMALL.price_per_million  # of the default model
+
+
+def embedding_model(name: str) -> EmbeddingModel:
+    """The description of a stored model name. Unknown names are an error, not a guess."""
+    try:
+        return EMBEDDING_MODELS[name]
+    except KeyError:
+        raise ValueError(
+            f"unknown embedding model {name!r}; known: {sorted(EMBEDDING_MODELS)}"
+        ) from None
 
 
 class EmbeddingError(Exception):
@@ -45,8 +72,9 @@ class Embedder(Protocol):
     def embed_batch(self, texts: Sequence[str]) -> EmbeddingResult: ...
 
 
-def cost_usd(tokens: int) -> float:
-    return tokens * EMBEDDING_PRICE_PER_MILLION / 1_000_000
+def cost_usd(tokens: int, model: str = EMBEDDING_MODEL) -> float:
+    """Dollars for ``tokens`` with a stored model name (the small model unless told otherwise)."""
+    return tokens * embedding_model(model).price_per_million / 1_000_000
 
 
 def make_batches(
@@ -115,15 +143,23 @@ class OpenAIEmbedder:
     """Embeds with OpenAI. The key stays wrapped until it is handed to the client."""
 
     def __init__(self, api_key: SecretStr, model: str = EMBEDDING_MODEL) -> None:
-        self.model = model
+        self._spec = embedding_model(model)  # refuses an unknown name before a client is built
+        self.model = self._spec.name  # the name stored with every vector
+        # The model names the API's replies report, in the order first seen, for the record.
+        self.reported_models: list[str] = []
         # The library retries rate-limit and server errors with growing waits by itself.
         self._client = OpenAI(api_key=api_key.get_secret_value(), max_retries=6, timeout=120.0)
 
     def embed_batch(self, texts: Sequence[str]) -> EmbeddingResult:
+        request: dict[str, object] = {
+            "model": self._spec.api_name,
+            "input": list(texts),
+            "encoding_format": "float",
+        }
+        if self._spec.dimensions is not None:  # the small model never gets this setting
+            request["dimensions"] = self._spec.dimensions
         try:
-            response = self._client.embeddings.create(
-                model=self.model, input=list(texts), encoding_format="float"
-            )
+            response = self._client.embeddings.create(**request)
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             suffix = f" (status {status})" if status else ""
@@ -131,6 +167,9 @@ class OpenAIEmbedder:
                 f"embedding request failed: {type(exc).__name__}{suffix}"
             ) from None
 
+        reported = getattr(response, "model", None)
+        if isinstance(reported, str) and reported not in self.reported_models:
+            self.reported_models.append(reported)
         ordered = sorted(response.data, key=lambda item: item.index)
         vectors = [list(item.embedding) for item in ordered]
         if len(vectors) != len(texts):

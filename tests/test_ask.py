@@ -12,7 +12,7 @@ from src.common.db import make_engine
 from src.generation.answer import ABSTAIN_REPLY
 from src.generation.llm import LLMError, LLMResult
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import EmbeddingError, EmbeddingResult
+from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, EmbeddingError, EmbeddingResult
 from tests.conftest import alembic_config, temporary_database
 from tests.test_retrieval_vector import blend, unit
 from tests.test_retrieval_vector import store as store_chunks
@@ -260,3 +260,41 @@ def test_without_a_database_address_it_says_so_plainly_and_stops(monkeypatch, ca
     out = capsys.readouterr().out
     assert "DATABASE_URL is not set" in out and ".env.example" in out
     assert "SECRET QUESTION TEXT" not in out and "Traceback" not in out
+
+
+# --- the large model's rows are invisible to this command -----------------------------------------
+
+
+def test_a_workspace_that_holds_only_large_model_vectors_counts_as_having_no_documents(
+    command, session, capsys
+) -> None:
+    store(
+        session,
+        workspace="only-large",
+        document="doc",
+        model=LARGE_EMBEDDING_MODEL,
+        chunks=[(unit(0), [3], "LARGE ONLY TEXT")],
+    )
+    assert ask_module.main(["--workspace", "only-large", QUESTION]) == 2
+    out = capsys.readouterr().out
+    assert "No documents are stored in workspace 'only-large'" in out
+    assert FakeLLM.prompts == []  # the answer model was never asked
+
+
+def test_the_answer_and_its_sources_come_only_from_the_small_models_rows(
+    command, session, capsys
+) -> None:
+    store(
+        session,
+        workspace="w1",
+        document="WALMART_2019_10K",
+        model=LARGE_EMBEDDING_MODEL,
+        # Closer to the question than anything small, and on pages the small rows do not have.
+        chunks=[(unit(0), [77], "LARGE ROW TEXT"), (unit(0), [78], "ANOTHER LARGE ROW")],
+    )
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
+    out = capsys.readouterr().out
+    assert "1. WALMART_2019_10K, pages 4-5" in out and "2. WALMART_2019_10K, page 9" in out
+    assert "page 77" not in out and "page 78" not in out and "3." not in out
+    ((_, prompt),) = FakeLLM.prompts
+    assert "LARGE ROW TEXT" not in prompt and "ANOTHER LARGE ROW" not in prompt

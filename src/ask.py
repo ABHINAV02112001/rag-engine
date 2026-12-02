@@ -22,6 +22,7 @@ from src.common.models import Chunk
 from src.generation.answer import format_source
 from src.generation.llm import LLMError, OpenAILLM
 from src.generation.naive import TOP_K, NaivePipeline
+from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingError, OpenAIEmbedder
 
 
@@ -54,7 +55,12 @@ def main(argv: list[str] | None = None) -> int:
         with sessions() as session:
             session.execute(text("SELECT 1"))
             stored = session.scalar(
-                select(func.count()).select_from(Chunk).where(Chunk.workspace_id == args.workspace)
+                select(func.count())
+                .select_from(Chunk)
+                # Only the vectors this command searches with: another model's rows do not count.
+                .where(
+                    Chunk.workspace_id == args.workspace, Chunk.embedding_model == EMBEDDING_MODEL
+                )
             )
     except Exception as exc:
         print(

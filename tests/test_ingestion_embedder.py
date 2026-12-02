@@ -6,12 +6,17 @@ from pydantic import SecretStr
 
 import src.ingestion.embedder as embedder_module
 from src.common.models import EMBEDDING_DIMENSIONS
+from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
 from src.ingestion.embedder import (
+    EMBEDDING_MODELS,
+    EMBEDDING_PRICE_PER_MILLION,
+    LARGE_EMBEDDING_MODEL,
     EmbeddingError,
     EmbeddingResult,
     OpenAIEmbedder,
     cost_usd,
     embed_texts,
+    embedding_model,
     make_batches,
 )
 
@@ -289,3 +294,111 @@ def test_a_wrong_vector_count_still_counts_the_tokens_that_were_charged() -> Non
     with pytest.raises(EmbeddingError) as info:
         embed_texts(Broken(), ["a", "b"], [1, 1])
     assert info.value.billed_tokens == 5
+
+
+# --- the model descriptions: the small model exactly as it was, the large one new --------------
+
+
+def test_the_small_model_keeps_its_stored_name_and_sends_no_dimensions_setting() -> None:
+    assert EMBEDDING_MODEL == "text-embedding-3-small"
+    spec = embedding_model(EMBEDDING_MODEL)
+    assert (spec.name, spec.api_name, spec.dimensions, spec.price_per_million) == (
+        "text-embedding-3-small",
+        "text-embedding-3-small",
+        None,
+        0.02,
+    )
+    assert EMBEDDING_PRICE_PER_MILLION == 0.02
+
+
+def test_the_small_models_request_is_exactly_what_it_always_was(fake_openai) -> None:
+    fake_openai.reply = reply([vector(), vector()])
+    embedder = OpenAIEmbedder(SecretStr(KEY))
+    embedder.embed_batch(["one", "two"])
+    OpenAIEmbedder(SecretStr(KEY), EMBEDDING_MODEL).embed_batch(["one", "two"])
+    for request in fake_openai.requests:
+        assert request == {
+            "model": "text-embedding-3-small",
+            "input": ["one", "two"],
+            "encoding_format": "float",
+        }
+        assert list(request) == [
+            "model",
+            "input",
+            "encoding_format",
+        ]  # no more, no fewer, same order
+        assert "dimensions" not in request
+    assert embedder.model == "text-embedding-3-small"  # the name stored with every vector
+
+
+def test_the_large_models_request_names_the_api_model_and_sets_the_dimensions(fake_openai) -> None:
+    fake_openai.reply = reply([vector()])
+    embedder = OpenAIEmbedder(SecretStr(KEY), LARGE_EMBEDDING_MODEL)
+    embedder.embed_batch(["one"])
+    (request,) = fake_openai.requests
+    assert request == {
+        "model": "text-embedding-3-large",  # what OpenAI is asked for
+        "input": ["one"],
+        "encoding_format": "float",
+        "dimensions": 1536,
+    }
+    assert embedder.model == "text-embedding-3-large@1536"  # what is stored with the vector
+    assert LARGE_EMBEDDING_MODEL == "text-embedding-3-large@1536"
+
+
+def test_the_model_name_the_api_reports_is_recorded(fake_openai) -> None:
+    embedder = OpenAIEmbedder(SecretStr(KEY), LARGE_EMBEDDING_MODEL)
+    assert embedder.reported_models == []
+    for _ in range(2):
+        answer = reply([vector()])
+        answer.model = "text-embedding-3-large"
+        fake_openai.reply = answer
+        embedder.embed_batch(["one"])
+    other = reply([vector()])
+    other.model = "text-embedding-3-large-2026-12-01"
+    fake_openai.reply = other
+    embedder.embed_batch(["one"])
+    assert embedder.reported_models == [
+        "text-embedding-3-large",
+        "text-embedding-3-large-2026-12-01",
+    ]
+
+
+def test_a_reply_that_names_no_model_records_nothing(fake_openai) -> None:
+    fake_openai.reply = reply([vector()])  # this fake reply has no ``model`` at all
+    embedder = OpenAIEmbedder(SecretStr(KEY))
+    embedder.embed_batch(["one"])
+    assert embedder.reported_models == []
+
+
+def test_an_unknown_model_name_is_refused_before_a_client_is_built(fake_openai) -> None:
+    with pytest.raises(ValueError):
+        OpenAIEmbedder(SecretStr(KEY), "text-embedding-4")
+    with pytest.raises(ValueError):
+        embedding_model("text-embedding-3-large")  # the API name is not a stored name
+    assert fake_openai.created == []
+
+
+def test_the_large_model_costs_thirteen_cents_per_million_tokens() -> None:
+    assert cost_usd(1_000_000, LARGE_EMBEDDING_MODEL) == pytest.approx(0.13)
+    assert cost_usd(11_383_525, LARGE_EMBEDDING_MODEL) == pytest.approx(1.47985, abs=1e-5)
+    assert cost_usd(6_464, LARGE_EMBEDDING_MODEL) == pytest.approx(0.00084, abs=1e-5)
+    assert cost_usd(1_000_000, EMBEDDING_MODEL) == pytest.approx(0.02)
+    assert cost_usd(1_000_000) == pytest.approx(0.02)  # the default is still the small model
+    with pytest.raises(ValueError):
+        cost_usd(1, "unknown-model")
+
+
+def test_every_stored_name_is_listed_once_and_matches_its_description() -> None:
+    assert set(EMBEDDING_MODELS) == {"text-embedding-3-small", "text-embedding-3-large@1536"}
+    for name, spec in EMBEDDING_MODELS.items():
+        assert spec.name == name
+    assert EMBEDDING_MODELS[LARGE_EMBEDDING_MODEL].dimensions == EMBEDDING_DIMENSIONS
+
+
+def test_both_models_count_tokens_with_the_same_tokenizer() -> None:
+    small = TiktokenEncoder(embedding_model(EMBEDDING_MODEL).api_name)
+    large = TiktokenEncoder(embedding_model(LARGE_EMBEDDING_MODEL).api_name)
+    sample = "Net revenue for fiscal 2022 was 5.2 billion dollars."
+    assert small.name == large.name == "cl100k_base"
+    assert small.encode(sample) == large.encode(sample)
