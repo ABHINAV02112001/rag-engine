@@ -1450,6 +1450,48 @@ rules and thresholds themselves are not changed here.
 | Row 11, rule 1: "at least 10 of the 42 answers" | 10 of 42 (U falls by 0.050, 10 of 189) | 10 of 31; the 0.050 line is a share of 189 and stays 10 questions |
 | Row 12, observation: multi-section "correct" for row 1 | 0.158 (6 of 38) | 0.158 (6 of 38), unchanged |
 
+### Result of the baseline as a graph: it reproduces row 1
+
+Row 1's pipeline now also runs as a graph of steps (`src/agent/graph.py`, LangGraph): embed the
+question, retrieve the top 5 by vector search, then generate one answer, or reply "I don't know"
+without a model call when no passage is found. Each step calls the same functions as the naive
+pipeline, so the prompts, the models and the settings are row 1's. The steps later rows may add
+(route, rewrite, citation, verify, retry) are all off; none is built yet. While every new step is
+off, the graph uses row 1's answer-cache key, and a test fails if a step is switched on while the
+key is unchanged.
+
+The check (`uv run python -m eval.run --pipeline graph`, commit `c827bae`, score file
+`20261203T025330Z_golden+financebench_graph.json`) compares the graph with row 1, question by
+question, on all 197 questions:
+
+| Check | What is compared | Result |
+| --- | --- | --- |
+| A, exact | answer text and "I don't know"; retrieved chunks (document, pages, rank, chunk id); recall@5 and MRR; correctness and faithfulness under `v1`/`f1` and under `v2`/`f2` | 0 differences over 197 questions |
+| B, the retrieve step run again | the top 5 from stored question vectors, against row 1's | 194 of 197 identical; differing: `fb-00552`, `fb-01488`, `nist-02` |
+| C, the prompt | the prompt the graph would send from its own top 5, against the prompt built from row 1's stored chunks | 194 of 197 identical; differing: the same three |
+
+With the check A answers: recall@5 0.503, MRR 0.331; 70 "I don't know" of 189 answerable; 8 of 8
+unanswerable questions refused; 0 errors; with `v2`/`f2`, 97 correct, CS 81 (0.429) and U 31
+(0.164), as recorded for row 1 above.
+
+The three differences in checks B and C were allowed before the run, and only there. Row 1 embedded
+each question live and did not keep the vectors; the stored question vectors differ from them
+slightly by rounding, which changes the order of the top 5 for `nist-02` and `fb-01488` and the
+chunk at rank 5 for `fb-00552`, as the earlier retrieval-only reproduction of row 1 recorded. In
+check C no prompt differs where the chunks are the same.
+
+The check made no paid calls. The answer model was replaced by a stand-in that refuses every call;
+answers, question vectors and verdicts came from the caches (197 answers, 197 vectors, 476
+verdicts), and the database was only read. The answer cache, the judge cache, the held-out lock and
+the judge-fix spend file are unchanged.
+
+A first run of the same check (score file `20261203T024508Z_golden+financebench_graph.json`) gave
+the same results but stopped with an error while printing its summary, after the score file was
+written: the summary needed a field the check did not record. That was fixed (commit `c827bae`) and
+the check was run again.
+
+Row 10 builds on this graph.
+
 ### The baseline as a graph (a check, not a row)
 
 The row 1 pipeline is run as a graph of steps, with every new step off and the prompts byte for
