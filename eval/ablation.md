@@ -1151,6 +1151,9 @@ Golden "correct" is 37 of 39 (0.949). Mean latency 1.41 s per question.
     supported. Row 1: 0.339.
   - **U** (unsupported answer): an answer was given, not "I don't know", and the judge finds it
     unsupported. Row 1: 0.222.
+- **Baseline.** For every comparison from row 10 on, the baseline is row 1 judged with `v2` and
+  `f2` (CS 0.429, U 0.164, as recorded in "Row 1 judged again with `v2` and `f2`"); the figures
+  judged with `v1` and `f1` are kept as history.
 
 ### Must stay unchanged from row 1
 
@@ -1160,8 +1163,8 @@ Golden "correct" is 37 of 39 (0.949). Mean latency 1.41 s per question.
 - Vector search only: top 5 by exact cosine distance, filtered by workspace and embedding model;
   5 passages given to the answer model.
 - The answer model `gpt-6.1-terra`, reasoning effort `none`, at most 600 output tokens.
-- The judge `gpt-6-luna` with correctness prompt `v1` and faithfulness prompt `f1`, unless the
-  judge fix below changes it.
+- The judge `gpt-6-luna` with correctness prompt `v2` and faithfulness prompt `f2`, by the
+  recorded decision after the failed calibration (instead of `v1` and `f1`).
 - No wrapping of retrieved text as untrusted data (that is Phase 5).
 - No tracing.
 - Every row's score file records its commit, with a clean working tree.
@@ -1491,8 +1494,8 @@ At most two retries. After that, unsupported claims are dropped or the system sa
 
 **Kept only if all of these hold:**
 
-1. U falls by at least 0.050, which means at least 10 of the 42 answers (10 of 189 is 0.053; 9 is
-   0.048 and fails), and the 95% interval of the change lies entirely below 0;
+1. U falls by at least 0.050, which means at least 10 of the 31 answers without support (10 of
+   189 is 0.053; 9 is 0.048 and fails), and the 95% interval of the change lies entirely below 0;
 2. CS falls by at most 0.020;
 3. golden "correct" falls by at most one question;
 4. at least 7 of the 8 unanswerable questions are still refused;
