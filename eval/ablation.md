@@ -1345,6 +1345,32 @@ Only the 119 answers that were not "I don't know" are judged, so row 1 needs 119
 not 189; the other 70 count as not correct without a call. Cap: $2.00 for the whole judge fix.
 Stop points: after the held-out test, and again after row 1 is judged again.
 
+### Result of the judge fix: fails the held-out test
+
+The fix (correctness prompt `v2`, faithfulness prompt `f2`, `gpt-6-luna`, reasoning effort
+`none`) was run on the 30 design answers and then, once, on the 20 held-out answers, with the
+prompt texts unchanged between the two runs. The labels are the same as above: one person, the
+project's author, labelled the 50 answers against the written guide. As stated above, the held-out
+set was not blind to the person designing the fix.
+
+| | Old judge (`v1`, `f1`) | New judge (`v2`, `f2`) | Pass mark | Result |
+| --- | --- | --- | --- | --- |
+| Held-out 20, correctness | 14 | **16** | 17 | **fail** |
+| Held-out 20, faithfulness | 13 | **16** | 17 | **fail** |
+| Design 30, correctness (information only) | 23 | 25 | | |
+| Design 30, faithfulness (information only) | 17 | 19 | | |
+| All 50, correctness | 37 | 41 | 43 | |
+| All 50, faithfulness | 30 | 35 | 40 | |
+
+The labeller's "no" marks that the new judge marks "yes": for faithfulness, 1 of 5 on the held-out
+set and 1 of 2 on the design set; for correctness, none on either set.
+
+The fix fails the registered rule. No second attempt is allowed under that rule. The held-out lock
+records `passed: false`, so row 1 has not been judged again with `v2` and `f2`. Spent on the judge
+fix: $0.0269 of the $2.00 cap.
+
+The decision on how to continue is open. No later step relies on this judge until it is made.
+
 ### The baseline as a graph (a check, not a row)
 
 The row 1 pipeline is run as a graph of steps, with every new step off and the prompts byte for
