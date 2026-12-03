@@ -1016,3 +1016,133 @@ def test_fix_agreement_counts_the_labellers_no_marks_turned_to_yes():
         "new_judge_yes_on_labeller_no": 2,  # a, b
         "of_which_old_judge_said_no": 1,  # a
     }
+
+
+# --- re-judging row 1 after a failed calibration, by recorded decision ---------------------------
+
+NOTES_WITH_DECISION = f"# Ablation table\n\n{calibrate.DECISION_HEADING}\n\nThe work continues.\n"
+NOTES_WITHOUT_DECISION = "# Ablation table\n\nNothing decided yet.\n"
+
+
+def failed_calibration(tmp_path):
+    """Design and held-out stages run, with labels all "no" and a judge all "yes": a failed test."""
+    ctx = fix_context(tmp_path, label_yes=False)
+    llm = FakeLLM()
+    calibrate.fix_design(ctx, llm.factory)
+    calibrate.fix_held_out(ctx, llm.factory)
+    assert calibrate.read_lock(ctx.out_dir)["passed"] is False
+    return ctx, llm
+
+
+def head(notes):
+    return lambda: ("a" * 40, notes)
+
+
+def test_after_a_failed_calibration_rejudge_still_refuses_without_the_flag(tmp_path):
+    ctx, llm = failed_calibration(tmp_path)
+    calls = len(llm.users)
+    with pytest.raises(ValueError, match="recorded as passed"):
+        calibrate.fix_rejudge(ctx, llm.factory, head_reader=head(NOTES_WITH_DECISION))
+    assert len(llm.users) == calls
+    assert not (ctx.out_dir / calibrate.FIX_OVERRIDE_NAME).exists()
+
+
+def test_the_flag_needs_the_decision_committed(tmp_path):
+    ctx, llm = failed_calibration(tmp_path)
+    calls = len(llm.users)
+    with pytest.raises(ValueError, match="not committed"):
+        calibrate.fix_rejudge(
+            ctx,
+            llm.factory,
+            accept_failed_calibration=True,
+            head_reader=head(NOTES_WITHOUT_DECISION),
+        )
+    assert len(llm.users) == calls
+    assert not (ctx.out_dir / calibrate.FIX_OVERRIDE_NAME).exists()
+
+
+def test_the_flag_rejudges_records_the_override_and_leaves_the_lock_untouched(tmp_path):
+    ctx, llm = failed_calibration(tmp_path)
+    lock_path = ctx.out_dir / calibrate.FIX_LOCK_NAME
+    lock_before = lock_path.read_bytes()
+    calls = len(llm.users)
+    result = calibrate.fix_rejudge(
+        ctx, llm.factory, accept_failed_calibration=True, head_reader=head(NOTES_WITH_DECISION)
+    )
+    assert lock_path.read_bytes() == lock_before
+    assert calibrate.read_lock(ctx.out_dir)["passed"] is False
+    assert len(llm.users) == calls + 138 and len(result["verdicts"]) == 119
+    assert result["held_out_passed"] is False
+    record = json.loads((ctx.out_dir / calibrate.FIX_OVERRIDE_NAME).read_text(encoding="utf-8"))
+    (entry,) = record["entries"]
+    assert entry["commit"] == "a" * 40 and entry["at"] and entry["lock"]["passed"] is False
+    assert entry["decision_heading"] == calibrate.DECISION_HEADING
+    ledger = json.loads((ctx.out_dir / calibrate.FIX_SPEND_NAME).read_text(encoding="utf-8"))
+    assert [e["stage"] for e in ledger["entries"]] == ["design", "held-out", "rejudge"]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"passed": True},  # the lock says passed, the result file says failed
+        {"correctness_agree": 20},  # a count changed
+    ],
+)
+def test_an_edited_lock_is_refused(tmp_path, edit):
+    ctx, llm = failed_calibration(tmp_path)
+    lock_path = ctx.out_dir / calibrate.FIX_LOCK_NAME
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_path.write_text(json.dumps(lock | edit), encoding="utf-8")
+    calls = len(llm.users)
+    for flag in (False, True):
+        with pytest.raises(ValueError, match="may have been edited|recorded as passed"):
+            calibrate.fix_rejudge(
+                ctx,
+                llm.factory,
+                accept_failed_calibration=flag,
+                head_reader=head(NOTES_WITH_DECISION),
+            )
+    assert len(llm.users) == calls
+    assert not (ctx.out_dir / calibrate.FIX_OVERRIDE_NAME).exists()
+
+
+def test_a_lock_edited_to_passed_is_refused_even_without_the_flag(tmp_path):
+    ctx, llm = failed_calibration(tmp_path)
+    lock_path = ctx.out_dir / calibrate.FIX_LOCK_NAME
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_path.write_text(json.dumps(lock | {"passed": True}), encoding="utf-8")
+    with pytest.raises(ValueError, match="may have been edited"):
+        calibrate.fix_rejudge(ctx, llm.factory)
+
+
+def test_the_flag_does_not_lift_the_cap(tmp_path):
+    ctx, llm = failed_calibration(tmp_path)
+    ledger_path = ctx.out_dir / calibrate.FIX_SPEND_NAME
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["entries"].append({"stage": "other", "cost_usd": 1.99})
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    calls = len(llm.users)
+    with pytest.raises(ValueError, match="cap"):
+        calibrate.fix_rejudge(
+            ctx, llm.factory, accept_failed_calibration=True, head_reader=head(NOTES_WITH_DECISION)
+        )
+    assert len(llm.users) == calls
+
+
+def test_the_flag_is_only_for_the_rejudge_stage(tmp_path):
+    ctx = fix_context(tmp_path)
+    with pytest.raises(ValueError, match="only for the rejudge stage"):
+        calibrate.run_fix_stage(
+            ctx, "held-out", True, FakeLLM().factory, accept_failed_calibration=True
+        )
+
+
+def test_read_head_reads_the_committed_notes():
+    commit, notes = calibrate.read_head()
+    assert re.fullmatch(r"[0-9a-f]{40}", commit)
+    assert notes.startswith("# Ablation table")
+
+
+def test_the_decision_heading_is_written_in_the_notes():
+    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    assert calibrate.DECISION_HEADING in notes

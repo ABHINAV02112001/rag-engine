@@ -14,7 +14,8 @@ calibration", before any label was made. This file carries them out in three com
                    design     judge the 30 design answers (decides nothing)
                    held-out   judge the 20 held-out answers, exactly once (decides)
                    rejudge    judge all of row 1's judged answers again; only after a passed
-                              held-out test
+                              held-out test, or with --accept-failed-calibration once the decision
+                              to continue is committed in eval/ablation.md
                  Every paid stage needs --yes, checks the $2.00 cap before it starts and before
                  every call, and records what it spent.
 
@@ -40,6 +41,7 @@ import html
 import json
 import random
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -701,6 +703,10 @@ FIX_DESIGN_NAME = "fix_design.json"
 FIX_HELD_OUT_NAME = "fix_held_out.json"
 FIX_LOCK_NAME = "fix_held_out.lock.json"
 ROW1_REJUDGED_NAME = "row1_rejudged_v2_f2.json"
+FIX_OVERRIDE_NAME = "fix_rejudge_override.json"
+# The section of eval/ablation.md that records the decision to continue after the failed
+# calibration. --accept-failed-calibration needs it in the committed file (HEAD).
+DECISION_HEADING = "### Decision after the failed judge calibration"
 ABSTAIN_REPLY = "I don't know."  # as in src/generation/answer.py; a test checks they match
 
 # Builds the real model call for a given usage counter (replaced by a fake in tests).
@@ -1054,19 +1060,93 @@ def rejudge_summary(
     }
 
 
-def fix_rejudge(ctx: FixContext, invoke_factory: InvokeFactory) -> dict[str, Any]:
-    """Judge all of row 1's judged answers with v2 and f2, only after a passed held-out test."""
+# (commit hash, text of eval/ablation.md) as committed in HEAD. Replaced by a fake in tests.
+HeadReader = Callable[[], tuple[str, str]]
+
+
+def read_head() -> tuple[str, str]:
+    """The HEAD commit and eval/ablation.md as committed there (not the working tree)."""
+    root = EVAL_DIR.parent
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    notes = subprocess.run(
+        ["git", "show", "HEAD:eval/ablation.md"], cwd=root, capture_output=True, check=True
+    ).stdout.decode("utf-8")
+    return commit, notes
+
+
+def check_lock_matches_result(ctx: FixContext, lock: Mapping[str, Any]) -> None:
+    """Stop if the lock does not say what the held-out result file says, or what the pass mark
+    gives for its counts: either file may have been edited."""
+    path = ctx.out_dir / FIX_HELD_OUT_NAME
+    if not path.exists():
+        raise ValueError("the held-out result file is missing, so the lock cannot be checked")
+    result = _read_json(path)
+    counts = (
+        result["agreement"]["correctness"]["agree_new_judge"],
+        result["agreement"]["faithfulness"]["agree_new_judge"],
+    )
+    recomputed = all(c >= FIX_PASS_MARK for c in counts)
+    found = (lock.get("passed"), lock.get("correctness_agree"), lock.get("faithfulness_agree"))
+    if found != (result["passed"], *counts) or result["passed"] != recomputed:
+        raise ValueError(
+            "the held-out lock does not match the held-out result; it may have been edited"
+        )
+
+
+def fix_rejudge(
+    ctx: FixContext,
+    invoke_factory: InvokeFactory,
+    *,
+    accept_failed_calibration: bool = False,
+    head_reader: HeadReader = read_head,
+) -> dict[str, Any]:
+    """Judge all of row 1's judged answers with v2 and f2.
+
+    Only after a passed held-out test, or, when the test failed, with
+    ``accept_failed_calibration`` and the decision to continue committed in eval/ablation.md. The
+    lock is never written here: it keeps saying what the held-out test gave. An override is
+    recorded in its own file, with the time and the commit.
+    """
     lock = read_lock(ctx.out_dir)
-    if lock is None or lock.get("status") != "finished" or lock.get("passed") is not True:
-        raise ValueError("row 1 is judged again only after the held-out test is recorded as passed")
+    refused = "row 1 is judged again only after the held-out test is recorded as passed"
+    if lock is None or lock.get("status") != "finished":
+        raise ValueError(refused)
+    passed = lock.get("passed") is True
+    if not passed and not accept_failed_calibration:
+        raise ValueError(refused)
+    check_lock_matches_result(ctx, lock)
+    override = None
+    if not passed:
+        commit, notes = head_reader()
+        if DECISION_HEADING not in notes:
+            raise ValueError(
+                "the decision to continue after the failed calibration is not committed in "
+                "eval/ablation.md"
+            )
+        override = {
+            "accepted_failed_calibration": True,
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "commit": commit,
+            "decision_heading": DECISION_HEADING,
+            "lock": dict(lock),
+        }
     ids = ctx.all_judged()
     check_fix_cap(ctx, "rejudge")
+    if override is not None:
+        path = ctx.out_dir / FIX_OVERRIDE_NAME
+        record = _read_json(path) if path.exists() else {"entries": []}
+        record["entries"].append(override)
+        _write_json(path, record)
     new = _paid_stage(ctx, "rejudge", ids, invoke_factory)
     result = {
         "stage": "rejudge",
         "prompts": {"correctness": "v2", "faithfulness": "f2"},
         "model": FIX_MODEL,
         "reasoning_effort": FIX_EFFORT,
+        "held_out_passed": passed,
+        "override": override,
         "summary": rejudge_summary(ctx.run, new),
         "verdicts": new,
     }
@@ -1122,9 +1202,15 @@ def _real_invoke_factory() -> InvokeFactory:
 
 
 def run_fix_stage(
-    ctx: FixContext, stage: str, yes: bool, invoke_factory: InvokeFactory | None
+    ctx: FixContext,
+    stage: str,
+    yes: bool,
+    invoke_factory: InvokeFactory | None,
+    accept_failed_calibration: bool = False,
 ) -> int:
     """The fix command. Without --yes a paid stage only prints its plan and sends nothing."""
+    if accept_failed_calibration and stage != "rejudge":
+        raise ValueError("--accept-failed-calibration is only for the rejudge stage")
     if stage == "dry-run" or not yes:
         _print_fix_plan(fix_dry_run(ctx), spent_so_far(ctx.out_dir))
         if stage != "dry-run":
@@ -1143,7 +1229,7 @@ def run_fix_stage(
             "PASS" if result["passed"] else "FAIL",
         )
     else:
-        result = fix_rejudge(ctx, factory)
+        result = fix_rejudge(ctx, factory, accept_failed_calibration=accept_failed_calibration)
         for name, sc in result["summary"].items():
             print(
                 f"{name}: correct {sc['correct']} of {sc['answerable']}, CS {sc['cs']} "
@@ -1186,6 +1272,11 @@ def build_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("fix", help="the registered judge fix: dry-run, design, held-out, rejudge")
     f.add_argument("stage", choices=["dry-run", *FIX_STAGES])
     f.add_argument("--yes", action="store_true", help="confirm that a paid stage may spend")
+    f.add_argument(
+        "--accept-failed-calibration",
+        action="store_true",
+        help="rejudge only: run after a failed held-out test, once the decision is committed",
+    )
     f.add_argument("--run-file", type=Path, default=ROW1_RUN_FILE)
     f.add_argument("--labels", type=Path, default=LABELS_FILE)
     f.add_argument("--verdicts", type=Path, default=CALIBRATION_DIR / VERDICTS_NAME)
@@ -1262,7 +1353,13 @@ def main(argv: list[str] | None = None) -> int:
             out.parent.mkdir(parents=True, exist_ok=True)
             _write_json(out, result)
         elif args.command == "fix":
-            return run_fix_stage(load_fix_context(args), args.stage, args.yes, None)
+            return run_fix_stage(
+                load_fix_context(args),
+                args.stage,
+                args.yes,
+                None,
+                accept_failed_calibration=args.accept_failed_calibration,
+            )
         else:
             write_demo(args.out_dir)
             names = f"{DEMO_PAGE_NAME}, {DEMO_SAMPLE_NAME} and {DEMO_VERDICTS_NAME}"
