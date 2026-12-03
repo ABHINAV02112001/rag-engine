@@ -1371,6 +1371,25 @@ fix: $0.0269 of the $2.00 cap.
 
 The decision on how to continue is open. No later step relies on this judge until it is made.
 
+### Decision after the failed judge calibration
+
+The work continues with the revised judge (`gpt-6-luna`, correctness prompt `v2`, faithfulness
+prompt `f2`) for all later rows. Its calibration result stands as not passed: on all 50 labelled
+answers it agrees with the labeller on 41 for correctness (pass mark 43) and on 35 for faithfulness
+(pass mark 40); on the 20 held-out answers on 16 and 16 (pass mark 17 on both).
+
+The reason: it agrees with the labeller more often than the old judge on both measures, and every
+row is graded by the same judge, so comparisons between rows stay like for like.
+
+- Row 1 is judged again with `v2` and `f2`, so the baseline and the later rows use the same judge.
+  The earlier row 1 scores from `v1` and `f1` stay in these notes as history; later rows are
+  compared with the new row 1 numbers only.
+- Any keep or drop decision close to its pre-registered line is checked by hand against the
+  labeller's marks before it is final.
+- The 10 answers labelled again about a week after the first labelling are reported for
+  information only.
+- The public write-up states the judge's measured agreement and that it did not meet its pass mark.
+
 ### The baseline as a graph (a check, not a row)
 
 The row 1 pipeline is run as a graph of steps, with every new step off and the prompts byte for
