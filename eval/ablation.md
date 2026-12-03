@@ -1390,6 +1390,63 @@ row is graded by the same judge, so comparisons between rows stay like for like.
   information only.
 - The public write-up states the judge's measured agreement and that it did not meet its pass mark.
 
+### Row 1 judged again with `v2` and `f2`
+
+Row 1's saved answers were judged again with the revised judge (`gpt-6-luna`, correctness prompt
+`v2`, faithfulness prompt `f2`, reasoning effort `none`). The answers, the passages and the
+retrieval are unchanged; only the judge differs. The held-out lock still records `passed: false`;
+the run was allowed by the decision above, recorded with its time and commit (`32d89f2`) in a
+separate override file. 119 answers were judged: 138 paid calls and 100 taken from the cache (the
+50 labelled answers already judged in the design and held-out stages). The 70 "I don't know"
+answers were not sent and count as not correct, as before. Cost $0.0372; the judge fix spent
+$0.0641 in all, of the $2.00 cap.
+
+The earlier row 1 numbers (judged with `v1` and `f1`) stay in these notes as history. Later rows
+are compared with the new numbers only.
+
+On the 189 answerable questions:
+
+| Judge's verdict | `v1`, `f1` (history) | `v2`, `f2` (new) |
+| --- | --- | --- |
+| Correct and supported | 64 (0.339) | 81 (0.429) |
+| Correct but unsupported | 28 (0.148) | 16 (0.085) |
+| Wrong but supported | 13 (0.069) | 7 (0.037) |
+| Wrong and unsupported | 14 (0.074) | 15 (0.079) |
+| "I don't know" | 70 (0.370) | 70 (0.370) |
+| Correct | 92 of 189 (0.487) | 97 of 189 (0.513) |
+| Faithfulness (of the 119 judged) | 77 of 119 (0.647) | 88 of 119 (0.739) |
+| CS | 0.339 | 0.429 |
+| U (answered without support) | 42 (0.222) | 31 (0.164) |
+
+By set:
+
+| Set | Judge | Correct | Faithfulness | CS | CU | WS | WU | "I don't know" | U |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| golden (39) | `v1`, `f1` | 37 (0.949) | 31 of 38 (0.816) | 30 | 7 | 1 | 0 | 1 | 7 (0.179) |
+| golden (39) | `v2`, `f2` | 37 (0.949) | 37 of 38 (0.974) | 37 | 0 | 0 | 1 | 1 | 1 (0.026) |
+| financebench (150) | `v1`, `f1` | 55 (0.367) | 46 of 81 (0.568) | 34 | 21 | 12 | 14 | 69 | 35 (0.233) |
+| financebench (150) | `v2`, `f2` | 60 (0.400) | 51 of 81 (0.630) | 44 | 16 | 7 | 14 | 69 | 30 (0.200) |
+
+CU is correct but unsupported, WS wrong but supported, WU wrong and unsupported.
+
+Verdicts that changed, of the 119 judged answers: correctness 5 (all from "no" to "yes");
+faithfulness 37 (24 from "no" to "yes", 13 from "yes" to "no"). All 8 unanswerable questions are
+still refused; they are not judged.
+
+Numbers in the rules above that were written from the `v1`, `f1` counts, with the new counts. The
+rules and thresholds themselves are not changed here.
+
+| Where | Written from `v1`, `f1` | With `v2`, `f2` |
+| --- | --- | --- |
+| The row to beat: the verdict table | 64 / 28 / 13 / 14 / 70 | 81 / 16 / 7 / 15 / 70 |
+| The row to beat: answers without support | 42 (0.222) | 31 (0.164) |
+| The row to beat: golden "correct" | 37 of 39 (0.949) | 37 of 39 (0.949), unchanged |
+| Common settings: CS for row 1 | 0.339 | 0.429 |
+| Common settings: U for row 1 | 0.222 | 0.164 |
+| Must stay unchanged: the judge | `v1` and `f1` | `v2` and `f2`, by the decision above |
+| Row 11, rule 1: "at least 10 of the 42 answers" | 10 of 42 (U falls by 0.050, 10 of 189) | 10 of 31; the 0.050 line is a share of 189 and stays 10 questions |
+| Row 12, observation: multi-section "correct" for row 1 | 0.158 (6 of 38) | 0.158 (6 of 38), unchanged |
+
 ### The baseline as a graph (a check, not a row)
 
 The row 1 pipeline is run as a graph of steps, with every new step off and the prompts byte for
