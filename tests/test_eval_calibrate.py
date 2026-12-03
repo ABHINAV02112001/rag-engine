@@ -69,6 +69,7 @@ def fake_run(sizes: dict[str, int] = ROW1_SIZES, abstained: int = 3) -> dict:
                 {
                     "id": qid,
                     "dataset": "golden" if n % 2 else "financebench",
+                    "is_unanswerable": False,
                     "judged": True,
                     "abstained": False,
                     "answer_text": f"Model answer {qid}.",
@@ -89,6 +90,7 @@ def fake_run(sizes: dict[str, int] = ROW1_SIZES, abstained: int = 3) -> dict:
             {
                 "id": f"q-{n:03d}",
                 "dataset": "financebench",
+                "is_unanswerable": False,
                 "judged": False,
                 "abstained": True,
                 "answer_text": "I don't know.",
@@ -705,3 +707,312 @@ def test_the_report_refuses_demo_labels_without_demo(tmp_path):
     assert report(labels, verdicts, demo=True)["passed"] is None
     with pytest.raises(ValueError):
         report(labels, verdicts)  # 5 answers, not the 50
+
+
+# --- the judge fix: prompts v2 and f2 ----------------------------------------------------------
+
+from eval.judge import (  # noqa: E402
+    SYSTEM_PROMPT_V2,
+    JudgeUsage,
+)
+
+
+class FakeLLM:
+    """Stands in for the model: records every user message, bills 1,000 input and 50 output
+    tokens per call ($0.000125 at gpt-6-luna's prices), and can fail on a given call."""
+
+    def __init__(self, correct: bool = True, supported: bool = True, fail_on: int | None = None):
+        self.correct, self.supported, self.fail_on = correct, supported, fail_on
+        self.users: list[str] = []
+        self.factories = 0
+
+    def factory(self, usage: JudgeUsage):
+        self.factories += 1
+
+        def invoke(system: str, user: str) -> JudgeVerdict:
+            if self.fail_on is not None and len(self.users) + 1 == self.fail_on:
+                usage.input_tokens += 1000  # billed, then failed
+                raise calibrate.JudgeError("model call failed: Timeout")
+            self.users.append(user)
+            usage.input_tokens += 1000
+            usage.output_tokens += 50
+            verdict = self.correct if system == SYSTEM_PROMPT_V2 else self.supported
+            return JudgeVerdict(correct=verdict, reason="fake")
+
+        return invoke
+
+
+def fix_context(tmp_path: Path, run: dict | None = None, label_yes: bool = True):
+    """A context like the real one: 50 drawn answers with the judge's groups and the labels."""
+    run = run or fake_run()
+    answers = judged_answers(run)
+    sample = draw_sample(answers)
+    by_id = {a.id: a for a in answers}
+    old = {
+        i: {
+            "id": i,
+            "group": by_id[i].group,
+            "judge_correct": by_id[i].judge_correct,
+            "judge_supported": by_id[i].judge_supported,
+        }
+        for i in sample
+    }
+    labels = {
+        i: {"id": i, "correct": label_yes, "supported": label_yes, "reason": ""} for i in sample
+    }
+    _, held = calibrate.split_labelled({i: v["group"] for i, v in old.items()})
+    return calibrate.FixContext(
+        run=run,
+        labels=labels,
+        old=old,
+        questions=fake_questions(run),
+        fetch_texts=fake_fetch,
+        cache=filled_cache(tmp_path, run),
+        out_dir=tmp_path / "calibration",
+        expected_held_out=held,
+    )
+
+
+def test_the_split_takes_five_per_group_with_the_seed():
+    groups = {f"q-{n:02d}": GROUPS[n % 4] for n in range(50)}
+    design, held = calibrate.split_labelled(groups)
+    assert len(held) == 20 and len(design) == 30 and not set(held) & set(design)
+    assert {g: sum(groups[i] == g for i in held) for g in GROUPS} == dict.fromkeys(GROUPS, 5)
+    rng = random.Random(20261201)
+    expected = []
+    for g in GROUPS:
+        expected += rng.sample(sorted(i for i in groups if groups[i] == g), 5)
+    assert held == sorted(expected)
+    assert calibrate.split_labelled(groups, seed=1)[1] != held
+
+
+def test_the_registered_held_out_ids_are_the_ones_in_the_notes():
+    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    block = notes.split("- Held out (20):", 1)[1].split("- Design (30):", 1)[0]
+    assert tuple(re.findall(r"`([^`]+)`", block)) == calibrate.HELD_OUT_IDS
+    assert (calibrate.FIX_CAP_USD, calibrate.FIX_PASS_MARK) == (2.00, 17)
+    assert (calibrate.FIX_MODEL, calibrate.FIX_EFFORT) == ("gpt-6-luna", "none")
+
+
+def test_the_abstain_reply_matches_the_answer_module():
+    from src.generation.answer import ABSTAIN_REPLY
+
+    assert calibrate.ABSTAIN_REPLY == ABSTAIN_REPLY
+
+
+def test_a_split_that_differs_from_the_registered_one_stops(tmp_path):
+    ctx = fix_context(tmp_path)
+    ctx.expected_held_out = calibrate.HELD_OUT_IDS  # the real ids are not in the fake run
+    with pytest.raises(ValueError, match="differs from the one registered"):
+        ctx.split()
+
+
+def test_the_dry_run_sends_nothing_and_counts_each_call_once(tmp_path):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    assert calibrate.run_fix_stage(ctx, "dry-run", yes=False, invoke_factory=llm.factory) == 0
+    assert llm.factories == 0 and llm.users == []
+    plan = calibrate.fix_dry_run(ctx)
+    assert [(p["stage"], p["calls"], p["cached"]) for p in plan] == [
+        ("design", 60, 0),
+        ("held-out", 40, 0),
+        ("rejudge", 138, 100),  # the 50 labelled answers were already counted
+    ]
+    assert all(p["input_tokens"] > 0 for p in plan)
+    assert not (ctx.out_dir / calibrate.FIX_SPEND_NAME).exists()
+
+
+def test_a_paid_stage_without_yes_only_prints_its_plan(tmp_path, capsys):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    assert calibrate.run_fix_stage(ctx, "held-out", yes=False, invoke_factory=llm.factory) == 0
+    assert "Nothing was sent" in capsys.readouterr().out
+    assert llm.factories == 0 and not (ctx.out_dir / calibrate.FIX_LOCK_NAME).exists()
+
+
+def test_design_held_out_and_rejudge_in_order(tmp_path, capsys):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    calibrate.run_fix_stage(ctx, "design", yes=True, invoke_factory=llm.factory)
+    assert len(llm.users) == 60
+    design = json.loads((ctx.out_dir / calibrate.FIX_DESIGN_NAME).read_text(encoding="utf-8"))
+    assert design["decides"] is False and len(design["verdicts"]) == 30
+
+    calibrate.run_fix_stage(ctx, "held-out", yes=True, invoke_factory=llm.factory)
+    assert len(llm.users) == 100
+    lock = calibrate.read_lock(ctx.out_dir)
+    assert lock["status"] == "finished" and lock["passed"] is True  # all-yes labels, all-yes judge
+    assert "Held-out test (pass mark 17 of 20 on both): PASS" in capsys.readouterr().out
+
+    calibrate.run_fix_stage(ctx, "rejudge", yes=True, invoke_factory=llm.factory)
+    assert len(llm.users) == 100 + 138  # the 50 labelled answers come from the cache
+    out = json.loads((ctx.out_dir / calibrate.ROW1_REJUDGED_NAME).read_text(encoding="utf-8"))
+    assert len(out["verdicts"]) == 119
+    old, new = out["summary"]["old_judge"], out["summary"]["new_judge"]
+    # The fake run: 64 / 28 / 13 / 14 by group, 3 "I don't know", 122 answerable.
+    assert (old["correct"], old["cs"], old["u"], old["judged"]) == (92, 64, 42, 119)
+    assert (new["correct"], new["cs"], new["u"], new["answerable"]) == (119, 119, 0, 122)
+    ledger = json.loads((ctx.out_dir / calibrate.FIX_SPEND_NAME).read_text(encoding="utf-8"))
+    assert [e["stage"] for e in ledger["entries"]] == ["design", "held-out", "rejudge"]
+    assert calibrate.spent_so_far(ctx.out_dir) == pytest.approx(238 * 0.000125)
+
+
+def test_i_dont_know_answers_are_never_sent(tmp_path):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    calibrate.run_fix_stage(ctx, "design", yes=True, invoke_factory=llm.factory)
+    calibrate.run_fix_stage(ctx, "held-out", yes=True, invoke_factory=llm.factory)
+    calibrate.run_fix_stage(ctx, "rejudge", yes=True, invoke_factory=llm.factory)
+    assert llm.users and not any("I don't know." in u for u in llm.users)
+    # An "I don't know" answer that is somehow marked as judged is refused before any call.
+    item = PageItem("q-x", "Q?", "R.", "I don't know.", ("P",))
+    judge = calibrate.RevisedJudge(
+        "gpt-6-luna",
+        "none",
+        llm.factory(JudgeUsage()),
+        JudgeUsage(),
+        JudgeCache(tmp_path / "c.jsonl"),
+        cap_usd=2.0,
+    )
+    before = len(llm.users)
+    with pytest.raises(ValueError, match="never judged"):
+        calibrate.judge_items([PageItem("q-y", "Q?", "R.", "Fine.", ("P",)), item], judge)
+    assert len(llm.users) == before
+
+
+def test_the_held_out_test_needs_the_design_stage_first(tmp_path):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    with pytest.raises(ValueError, match="design stage"):
+        calibrate.fix_held_out(ctx, llm.factory)
+    assert llm.users == [] and calibrate.read_lock(ctx.out_dir) is None
+
+
+def test_the_held_out_test_runs_only_once(tmp_path):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    calibrate.fix_design(ctx, llm.factory)
+    calibrate.fix_held_out(ctx, llm.factory)
+    calls = len(llm.users)
+    with pytest.raises(calibrate.HeldOutAlreadyRun):
+        calibrate.fix_held_out(ctx, llm.factory)
+    assert len(llm.users) == calls
+
+
+def test_a_lock_alone_blocks_the_held_out_test(tmp_path):
+    """Whatever the lock says, and even with no result file, the test is not run again."""
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    calibrate.fix_design(ctx, llm.factory)
+    calls = len(llm.users)
+    for status in ("started", "failed", "finished"):
+        (ctx.out_dir / calibrate.FIX_LOCK_NAME).write_text(
+            json.dumps({"status": status}), encoding="utf-8"
+        )
+        with pytest.raises(calibrate.HeldOutAlreadyRun):
+            calibrate.fix_held_out(ctx, llm.factory)
+    assert len(llm.users) == calls
+    assert not (ctx.out_dir / calibrate.FIX_HELD_OUT_NAME).exists()
+
+
+def test_a_failed_held_out_run_is_recorded_and_cannot_be_retried(tmp_path):
+    ctx = fix_context(tmp_path)
+    calibrate.fix_design(ctx, FakeLLM().factory)
+    failing = FakeLLM(fail_on=3)
+    with pytest.raises(calibrate.JudgeError):
+        calibrate.fix_held_out(ctx, failing.factory)
+    assert calibrate.read_lock(ctx.out_dir)["status"] == "failed"
+    # The money of the failed run is recorded: 2 good calls and 1 billed failure.
+    entry = json.loads((ctx.out_dir / calibrate.FIX_SPEND_NAME).read_text(encoding="utf-8"))[
+        "entries"
+    ][-1]
+    assert (entry["stage"], entry["paid_calls"], entry["input_tokens"]) == ("held-out", 2, 3000)
+    with pytest.raises(calibrate.HeldOutAlreadyRun):
+        calibrate.fix_held_out(ctx, FakeLLM().factory)
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        None,
+        {"status": "started"},
+        {"status": "failed"},
+        {"status": "finished", "passed": False},
+        {"status": "finished", "passed": "yes"},
+    ],
+)
+def test_row1_is_judged_again_only_after_a_passed_held_out_test(tmp_path, lock):
+    ctx = fix_context(tmp_path)
+    llm = FakeLLM()
+    if lock is not None:
+        ctx.out_dir.mkdir(parents=True)
+        (ctx.out_dir / calibrate.FIX_LOCK_NAME).write_text(json.dumps(lock), encoding="utf-8")
+    with pytest.raises(ValueError, match="only after the held-out test is recorded as passed"):
+        calibrate.fix_rejudge(ctx, llm.factory)
+    assert llm.users == []
+
+
+def test_a_failing_held_out_result_is_recorded_as_failed(tmp_path):
+    ctx = fix_context(tmp_path, label_yes=False)  # labels all "no", the fake judge all "yes"
+    llm = FakeLLM()
+    calibrate.fix_design(ctx, llm.factory)
+    result = calibrate.fix_held_out(ctx, llm.factory)
+    assert result["passed"] is False and calibrate.read_lock(ctx.out_dir)["passed"] is False
+    a = result["agreement"]["faithfulness"]
+    assert (a["agree_new_judge"], a["labeller_no"], a["new_judge_yes_on_labeller_no"]) == (
+        0,
+        20,
+        20,
+    )
+    with pytest.raises(ValueError, match="recorded as passed"):
+        calibrate.fix_rejudge(ctx, llm.factory)
+
+
+def test_a_stage_that_could_pass_the_cap_does_not_start(tmp_path):
+    ctx = fix_context(tmp_path)
+    ctx.out_dir.mkdir(parents=True)
+    ledger = {"cap_usd": 2.0, "entries": [{"stage": "design", "cost_usd": 1.99}]}
+    (ctx.out_dir / calibrate.FIX_SPEND_NAME).write_text(json.dumps(ledger), encoding="utf-8")
+    llm = FakeLLM()
+    with pytest.raises(ValueError, match="cap"):
+        calibrate.fix_design(ctx, llm.factory)
+    assert llm.factories == 0
+
+
+def test_the_cap_also_stops_paid_calls_midway(tmp_path, monkeypatch):
+    """Even if the stage's estimate was too low, no call is made that could pass the cap."""
+    ctx = fix_context(tmp_path)
+    monkeypatch.setattr(calibrate, "check_fix_cap", lambda ctx, stage: {})
+    ctx.out_dir.mkdir(parents=True)
+    ledger = {"cap_usd": 2.0, "entries": [{"stage": "design", "cost_usd": 1.9994}]}
+    (ctx.out_dir / calibrate.FIX_SPEND_NAME).write_text(json.dumps(ledger), encoding="utf-8")
+    llm = FakeLLM()
+    with pytest.raises(calibrate.JudgeError, match="cap"):
+        calibrate.fix_design(ctx, llm.factory)
+    assert 0 < len(llm.users) < 60
+    assert calibrate.spent_so_far(ctx.out_dir) <= 2.0
+
+
+def test_fix_agreement_counts_the_labellers_no_marks_turned_to_yes():
+    ids = ["a", "b", "c", "d"]
+    labels = {
+        i: {"correct": c, "supported": c}
+        for i, c in zip(ids, [False, False, True, False], strict=True)
+    }
+    old = {
+        i: {"judge_correct": c, "judge_supported": c}
+        for i, c in zip(ids, [False, True, True, False], strict=True)
+    }
+    new = {
+        i: {"correct": c, "supported": c}
+        for i, c in zip(ids, [True, True, True, False], strict=True)
+    }
+    a = calibrate.fix_agreement(ids, labels, old, new)["correctness"]
+    assert a == {
+        "n": 4,
+        "agree_old_judge": 3,  # a, c, d
+        "agree_new_judge": 2,  # c, d
+        "labeller_no": 3,  # a, b, d
+        "new_judge_yes_on_labeller_no": 2,  # a, b
+        "of_which_old_judge_said_no": 1,  # a
+    }

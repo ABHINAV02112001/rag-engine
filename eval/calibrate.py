@@ -9,6 +9,14 @@ calibration", before any label was made. This file carries them out in three com
   import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
   report         compare the labels with the judge's verdicts and apply the pass marks
   demo           write a demo page from made-up answers, to try the page before the real one
+  fix            the registered judge fix (prompts v2 and f2), in four stages:
+                   dry-run    count calls, tokens and dollars; sends nothing
+                   design     judge the 30 design answers (decides nothing)
+                   held-out   judge the 20 held-out answers, exactly once (decides)
+                   rejudge    judge all of row 1's judged answers again; only after a passed
+                              held-out test
+                 Every paid stage needs --yes, checks the $2.00 cap before it starts and before
+                 every call, and records what it spent.
 
 import-marks and report take --demo to work on the demo files instead. Demo marks have their own
 format and "demo-" ids, and the demo can never write eval/judge_labels_v0.json.
@@ -35,10 +43,25 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eval.judge import JudgeCache, cache_key, faithfulness_cache_key
+from eval.judge import (
+    JudgeCache,
+    JudgeError,
+    JudgeUsage,
+    RevisedJudge,
+    build_faithfulness_prompt_f2,
+    build_prompt_v2,
+    cache_key,
+    cache_key_v2,
+    estimate_cost,
+    estimate_tokens,
+    faithfulness_cache_key,
+    faithfulness_cache_key_f2,
+    make_openai_invoke,
+)
 from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, percentile
 
 EVAL_DIR = Path(__file__).parent
@@ -658,6 +681,479 @@ def _print_measure(name: str, m: Mapping[str, Any]) -> None:
         print(f"  {group}: {g['agree']} of {g['n']}")
 
 
+# --- the judge fix (registered in eval/ablation.md, "Judge fix: settings fixed before any call") -
+
+FIX_MODEL = "gpt-6-luna"  # unchanged: the fix is a prompt revision, not a model change
+FIX_EFFORT = "none"
+FIX_CAP_USD = 2.00  # for the whole judge fix: design, held-out and re-judging row 1
+FIX_PASS_MARK = 17  # of the 20 held-out answers, on both measures
+HELD_OUT_PER_GROUP = 5
+# The split as written in eval/ablation.md. The tool recomputes it and stops if it differs.
+HELD_OUT_IDS = (
+    "fb-00215", "fb-00299", "fb-00460", "fb-00651", "fb-00723",
+    "fb-00790", "fb-00859", "fb-00956", "fb-00995", "fb-01009",
+    "fb-01319", "fb-01482", "fb-01488", "fb-01490", "fb-01902",
+    "fb-10420", "nist-13", "paper-03", "paper-08", "paper-11",
+)  # fmt: skip
+FIX_STAGES = ("design", "held-out", "rejudge")
+FIX_SPEND_NAME = "fix_spend.json"
+FIX_DESIGN_NAME = "fix_design.json"
+FIX_HELD_OUT_NAME = "fix_held_out.json"
+FIX_LOCK_NAME = "fix_held_out.lock.json"
+ROW1_REJUDGED_NAME = "row1_rejudged_v2_f2.json"
+ABSTAIN_REPLY = "I don't know."  # as in src/generation/answer.py; a test checks they match
+
+# Builds the real model call for a given usage counter (replaced by a fake in tests).
+InvokeFactory = Callable[[JudgeUsage], Callable[[str, str], Any]]
+
+
+class HeldOutAlreadyRun(ValueError):
+    """The held-out test has been started before. It is never run a second time."""
+
+
+def split_labelled(groups: Mapping[str, str], seed: int = SEED) -> tuple[list[str], list[str]]:
+    """(design, held_out): one generator on the seed takes 5 held-out ids from each group.
+
+    The groups are taken in the order of GROUP_QUOTAS, each from its sorted ids.
+    """
+    rng = random.Random(seed)
+    held: list[str] = []
+    for group in GROUP_QUOTAS:
+        members = sorted(i for i in groups if groups[i] == group)
+        if len(members) < HELD_OUT_PER_GROUP:
+            raise ValueError(f"group {group} has fewer than {HELD_OUT_PER_GROUP} labelled answers")
+        held.extend(rng.sample(members, HELD_OUT_PER_GROUP))
+    held_set = set(held)
+    return sorted(i for i in groups if i not in held_set), sorted(held)
+
+
+@dataclass
+class FixContext:
+    """Everything the fix stages read. Built from local files and a read-only database read."""
+
+    run: Mapping[str, Any]
+    labels: Mapping[str, Mapping[str, Any]]  # question id -> the labeller's marks
+    old: Mapping[str, Mapping[str, Any]]  # question id -> row 1's verdicts and group
+    questions: Mapping[str, tuple[str, str]]
+    fetch_texts: FetchTexts
+    cache: JudgeCache
+    out_dir: Path
+    expected_held_out: Sequence[str] | None = HELD_OUT_IDS
+
+    def split(self) -> tuple[list[str], list[str]]:
+        if set(self.labels) != set(self.old) or len(self.labels) != SAMPLE_SIZE:
+            raise ValueError(
+                f"the labels and the verdicts must cover the same {SAMPLE_SIZE} answers"
+            )
+        design, held = split_labelled({i: v["group"] for i, v in self.old.items()})
+        if self.expected_held_out is not None and held != sorted(self.expected_held_out):
+            raise ValueError(
+                "the held-out split differs from the one registered in eval/ablation.md"
+            )
+        return design, held
+
+    def all_judged(self) -> list[str]:
+        return [a.id for a in judged_answers(self.run)]
+
+
+def _is_abstention(answer: str) -> bool:
+    return not answer.strip() or answer.strip() == ABSTAIN_REPLY
+
+
+def items_for(ctx: FixContext, ids: Sequence[str]) -> list[PageItem]:
+    """The texts of these answers, checked against row 1's own cache keys (the text it judged)."""
+    answers = {a.id: a for a in judged_answers(ctx.run)}
+    missing = [i for i in ids if i not in answers]
+    if missing:
+        raise ValueError(f"{len(missing)} answers were not judged in row 1 and cannot be judged")
+    workspaces = {c: WORKSPACES[answers[i].dataset] for i in ids for c in answers[i].chunk_ids}
+    texts = ctx.fetch_texts(sorted(workspaces), workspaces)
+    items = page_items(ids, answers, ctx.questions, texts)
+    judge = ctx.run["run"]["judge"]
+    check_against_judge_cache(
+        items, answers, ctx.cache, judge["model"], judge.get("reasoning_effort")
+    )
+    return items
+
+
+def _fix_calls(item: PageItem) -> list[tuple[str, str, str]]:
+    """(cache key, system, user) of the two v2/f2 calls for one answer."""
+    c_system, c_user = build_prompt_v2(item.question, item.reference, item.answer)
+    f_system, f_user = build_faithfulness_prompt_f2(item.question, item.passages, item.answer)
+    return [
+        (
+            cache_key_v2(FIX_MODEL, FIX_EFFORT, item.question, item.reference, item.answer),
+            c_system,
+            c_user,
+        ),
+        (
+            faithfulness_cache_key_f2(
+                FIX_MODEL, FIX_EFFORT, item.question, item.passages, item.answer
+            ),
+            f_system,
+            f_user,
+        ),
+    ]
+
+
+def fix_dry_run(ctx: FixContext) -> list[dict[str, Any]]:
+    """What each stage would send, in order. A call already saved, or counted for an earlier
+    stage, is free. Nothing is sent anywhere."""
+    design, held = ctx.split()
+    stages = {"design": design, "held-out": held, "rejudge": ctx.all_judged()}
+    items = {item.id: item for item in items_for(ctx, stages["rejudge"])}
+    seen: set[str] = set()
+    plan = []
+    for name, ids in stages.items():
+        calls = cached = tokens = 0
+        for qid in ids:
+            if _is_abstention(items[qid].answer):
+                raise ValueError(f"question {qid}: an 'I don't know' answer is never judged")
+            for key, system, user in _fix_calls(items[qid]):
+                if ctx.cache.get(key) is not None or key in seen:
+                    cached += 1
+                else:
+                    seen.add(key)
+                    calls += 1
+                    tokens += estimate_tokens(system) + estimate_tokens(user)
+        estimate = estimate_cost(FIX_MODEL, calls, tokens)
+        plan.append(
+            {
+                "stage": name,
+                "answers": len(ids),
+                "calls": calls,
+                "cached": cached,
+                "input_tokens": tokens,
+                "low_usd": estimate.low_usd,
+                "high_usd": estimate.high_usd,
+            }
+        )
+    return plan
+
+
+def read_spend(out_dir: Path) -> dict[str, Any]:
+    path = out_dir / FIX_SPEND_NAME
+    if not path.exists():
+        return {"cap_usd": FIX_CAP_USD, "entries": []}
+    return _read_json(path)
+
+
+def spent_so_far(out_dir: Path) -> float:
+    return sum(entry["cost_usd"] for entry in read_spend(out_dir)["entries"])
+
+
+def _record_spend(out_dir: Path, stage: str, judge: RevisedJudge) -> None:
+    ledger = read_spend(out_dir)
+    ledger["entries"].append(
+        {
+            "stage": stage,
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "paid_calls": judge.calls,
+            "cache_hits": judge.cache_hits,
+            "input_tokens": judge.usage.input_tokens,
+            "output_tokens": judge.usage.output_tokens,
+            "cost_usd": judge.spent_usd() - judge.spent_before,
+        }
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(out_dir / FIX_SPEND_NAME, ledger)
+
+
+def check_fix_cap(ctx: FixContext, stage: str) -> dict[str, Any]:
+    """Refuse a stage unless what was spent, plus the high estimate of this stage and every later
+    one, stays within the cap."""
+    plan = fix_dry_run(ctx)
+    remaining = plan[[p["stage"] for p in plan].index(stage) :]
+    high = sum(p["high_usd"] for p in remaining)
+    spent = spent_so_far(ctx.out_dir)
+    if spent + high > FIX_CAP_USD:
+        raise ValueError(
+            f"spent ${spent:.4f} plus a high estimate of ${high:.4f} for the stages left "
+            f"would pass the ${FIX_CAP_USD:.2f} cap"
+        )
+    return {"spent_usd": spent, "high_usd_left": high, "plan": plan}
+
+
+def judge_items(items: Sequence[PageItem], judge: RevisedJudge) -> dict[str, dict[str, Any]]:
+    """Judge each answer on both measures. "I don't know" answers are refused before any call."""
+    for item in items:
+        if _is_abstention(item.answer):
+            raise ValueError(f"question {item.id}: an 'I don't know' answer is never judged")
+    verdicts = {}
+    for item in items:
+        graded = judge.grade(item.question, item.reference, item.answer)
+        checked = judge.check_faithfulness(item.question, item.passages, item.answer)
+        verdicts[item.id] = {
+            "correct": graded.correct,
+            "correct_reason": graded.reason,
+            "supported": checked.correct,
+            "supported_reason": checked.reason,
+        }
+    return verdicts
+
+
+def _paid_stage(
+    ctx: FixContext, stage: str, ids: Sequence[str], invoke_factory: InvokeFactory
+) -> dict[str, dict[str, Any]]:
+    items = items_for(ctx, ids)
+    usage = JudgeUsage()
+    judge = RevisedJudge(
+        FIX_MODEL,
+        FIX_EFFORT,
+        invoke_factory(usage),
+        usage,
+        ctx.cache,
+        cap_usd=FIX_CAP_USD,
+        spent_before=spent_so_far(ctx.out_dir),
+    )
+    try:
+        return judge_items(items, judge)
+    finally:
+        _record_spend(ctx.out_dir, stage, judge)  # also when a call fails: the money is spent
+
+
+def fix_agreement(
+    ids: Sequence[str],
+    labels: Mapping[str, Mapping[str, Any]],
+    old: Mapping[str, Mapping[str, Any]],
+    new: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, int]]:
+    """Agreement with the labels for the old and the new judge, and the labeller's "no" marks
+    the new judge marks "yes" (with how many of those the old judge had marked "no")."""
+    result = {}
+    for measure, label_key, old_key, new_key in (
+        ("correctness", "correct", "judge_correct", "correct"),
+        ("faithfulness", "supported", "judge_supported", "supported"),
+    ):
+        labeller_no = [i for i in ids if not labels[i][label_key]]
+        new_yes = [i for i in labeller_no if new[i][new_key]]
+        result[measure] = {
+            "n": len(ids),
+            "agree_old_judge": sum(labels[i][label_key] == old[i][old_key] for i in ids),
+            "agree_new_judge": sum(labels[i][label_key] == new[i][new_key] for i in ids),
+            "labeller_no": len(labeller_no),
+            "new_judge_yes_on_labeller_no": len(new_yes),
+            "of_which_old_judge_said_no": sum(1 for i in new_yes if not old[i][old_key]),
+        }
+    return result
+
+
+def fix_design(ctx: FixContext, invoke_factory: InvokeFactory) -> dict[str, Any]:
+    """Judge the 30 design answers. Reported for information; it decides nothing."""
+    design, _ = ctx.split()
+    check_fix_cap(ctx, "design")
+    new = _paid_stage(ctx, "design", design, invoke_factory)
+    result = {
+        "stage": "design",
+        "decides": False,
+        "prompts": {"correctness": "v2", "faithfulness": "f2"},
+        "ids": design,
+        "agreement": fix_agreement(design, ctx.labels, ctx.old, new),
+        "verdicts": new,
+    }
+    _write_json(ctx.out_dir / FIX_DESIGN_NAME, result)
+    return result
+
+
+def read_lock(out_dir: Path) -> dict[str, Any] | None:
+    path = out_dir / FIX_LOCK_NAME
+    return _read_json(path) if path.exists() else None
+
+
+def fix_held_out(ctx: FixContext, invoke_factory: InvokeFactory) -> dict[str, Any]:
+    """Judge the 20 held-out answers, exactly once, and apply the pass rule.
+
+    A lock record is created (atomically) before the first call. If it already exists, whatever it
+    says, the test is not run again.
+    """
+    _, held = ctx.split()
+    if not (ctx.out_dir / FIX_DESIGN_NAME).exists():
+        raise ValueError("the design stage has not been run")
+    lock_path = ctx.out_dir / FIX_LOCK_NAME
+    if lock_path.exists():
+        raise HeldOutAlreadyRun(
+            f"the held-out test was already started ({read_lock(ctx.out_dir)}); "
+            "it is never run twice"
+        )
+    check_fix_cap(ctx, "held-out")
+    started = datetime.now(UTC).isoformat(timespec="seconds")
+    try:
+        with lock_path.open("x", encoding="utf-8") as f:
+            f.write(json.dumps({"status": "started", "started_at": started}) + "\n")
+    except FileExistsError:
+        raise HeldOutAlreadyRun(
+            "the held-out test was already started; it is never run twice"
+        ) from None
+    try:
+        new = _paid_stage(ctx, "held-out", held, invoke_factory)
+    except Exception as exc:
+        _write_json(
+            lock_path, {"status": "failed", "started_at": started, "error": type(exc).__name__}
+        )
+        raise
+    agreement = fix_agreement(held, ctx.labels, ctx.old, new)
+    passed = all(agreement[m]["agree_new_judge"] >= FIX_PASS_MARK for m in agreement)
+    result = {
+        "stage": "held-out",
+        "decides": True,
+        "prompts": {"correctness": "v2", "faithfulness": "f2"},
+        "pass_mark": FIX_PASS_MARK,
+        "passed": passed,
+        "ids": held,
+        "agreement": agreement,
+        "verdicts": new,
+    }
+    _write_json(ctx.out_dir / FIX_HELD_OUT_NAME, result)
+    _write_json(
+        lock_path,
+        {
+            "status": "finished",
+            "started_at": started,
+            "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "passed": passed,
+            "correctness_agree": agreement["correctness"]["agree_new_judge"],
+            "faithfulness_agree": agreement["faithfulness"]["agree_new_judge"],
+        },
+    )
+    return result
+
+
+def rejudge_summary(
+    run: Mapping[str, Any], new: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Row 1's scores with the old judge and with the new one, over the answerable questions.
+
+    CS: correct and every claim supported. U: an answer was given (not "I don't know") and it is
+    unsupported. "I don't know" answers count as not correct and were never judged.
+    """
+    answerable = [r for r in run["results"] if not r["is_unanswerable"]]
+    n = len(answerable)
+
+    def scores(correct: Callable[[Any], bool], supported: Callable[[Any], bool]) -> dict[str, Any]:
+        judged = [r for r in answerable if r["judged"]]
+        c = sum(1 for r in judged if correct(r))
+        f = sum(1 for r in judged if supported(r))
+        cs = sum(1 for r in judged if correct(r) and supported(r))
+        u = sum(1 for r in judged if not supported(r))
+        return {
+            "answerable": n,
+            "judged": len(judged),
+            "correct": c,
+            "correct_rate": c / n,
+            "supported": f,
+            "faithfulness_rate": f / len(judged) if judged else None,
+            "cs": cs,
+            "cs_rate": cs / n,
+            "u": u,
+            "u_rate": u / n,
+        }
+
+    return {
+        "old_judge": scores(lambda r: r["correct"], lambda r: r["faithful"]),
+        "new_judge": scores(lambda r: new[r["id"]]["correct"], lambda r: new[r["id"]]["supported"]),
+    }
+
+
+def fix_rejudge(ctx: FixContext, invoke_factory: InvokeFactory) -> dict[str, Any]:
+    """Judge all of row 1's judged answers with v2 and f2, only after a passed held-out test."""
+    lock = read_lock(ctx.out_dir)
+    if lock is None or lock.get("status") != "finished" or lock.get("passed") is not True:
+        raise ValueError("row 1 is judged again only after the held-out test is recorded as passed")
+    ids = ctx.all_judged()
+    check_fix_cap(ctx, "rejudge")
+    new = _paid_stage(ctx, "rejudge", ids, invoke_factory)
+    result = {
+        "stage": "rejudge",
+        "prompts": {"correctness": "v2", "faithfulness": "f2"},
+        "model": FIX_MODEL,
+        "reasoning_effort": FIX_EFFORT,
+        "summary": rejudge_summary(ctx.run, new),
+        "verdicts": new,
+    }
+    _write_json(ctx.out_dir / ROW1_REJUDGED_NAME, result)
+    return result
+
+
+def _print_fix_plan(plan: Sequence[Mapping[str, Any]], spent: float) -> None:
+    for p in plan:
+        print(
+            f"{p['stage']}: {p['answers']} answers, {p['calls']} new calls ({p['cached']} free), "
+            f"{p['input_tokens']:,} input tokens, ${p['low_usd']:.4f} to ${p['high_usd']:.4f}"
+        )
+    low = sum(p["low_usd"] for p in plan)
+    high = sum(p["high_usd"] for p in plan)
+    print(f"total: ${low:.4f} to ${high:.4f}; spent so far ${spent:.4f}; cap ${FIX_CAP_USD:.2f}")
+
+
+def _print_fix_agreement(agreement: Mapping[str, Mapping[str, int]]) -> None:
+    for measure, a in agreement.items():
+        print(
+            f"{measure}: new judge agrees on {a['agree_new_judge']} of {a['n']} "
+            f"(old judge {a['agree_old_judge']}); of the labeller's {a['labeller_no']} 'no' marks, "
+            f"the new judge says 'yes' on {a['new_judge_yes_on_labeller_no']} "
+            f"({a['of_which_old_judge_said_no']} of them were 'no' from the old judge)"
+        )
+
+
+def load_fix_context(args: argparse.Namespace) -> FixContext:
+    from eval.datasets import load_datasets
+
+    labels = {x["id"]: x for x in _read_json(args.labels)["labels"]}
+    old = {x["id"]: x for x in _read_json(args.verdicts)["items"]}
+    questions = {q.id: (q.question, q.expected_answer or "") for q in load_datasets(DATASETS)}
+    return FixContext(
+        run=_read_json(args.run_file),
+        labels=labels,
+        old=old,
+        questions=questions,
+        fetch_texts=fetch_chunk_texts,
+        cache=JudgeCache(args.judge_cache),
+        out_dir=args.out_dir,
+    )
+
+
+def _real_invoke_factory() -> InvokeFactory:
+    from src.common.config import get_settings
+
+    key = get_settings().openai_api_key
+    if key is None:
+        raise JudgeError("OPENAI_API_KEY is not set in .env")
+    return lambda usage: make_openai_invoke(FIX_MODEL, FIX_EFFORT, key, usage)
+
+
+def run_fix_stage(
+    ctx: FixContext, stage: str, yes: bool, invoke_factory: InvokeFactory | None
+) -> int:
+    """The fix command. Without --yes a paid stage only prints its plan and sends nothing."""
+    if stage == "dry-run" or not yes:
+        _print_fix_plan(fix_dry_run(ctx), spent_so_far(ctx.out_dir))
+        if stage != "dry-run":
+            print(f"Nothing was sent. Add --yes to run the {stage} stage.")
+        return 0
+    factory = invoke_factory or _real_invoke_factory()
+    if stage == "design":
+        result = fix_design(ctx, factory)
+        _print_fix_agreement(result["agreement"])
+        print("Design set: for information only; it decides nothing.")
+    elif stage == "held-out":
+        result = fix_held_out(ctx, factory)
+        _print_fix_agreement(result["agreement"])
+        print(
+            f"Held-out test (pass mark {FIX_PASS_MARK} of 20 on both):",
+            "PASS" if result["passed"] else "FAIL",
+        )
+    else:
+        result = fix_rejudge(ctx, factory)
+        for name, sc in result["summary"].items():
+            print(
+                f"{name}: correct {sc['correct']} of {sc['answerable']}, CS {sc['cs']} "
+                f"({sc['cs_rate']:.3f}), U {sc['u']} ({sc['u_rate']:.3f}), supported "
+                f"{sc['supported']} of {sc['judged']}"
+            )
+    print(f"Spent on the judge fix so far: ${spent_so_far(ctx.out_dir):.4f} of ${FIX_CAP_USD:.2f}")
+    return 0
+
+
 # --- command line ------------------------------------------------------------------------------
 
 
@@ -686,6 +1182,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("demo", help="write the demo page from made-up answers (reads nothing)")
     d.add_argument("--out-dir", type=Path, default=CALIBRATION_DIR)
+
+    f = sub.add_parser("fix", help="the registered judge fix: dry-run, design, held-out, rejudge")
+    f.add_argument("stage", choices=["dry-run", *FIX_STAGES])
+    f.add_argument("--yes", action="store_true", help="confirm that a paid stage may spend")
+    f.add_argument("--run-file", type=Path, default=ROW1_RUN_FILE)
+    f.add_argument("--labels", type=Path, default=LABELS_FILE)
+    f.add_argument("--verdicts", type=Path, default=CALIBRATION_DIR / VERDICTS_NAME)
+    f.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
+    f.add_argument("--out-dir", type=Path, default=CALIBRATION_DIR)
     return parser
 
 
@@ -756,11 +1261,13 @@ def main(argv: list[str] | None = None) -> int:
                 print("Calibration:", "PASS" if result["passed"] else "FAIL")
             out.parent.mkdir(parents=True, exist_ok=True)
             _write_json(out, result)
+        elif args.command == "fix":
+            return run_fix_stage(load_fix_context(args), args.stage, args.yes, None)
         else:
             write_demo(args.out_dir)
             names = f"{DEMO_PAGE_NAME}, {DEMO_SAMPLE_NAME} and {DEMO_VERDICTS_NAME}"
             print(f"Wrote {names} to {args.out_dir}")
-    except (ValueError, KeyError, OSError) as exc:
+    except (ValueError, KeyError, OSError, JudgeError) as exc:
         print(f"Stopped: {exc}", file=sys.stderr)
         return 1
     return 0

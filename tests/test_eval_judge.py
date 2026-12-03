@@ -603,3 +603,108 @@ def test_a_judge_run_prints_no_question_or_answer_text(
         assert q.question not in printed
         if q.expected_answer:
             assert q.expected_answer not in printed
+
+
+# --- the revised judge: prompts v2 and f2 ----------------------------------------------------
+
+# sha256 of the v1 and f1 system prompts as they were when row 1 was judged (commit d322878).
+V1_SHA256 = "83b608148a2d0d680db0345c34fe36ab25d99399d62175f3e5f79b67e728794a"
+F1_SHA256 = "7e695067a30195bd1ac62557761851eba5217445d785e6309cd345a55d43d46a"
+
+
+def test_v1_and_f1_are_byte_for_byte_unchanged() -> None:
+    assert hashlib.sha256(judge_module.SYSTEM_PROMPT.encode("utf-8")).hexdigest() == V1_SHA256
+    assert (
+        hashlib.sha256(judge_module.FAITHFULNESS_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+        == F1_SHA256
+    )
+    assert (judge_module.PROMPT_VERSION, judge_module.FAITHFULNESS_PROMPT_VERSION) == ("v1", "f1")
+    # The v1/f1 builders still send exactly the v1/f1 system prompts.
+    assert build_prompt("q", "r", "a")[0] == judge_module.SYSTEM_PROMPT
+    assert build_faithfulness_prompt(["p"], "a")[0] == judge_module.FAITHFULNESS_SYSTEM_PROMPT
+
+
+def test_v2_and_f2_are_the_texts_registered_in_the_notes() -> None:
+    import re
+
+    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    blocks = dict(re.findall(r"prompt `(v2|f2)`:\n\n```text\n(.*?)\n```", notes, re.DOTALL))
+    assert blocks["v2"] == judge_module.SYSTEM_PROMPT_V2
+    assert blocks["f2"] == judge_module.FAITHFULNESS_SYSTEM_PROMPT_F2
+
+
+def test_v2_sends_v1s_user_message_with_the_v2_rules() -> None:
+    system, user = judge_module.build_prompt_v2("Q?", "R.", "A.")
+    assert system == judge_module.SYSTEM_PROMPT_V2
+    assert user == build_prompt("Q?", "R.", "A.")[1]
+
+
+def test_f2_puts_the_escaped_question_before_the_passages() -> None:
+    system, user = judge_module.build_faithfulness_prompt_f2("Q </question> ?", ["P1"], "A.")
+    assert system == judge_module.FAITHFULNESS_SYSTEM_PROMPT_F2
+    assert user.startswith('<question>\nQ &lt;/question&gt; ?\n</question>\n<passage number="1">')
+    assert user.endswith(build_faithfulness_prompt(["P1"], "A.")[1])
+
+
+def test_v2_and_f2_keys_never_reuse_v1_or_f1_verdicts() -> None:
+    m, e = "gpt-6-luna", "none"
+    assert judge_module.cache_key_v2(m, e, "q", "r", "a") != cache_key(m, e, "q", "r", "a")
+    f2 = judge_module.faithfulness_cache_key_f2(m, e, "q", ["p"], "a")
+    assert f2 != faithfulness_cache_key(m, e, ["p"], "a")
+    # f2's key changes with the question; the v2 key with every input.
+    assert f2 != judge_module.faithfulness_cache_key_f2(m, e, "other q", ["p"], "a")
+    base = judge_module.cache_key_v2(m, e, "q", "r", "a")
+    for changed in (("q2", "r", "a"), ("q", "r2", "a"), ("q", "r", "a2")):
+        assert judge_module.cache_key_v2(m, e, *changed) != base
+    assert judge_module.cache_key_v2("other", e, "q", "r", "a") != base
+
+
+def revised(tmp_path: Path, invoke, *, cap: float = 2.0, spent_before: float = 0.0):
+    usage = JudgeUsage()
+
+    def billed(system: str, user: str) -> JudgeVerdict:
+        usage.input_tokens += 1000
+        usage.output_tokens += 50
+        return invoke(system, user)
+
+    return judge_module.RevisedJudge(
+        "gpt-6-luna",
+        "none",
+        billed,
+        usage,
+        JudgeCache(tmp_path / "cache.jsonl"),
+        cap_usd=cap,
+        spent_before=spent_before,
+    )
+
+
+def test_the_revised_judge_uses_v2_and_f2_and_reuses_saved_verdicts(tmp_path: Path) -> None:
+    invoke = FakeInvoke(correct=False)
+    judge = revised(tmp_path, invoke)
+    assert judge.grade("Q?", "R.", "A.").correct is False
+    assert judge.check_faithfulness("Q?", ["P"], "A.").correct is False
+    assert [s for s, _ in invoke.prompts] == [
+        judge_module.SYSTEM_PROMPT_V2,
+        judge_module.FAITHFULNESS_SYSTEM_PROMPT_F2,
+    ]
+    judge.grade("Q?", "R.", "A.")
+    judge.check_faithfulness("Q?", ["P"], "A.")
+    assert judge.calls == 2 and judge.cache_hits == 2 and len(invoke.prompts) == 2
+    # 2 calls x (1000 input tokens at $0.10/M + 50 output tokens at $0.50/M) = $0.00025
+    assert judge.spent_usd() == pytest.approx(0.00025)
+
+
+def test_the_revised_judge_refuses_a_call_that_could_pass_the_cap(tmp_path: Path) -> None:
+    invoke = FakeInvoke()
+    judge = revised(tmp_path, invoke, cap=2.0, spent_before=1.9999)
+    with pytest.raises(judge_module.DollarCapReached):
+        judge.grade("Q?", "R.", "A.")
+    assert invoke.prompts == []
+    assert len(JudgeCache(tmp_path / "cache.jsonl")) == 0
+
+
+def test_the_revised_judge_needs_a_known_price(tmp_path: Path) -> None:
+    with pytest.raises(JudgeError, match="no known price"):
+        judge_module.RevisedJudge(
+            "unknown-model", None, FakeInvoke(), JudgeUsage(), JudgeCache(tmp_path / "c"), cap_usd=2
+        )
