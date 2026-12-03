@@ -8,19 +8,36 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import delete
 from sqlalchemy import text as sql
+from sqlalchemy.orm import sessionmaker
 
 import eval.run as run_module
-from eval.answer_cache import answer_cache_key
+from eval.answer_cache import (
+    AnswerCache,
+    BudgetExceeded,
+    CachedAnswer,
+    CachedPipeline,
+    answer_cache_key,
+    corpus_fingerprint,
+)
 from eval.datasets import EvalQuestion, load_datasets
-from eval.judge import JudgeUsage, LLMJudge
+from eval.judge import (
+    JudgeUsage,
+    LLMJudge,
+    cache_key,
+    cache_key_v2,
+    faithfulness_cache_key,
+    faithfulness_cache_key_f2,
+)
 from eval.judge_base import JudgeVerdict
 from eval.metrics import summarize
 from eval.run import evaluate, main, select_questions
 from eval.stub import OraclePipeline, StubPipeline
+from src.agent.graph import NEW_STEPS, GraphPipeline, GraphSettings
 from src.common.config import Settings
 from src.common.models import Chunk
 from src.common.types import Answer, RetrievedChunk
 from src.generation.llm import LLMResult
+from src.ingestion.cache import text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, META_EMBEDDING_MODEL, EmbeddingResult
 from src.retrieval.rerank import RerankerUnavailable
@@ -1369,3 +1386,260 @@ def test_the_labelled_variant_is_for_retrieval_only_runs(tmp_path) -> None:
     for extra in (["--pipeline", "naive", "--yes"], ["--pipeline", "stub"]):
         with pytest.raises(SystemExit):
             main([*extra, "--embedding-model", META, "--out-dir", str(tmp_path)])
+
+
+# --- the baseline as a graph (Phase 4 step 2) ---------------------------------------------------
+
+
+def graph_question(qid="fb-1", unanswerable=False):
+    return EvalQuestion(
+        id=qid,
+        dataset="financebench",
+        document="DOC",
+        question="What was it?",
+        expected_answer=None if unanswerable else "42",
+        pages=[] if unanswerable else [3],
+        type="unanswerable" if unanswerable else "single_fact",
+    )
+
+
+def test_the_graph_uses_the_naive_cache_key_while_every_new_step_is_off():
+    settings = Settings(_env_file=None)
+    parts = run_module.graph_key_parts(settings, "eval-golden", GraphSettings())
+    assert parts == run_module.naive_key_parts(settings, "eval-golden", 5)
+    assert parts["pipeline"] == "naive"
+    assert GraphSettings().steps == frozenset()  # no step is on by default
+
+
+@pytest.mark.parametrize("step", NEW_STEPS)
+def test_a_new_step_never_keeps_the_naive_cache_label(step):
+    """The guard: a step switched on while the key still says "naive" would be served row 1's
+    saved answers, and the graph would look unchanged when it is not."""
+    settings = Settings(_env_file=None)
+    on = GraphSettings(steps=frozenset({step}))
+    parts = run_module.graph_key_parts(settings, "eval-golden", on)
+    assert parts["pipeline"] != "naive"
+    assert parts != run_module.naive_key_parts(settings, "eval-golden", 5)
+    q = "What was it?"
+    assert answer_cache_key(parts, "fp", q) != answer_cache_key(
+        run_module.graph_key_parts(settings, "eval-golden", GraphSettings()), "fp", q
+    )
+
+
+def test_the_refusing_llm_never_answers_and_stops_the_run():
+    llm = run_module.RefusingLLM("gpt-6.1-terra")
+    with pytest.raises(run_module.PaidCallRefused):
+        llm.generate("system", "user")
+    assert llm.calls == 1
+    assert issubclass(run_module.PaidCallRefused, BudgetExceeded)  # evaluate() stops, not records
+
+
+def test_the_stored_vector_embedder_gives_stored_vectors_only():
+    embedder = run_module.StoredVectorEmbedder({text_sha256("known"): unit(0)})
+    assert embedder.embed_batch(["known"]).vectors == [unit(0)]
+    assert embedder.embed_batch(["known"]).billed_tokens == 0
+    with pytest.raises(run_module.PaidCallRefused):
+        embedder.embed_batch(["unknown"])
+    assert embedder.misses == 1
+
+
+def test_judge_keys_are_the_ones_the_harness_and_the_judge_fix_made():
+    q = graph_question()
+    keys = run_module.judge_keys(q, "It was 42.", False, ["P1", "P2"], "gpt-6-luna", "none")
+    assert keys == {
+        "v1": cache_key("gpt-6-luna", "none", q.question, "42", "It was 42."),
+        "v2": cache_key_v2("gpt-6-luna", "none", q.question, "42", "It was 42."),
+        "f1": faithfulness_cache_key("gpt-6-luna", "none", ["P1", "P2"], "It was 42."),
+        "f2": faithfulness_cache_key_f2(
+            "gpt-6-luna", "none", q.question, ["P1", "P2"], "It was 42."
+        ),
+    }
+    assert run_module.judge_keys(q, "I don't know.", True, ["P1"], "gpt-6-luna", "none") == {}
+    unanswerable = graph_question(unanswerable=True)
+    assert set(run_module.judge_keys(unanswerable, "x", False, ["P"], "m", "none")) == {"f1", "f2"}
+
+
+def row1_entry(qid="fb-1", **changes):
+    entry = {
+        "id": qid,
+        "answer_text": "It was 42.",
+        "abstained": False,
+        "retrieved": [
+            {"document": "DOC", "pages": [3], "rank": 1, "chunk_id": 11},
+            {"document": "DOC", "pages": [4], "rank": 2, "chunk_id": 12},
+        ],
+        "recall": 1.0,
+        "reciprocal_rank": 1.0,
+        "error": None,
+        "judged": True,
+        "correct": True,
+        "faithful": False,
+    }
+    entry.update(changes)
+    return entry
+
+
+def graph_result(qid="fb-1", **changes):
+    data = {
+        "id": qid,
+        "dataset": "financebench",
+        "document": "DOC",
+        "type": "single_fact",
+        "is_unanswerable": False,
+        "abstained": False,
+        "answer_text": "It was 42.",
+        "retrieved": [
+            RetrievedChunk(document="DOC", pages=[3], rank=1, chunk_id=11),
+            RetrievedChunk(document="DOC", pages=[4], rank=2, chunk_id=12),
+        ],
+        "recall": 1.0,
+        "reciprocal_rank": 1.0,
+        "judged": True,
+    }
+    data.update(changes)
+    return run_module.QuestionResult(**data)
+
+
+def check_a(result=None, row1=None, old=None, new=None, rejudged=None):
+    return run_module.compare_answers(
+        [result or graph_result()],
+        {"fb-1": row1 or row1_entry()},
+        {"fb-1": old or {"correct": True, "faithful": False}},
+        {"fb-1": new or {"correct": True, "faithful": True}},
+        rejudged if rejudged is not None else {"fb-1": {"correct": True, "supported": True}},
+    )
+
+
+def test_check_a_passes_when_everything_matches_row_1():
+    assert check_a() == []
+
+
+@pytest.mark.parametrize(
+    ("result", "row1", "old", "new", "field"),
+    [
+        (graph_result(answer_text="It was 43."), None, None, None, "answer_text"),
+        (graph_result(abstained=True), None, None, None, "abstained"),
+        (
+            graph_result(
+                retrieved=[
+                    RetrievedChunk(document="DOC", pages=[4], rank=1, chunk_id=12),
+                    RetrievedChunk(document="DOC", pages=[3], rank=2, chunk_id=11),
+                ]
+            ),
+            None,
+            None,
+            None,
+            "retrieved",
+        ),
+        (graph_result(reciprocal_rank=0.5), None, None, None, "reciprocal_rank"),
+        (graph_result(error="PaidCallRefused"), None, None, None, "error"),
+        (None, None, {"correct": False, "faithful": False}, None, "correct_v1"),
+        (None, None, {"correct": True, "faithful": True}, None, "faithful_f1"),
+        (None, None, None, {"correct": False, "faithful": True}, "correct_v2"),
+        (None, None, None, {"correct": True, "faithful": False}, "supported_f2"),
+    ],
+)
+def test_check_a_finds_any_difference(result, row1, old, new, field):
+    assert ("fb-1", field) in check_a(result, row1, old, new)
+
+
+def test_check_a_finds_a_missing_question():
+    differences = run_module.compare_answers([], {"fb-1": row1_entry()}, {}, {}, {})
+    assert differences == [("fb-1", "missing")]
+
+
+def test_check_b_allows_only_the_three_known_questions():
+    assert run_module.GRAPH_RETRIEVAL_EXCEPTIONS == {"nist-02", "fb-01488", "fb-00552"}
+    row1 = {qid: row1_entry(qid) for qid in ("nist-02", "fb-01488", "fb-1")}
+    swapped = [(12, 1), (11, 2)]  # the same chunks in another order
+    same = [(11, 1), (12, 2)]
+    differing, unexpected = run_module.compare_retrieval(
+        {"nist-02": swapped, "fb-01488": swapped, "fb-1": same}, row1
+    )
+    assert differing == ["fb-01488", "nist-02"] and unexpected == []
+    differing, unexpected = run_module.compare_retrieval(
+        {"nist-02": same, "fb-01488": same, "fb-1": swapped}, row1
+    )
+    assert differing == ["fb-1"] and unexpected == ["fb-1"]  # order matters outside the three
+
+
+def test_check_b_finds_a_changed_chunk_and_a_missing_question():
+    row1 = {"fb-1": row1_entry(), "fb-2": row1_entry("fb-2")}
+    _, unexpected = run_module.compare_retrieval({"fb-1": [(11, 1), (99, 2)]}, row1)
+    assert unexpected == ["fb-1", "fb-2"]
+
+
+def test_check_c_flags_a_different_prompt_when_the_chunks_match():
+    graph = {"a": ("S", "U1"), "b": ("S", "U2"), "c": None}
+    old = {"a": ("S", "U1"), "b": ("S", "U2-changed"), "c": None}
+    identical, differing, unexpected = run_module.compare_prompts(graph, old, {"a", "b", "c"})
+    assert (identical, differing, unexpected) == (2, ["b"], ["b"])
+    # A question whose chunks differ (an allowed one) may have a different prompt.
+    assert run_module.compare_prompts(graph, old, {"a", "c"})[2] == []
+
+
+def test_a_cache_miss_is_refused_and_never_reaches_a_model(engine, session, tmp_path):
+    """The graph check's wiring: a miss goes to the refusing model and stops the run."""
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    store_chunks(
+        session, workspace="w1", model=EMBEDDING_MODEL, chunks=[(unit(0), [1], "a passage")]
+    )
+    settings = Settings(_env_file=None)
+    run = run_module._GraphRun(
+        workspace="w1",
+        settings=settings,
+        sessions=sessions,
+        answers=AnswerCache(tmp_path / "answers.jsonl"),
+        vectors={text_sha256("q?"): unit(0)},
+        graph_settings=GraphSettings(),
+    )
+    assert isinstance(run.graph, GraphPipeline) and isinstance(run.cached, CachedPipeline)
+    with pytest.raises(run_module.PaidCallRefused):
+        run.cached.answer("q?")
+    assert run.llm.calls == 1 and run.cached.cache_misses == 1
+    assert not (tmp_path / "answers.jsonl").exists()  # read-only: nothing is saved
+
+
+def test_a_cached_naive_answer_is_found_by_the_graph(engine, session, tmp_path):
+    """Same key, same answer: the graph is served row 1's saved answer without any call."""
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    store_chunks(
+        session, workspace="w1", model=EMBEDDING_MODEL, chunks=[(unit(0), [1], "a passage")]
+    )
+    settings = Settings(_env_file=None)
+    answers = AnswerCache(tmp_path / "answers.jsonl")
+    key = answer_cache_key(
+        run_module.naive_key_parts(settings, "w1", 5),
+        corpus_fingerprint(sessions, "w1", EMBEDDING_MODEL),
+        "q?",
+    )
+    answers.put(
+        key,
+        CachedAnswer(
+            text="It was 42.",
+            abstained=False,
+            chunks=[{"document": "doc", "pages": [1], "rank": 1, "chunk_id": 1}],
+            cost_usd=0.004,
+            latency_seconds=1.5,
+        ),
+    )
+    run = run_module._GraphRun(
+        workspace="w1",
+        settings=settings,
+        sessions=sessions,
+        answers=answers,
+        vectors={},
+        graph_settings=GraphSettings(),
+    )
+    answer = run.cached.answer("q?")
+    assert answer.text == "It was 42." and [c.text for c in answer.chunks] == ["a passage"]
+    assert run.llm.calls == 0 and run.embedder.misses == 0 and run.cached.cache_hits == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--judge"], ["--judge-dry-run"], ["--limit", "3"], ["--dataset", "golden"]],
+)
+def test_the_graph_check_refuses_flags_that_do_not_fit(extra):
+    with pytest.raises(SystemExit):
+        main(["--pipeline", "graph", "--dry-run", *extra])

@@ -39,7 +39,11 @@ from eval.judge import (
     DryRunJudge,
     JudgeCache,
     JudgeError,
+    cache_key,
+    cache_key_v2,
     estimate_cost,
+    faithfulness_cache_key,
+    faithfulness_cache_key_f2,
     make_openai_judge,
 )
 from eval.judge_base import Judge
@@ -51,17 +55,18 @@ from eval.metrics import (
     summarize_by,
 )
 from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongSwapPipeline
+from src.agent.graph import BASELINE_LABEL, GraphPipeline, GraphSettings, cache_label
 from src.common.config import Settings, get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Pipeline, Reranker
-from src.common.models import TEXT_SEARCH_CONFIG, Chunk
+from src.common.models import TEXT_SEARCH_CONFIG, Chunk, Document
 from src.common.types import Answer
-from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT
+from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT, build_prompt
 from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
 from src.generation.naive import NaivePipeline
-from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache
+from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache, text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
-from src.ingestion.embedder import EMBEDDING_MODELS, OpenAIEmbedder
+from src.ingestion.embedder import EMBEDDING_MODELS, EmbeddingResult, OpenAIEmbedder
 from src.ingestion.embedder import cost_usd as embedding_cost_usd
 from src.ingestion.embedder import embedding_model as embedding_spec
 from src.retrieval import rerank as reranking
@@ -75,7 +80,7 @@ from src.retrieval.hybrid import (
 from src.retrieval.vector import SearchHit, as_retrieved, search
 
 RESULTS_DIR = Path(__file__).parent / "results"
-PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive"]
+PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive", "graph"]
 # How the naive pipeline finds its chunks. "vector" is row 1 and the default.
 RETRIEVALS = ["vector", "hybrid", "rerank"]
 # The settings of hybrid search, fixed in eval/ablation.md (row 5). They are written into every
@@ -730,6 +735,494 @@ def rerank_diagnostic(added_latency: dict[str, float], load_seconds: float) -> d
     }
 
 
+# --- the baseline as a graph (Phase 4 step 2): a check, not a row ----------------------------
+#
+# Row 1's pipeline runs as a graph (src/agent/graph.py) with every new step off, and is compared
+# with row 1 question by question. It never pays: the answer model is replaced by one that
+# refuses, question vectors come only from the embedding cache, and verdicts only from the judge
+# cache. Anything not cached stops the check before it would cost money.
+#
+# Check A (exact, the registered check): answers, chunks, recall, MRR and every verdict
+#   (v1/f1 and v2/f2) equal row 1's, for all 197 questions.
+# Check B (the retrieve step run for real, from stored question vectors): the same top 5 in the
+#   same order, except for the three questions known to differ (stored vectors differ from row
+#   1's by rounding, as the retrieval-only reproduction of row 1 in eval/ablation.md
+#   records).
+# Check C: the prompt the graph would send, built from the chunks its retrieve step returned,
+#   equals byte for byte the prompt the old pipeline builds from row 1's stored chunks, whenever
+#   the chunks are the same.
+
+GRAPH_CAP_USD = 0.01
+GRAPH_RETRIEVAL_EXCEPTIONS = frozenset({"nist-02", "fb-01488", "fb-00552"})
+ROW1_RUN_FILE = RESULTS_DIR / "20261129T045027Z_golden+financebench_naive.json"
+ROW1_REJUDGED_FILE = RESULTS_DIR / "calibration" / "row1_rejudged_v2_f2.json"
+JUDGE_KINDS = ("v1", "f1", "v2", "f2")
+
+
+class PaidCallRefused(BudgetExceeded):
+    """The graph check needed something that is not cached. It never pays, so it stops."""
+
+
+class RefusingLLM:
+    """Stands in for the answer model in the graph check: any call is refused, never sent."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.calls = 0
+
+    def generate(self, system: str, user: str) -> LLMResult:
+        self.calls += 1
+        raise PaidCallRefused("an answer is not in the answer cache")
+
+
+class StoredVectorEmbedder:
+    """Gives each question its stored vector. A question without one is refused, never sent."""
+
+    def __init__(self, vectors: dict[str, list[float]], model: str = EMBEDDING_MODEL) -> None:
+        self.model = model
+        self._vectors = vectors
+        self.misses = 0
+
+    def embed_batch(self, texts: Any) -> EmbeddingResult:
+        vectors = []
+        for t in texts:
+            vector = self._vectors.get(text_sha256(t))
+            if vector is None:
+                self.misses += 1
+                raise PaidCallRefused("a question vector is not stored")
+            vectors.append(vector)
+        return EmbeddingResult(vectors=vectors, billed_tokens=0)
+
+
+def graph_key_parts(
+    settings: Settings, workspace: str, graph_settings: GraphSettings
+) -> dict[str, Any]:
+    """The answer-cache key parts of the graph: the naive pipeline's while every new step is off.
+
+    Any step switched on changes the label, so a changed graph can never be served row 1's
+    saved answers.
+    """
+    parts = naive_key_parts(settings, workspace, graph_settings.k)
+    label = cache_label(graph_settings)
+    if label != BASELINE_LABEL:
+        parts = {**parts, "pipeline": label, "steps": sorted(graph_settings.steps)}
+    return parts
+
+
+def judge_keys(
+    q: EvalQuestion, text: str, abstained: bool, passages: list[str], model: str, effort: str
+) -> dict[str, str]:
+    """The judge-cache keys an answer has, as the harness and the judge fix made them."""
+    keys: dict[str, str] = {}
+    if abstained or not text.strip():
+        return keys
+    if not q.is_unanswerable and q.expected_answer is not None:
+        keys["v1"] = cache_key(model, effort, q.question, q.expected_answer, text)
+        keys["v2"] = cache_key_v2(model, effort, q.question, q.expected_answer, text)
+    if passages:
+        keys["f1"] = faithfulness_cache_key(model, effort, passages, text)
+        keys["f2"] = faithfulness_cache_key_f2(model, effort, q.question, passages, text)
+    return keys
+
+
+def _chunk_ids(chunks: list[Any]) -> list[tuple[int | None, int]]:
+    """(chunk id, rank) of each chunk, from model objects or score-file dicts alike."""
+    return [
+        (c["chunk_id"], c["rank"]) if isinstance(c, dict) else (c.chunk_id, c.rank) for c in chunks
+    ]
+
+
+def _chunk_rows(chunks: list[Any]) -> list[tuple[Any, ...]]:
+    rows = []
+    for c in chunks:
+        d = c if isinstance(c, dict) else c.model_dump()
+        rows.append((d["document"], list(d["pages"]), d["rank"], d["chunk_id"]))
+    return rows
+
+
+def compare_answers(
+    results: list[QuestionResult],
+    row1: dict[str, dict[str, Any]],
+    old_verdicts: dict[str, dict[str, bool | None]],
+    new_verdicts: dict[str, dict[str, bool | None]],
+    rejudged: dict[str, dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """Check A: every (question id, field) where the graph's run differs from row 1."""
+    differences: list[tuple[str, str]] = []
+    seen = {r.id for r in results}
+    for missing in sorted(set(row1) - seen):
+        differences.append((missing, "missing"))
+    for r in results:
+        old = row1.get(r.id)
+        if old is None:
+            differences.append((r.id, "not in row 1"))
+            continue
+        checks = {
+            "answer_text": r.answer_text == old["answer_text"],
+            "abstained": r.abstained == old["abstained"],
+            "retrieved": _chunk_rows(r.retrieved) == _chunk_rows(old["retrieved"]),
+            "recall": r.recall == old["recall"],
+            "reciprocal_rank": r.reciprocal_rank == old["reciprocal_rank"],
+            "error": r.error is None and old["error"] is None,
+            "judged": r.judged == old["judged"],
+            "correct_v1": old_verdicts[r.id]["correct"] == old["correct"],
+            "faithful_f1": old_verdicts[r.id]["faithful"] == old["faithful"],
+        }
+        expected = rejudged.get(r.id)
+        checks["correct_v2"] = new_verdicts[r.id]["correct"] == (
+            expected["correct"] if expected else (False if old["correct"] is not None else None)
+        )
+        checks["supported_f2"] = new_verdicts[r.id]["faithful"] == (
+            expected["supported"] if expected else None
+        )
+        differences.extend((r.id, name) for name, same in checks.items() if not same)
+    return differences
+
+
+def compare_retrieval(
+    graph_chunks: dict[str, list[tuple[int | None, int]]], row1: dict[str, dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """Check B: (question ids whose top k differs, those of them outside the allowed three)."""
+    differing = sorted(
+        qid
+        for qid in set(row1) | set(graph_chunks)
+        if graph_chunks.get(qid) != (_chunk_ids(row1[qid]["retrieved"]) if qid in row1 else None)
+    )
+    return differing, [qid for qid in differing if qid not in GRAPH_RETRIEVAL_EXCEPTIONS]
+
+
+def compare_prompts(
+    graph_prompts: dict[str, tuple[str, str] | None],
+    old_prompts: dict[str, tuple[str, str] | None],
+    same_chunks: set[str],
+) -> tuple[int, list[str], list[str]]:
+    """Check C: (identical count, ids that differ, ids that differ although their chunks match)."""
+    identical, differing = 0, []
+    for qid in sorted(set(graph_prompts) | set(old_prompts)):
+        if qid in graph_prompts and qid in old_prompts and graph_prompts[qid] == old_prompts[qid]:
+            identical += 1
+        else:
+            differing.append(qid)
+    return identical, differing, [qid for qid in differing if qid in same_chunks]
+
+
+def _stored_hits(
+    sessions: sessionmaker[Session], workspace: str, chunks: list[dict[str, Any]]
+) -> list[SearchHit]:
+    """Row 1's stored chunks, read back with their text (this workspace only), in row 1's order."""
+    ids = [c["chunk_id"] for c in chunks]
+    with sessions() as session:
+        rows = session.execute(
+            select(
+                Chunk.id,
+                Document.name,
+                Chunk.pages,
+                Chunk.text,
+                Chunk.section,
+                Document.source_format,
+            )
+            .join(
+                Document,
+                (Document.id == Chunk.document_id) & (Document.workspace_id == Chunk.workspace_id),
+            )
+            .where(Chunk.id.in_(ids), Chunk.workspace_id == workspace)
+        ).all()
+    by_id = {row.id: row for row in rows}
+    return [
+        SearchHit(
+            chunk_id=c["chunk_id"],
+            document=by_id[c["chunk_id"]].name,
+            pages=tuple(by_id[c["chunk_id"]].pages),
+            text=by_id[c["chunk_id"]].text,
+            distance=0.0,  # not stored in a score file, and not part of the prompt
+            rank=c["rank"],
+            section=tuple(by_id[c["chunk_id"]].section or ()),
+            source_format=by_id[c["chunk_id"]].source_format,
+        )
+        for c in chunks
+        if c["chunk_id"] in by_id
+    ]
+
+
+@dataclass
+class GraphPlan:
+    """What the graph check would need, and what of it is not cached (and so would cost money)."""
+
+    questions: int = 0
+    answers_cached: int = 0
+    answers_missing: list[str] | None = None
+    vectors_stored: int = 0
+    vectors_missing: int = 0
+    judge_cached: dict[str, int] | None = None
+    judge_missing: dict[str, int] | None = None
+
+    def __post_init__(self) -> None:
+        self.answers_missing = self.answers_missing or []
+        self.judge_cached = self.judge_cached or dict.fromkeys(JUDGE_KINDS, 0)
+        self.judge_missing = self.judge_missing or dict.fromkeys(JUDGE_KINDS, 0)
+
+    def to_pay(self) -> int:
+        assert self.answers_missing is not None and self.judge_missing is not None
+        return len(self.answers_missing) + self.vectors_missing + sum(self.judge_missing.values())
+
+
+def print_graph_plan(plan: GraphPlan) -> None:
+    assert plan.answers_missing is not None
+    assert plan.judge_cached is not None and plan.judge_missing is not None
+    print(f"questions: {plan.questions}")
+    print(
+        f"answers: {plan.answers_cached} in the answer cache, "
+        f"{len(plan.answers_missing)} would need a paid call"
+    )
+    print(
+        f"question vectors: {plan.vectors_stored} stored, {plan.vectors_missing} would need a "
+        "paid call"
+    )
+    for pair in (("v1", "f1"), ("v2", "f2")):
+        cached = sum(plan.judge_cached[k] for k in pair)
+        missing = sum(plan.judge_missing[k] for k in pair)
+        print(
+            f"judge {pair[0]}/{pair[1]}: {cached} verdicts in the judge cache "
+            f"({plan.judge_cached[pair[0]]} + {plan.judge_cached[pair[1]]}), "
+            f"{missing} would need a paid call"
+        )
+    if plan.answers_missing:
+        print(f"answers not cached: {', '.join(plan.answers_missing)}")
+    print(f"paid calls needed: {plan.to_pay()}   cost: $0.0000   cap: ${GRAPH_CAP_USD:.2f}")
+
+
+class _GraphRun:
+    """The graph and its cache wrapper for one workspace."""
+
+    def __init__(
+        self,
+        *,
+        workspace: str,
+        settings: Settings,
+        sessions: sessionmaker[Session],
+        answers: AnswerCache,
+        vectors: dict[str, list[float]],
+        graph_settings: GraphSettings,
+    ) -> None:
+        self.workspace = workspace
+        self.llm = RefusingLLM(settings.answer_model)
+        self.embedder = StoredVectorEmbedder(vectors)
+        self.graph = GraphPipeline(
+            session_factory=sessions,
+            workspace_id=workspace,
+            embedder=self.embedder,
+            llm=self.llm,
+            settings=graph_settings,
+        )
+        self.cached = CachedPipeline(
+            self.graph,
+            answers,
+            key_parts=graph_key_parts(settings, workspace, graph_settings),
+            fingerprint=corpus_fingerprint(sessions, workspace, graph_settings.embedding_model),
+            session_factory=sessions,
+            workspace_id=workspace,
+            max_spend_usd=GRAPH_CAP_USD,
+            read_only=True,  # this check never saves an answer
+        )
+
+
+def run_graph_check(
+    questions: list[EvalQuestion],
+    *,
+    k: int,
+    out_dir: Path,
+    compare_to: Path,
+    rejudged_file: Path,
+    dry_run: bool,
+) -> int:
+    """Phase 4 step 2. Returns 0 if every check passes (or the dry run finds nothing to pay)."""
+    settings = get_settings()
+    sessions = make_session_factory(make_engine())
+    datasets = list(dict.fromkeys(q.dataset for q in questions))
+    problem = check_workspaces(sessions, datasets)
+    if problem:
+        print(problem)
+        return 2
+    row1_report = json.loads(compare_to.read_text(encoding="utf-8"))
+    row1 = {r["id"]: r for r in row1_report["results"]}
+    judge_model = row1_report["run"]["judge"]["model"]
+    effort = row1_report["run"]["judge"]["reasoning_effort"]
+    graph_settings = GraphSettings(k=k)
+    answers = AnswerCache(out_dir / "answer_cache.jsonl")
+    verdicts = JudgeCache(out_dir / "judge_cache.jsonl")
+
+    plan = GraphPlan(questions=len(questions))
+    runs: dict[str, _GraphRun] = {}
+    vector_plans = plan_question_vectors(questions, EmbeddingCache(sessions), TiktokenEncoder())
+    for vp in vector_plans:
+        plan.vectors_missing += vp.missing
+        plan.vectors_stored += len(vp.questions) - vp.missing
+        runs[vp.workspace] = _GraphRun(
+            workspace=vp.workspace,
+            settings=settings,
+            sessions=sessions,
+            answers=answers,
+            vectors={h: found[0] for h, found in vp.plan.found.items()},
+            graph_settings=graph_settings,
+        )
+
+    # The plan: every answer is looked up (a cached one is reloaded, free; a missing one is
+    # refused), then every verdict it would need.
+    assert plan.answers_missing is not None
+    assert plan.judge_cached is not None and plan.judge_missing is not None
+    for q in questions:
+        run = runs[WORKSPACES[q.dataset]]
+        try:
+            answer = run.cached.answer(q.question)
+        except PaidCallRefused:
+            plan.answers_missing.append(q.id)
+            continue
+        plan.answers_cached += 1
+        passages = [c.text for c in answer.chunks if c.text]
+        for kind, key in judge_keys(
+            q, answer.text, answer.abstained, passages, judge_model, effort
+        ).items():
+            if verdicts.get(key) is None:
+                plan.judge_missing[kind] += 1
+            else:
+                plan.judge_cached[kind] += 1
+    paid_calls = sum(r.llm.calls for r in runs.values())
+    for run in runs.values():  # the plan's lookups are not part of the run's own count
+        run.cached.cache_hits = 0
+    print("graph check" + (", dry run" if dry_run else "") + ": nothing is sent to any model")
+    print_graph_plan(plan)
+    if plan.to_pay() or paid_calls:
+        print("stopped: this check never pays; nothing was sent and no file was written")
+        return 2
+    if dry_run:
+        print("dry run: nothing was sent and no file was written")
+        return 0
+
+    started = datetime.now(UTC)
+    rejudged = json.loads(rejudged_file.read_text(encoding="utf-8"))["verdicts"]
+    by_id = {q.id: q for q in questions}
+
+    # Check A: the full harness, every answer from the answer cache, verdicts from the judge cache.
+    results: list[QuestionResult] = []
+    for dataset in datasets:
+        group = [q for q in questions if q.dataset == dataset]
+        results.extend(evaluate(runs[WORKSPACES[dataset]].cached, group, k, None))
+    old_verdicts: dict[str, dict[str, bool | None]] = {}
+    new_verdicts: dict[str, dict[str, bool | None]] = {}
+    for r in results:
+        q = by_id[r.id]
+        passages = [c.text for c in r.retrieved if c.text]
+        keys = judge_keys(q, r.answer_text, r.abstained, passages, judge_model, effort)
+        found = {kind: verdicts.get(key) for kind, key in keys.items()}
+        answerable = not q.is_unanswerable and q.expected_answer is not None
+
+        def verdict(kind: str, found: dict[str, Any] = found, answerable: bool = answerable) -> Any:
+            if kind in found:
+                return found[kind].correct
+            return False if kind in ("v1", "v2") and answerable else None
+
+        old_verdicts[r.id] = {"correct": verdict("v1"), "faithful": verdict("f1")}
+        new_verdicts[r.id] = {"correct": verdict("v2"), "faithful": verdict("f2")}
+        # The score file carries the judge every row is now compared with: v2 and f2.
+        r.judged = "v2" in found
+        r.correct = new_verdicts[r.id]["correct"]
+        r.judge_reason = found["v2"].reason if "v2" in found else None
+        r.faithful = new_verdicts[r.id]["faithful"]
+        r.faithfulness_reason = found["f2"].reason if "f2" in found else None
+    differences_a = compare_answers(results, row1, old_verdicts, new_verdicts, rejudged)
+
+    # Check B: the embed and retrieve steps run for real, from the stored question vectors.
+    graph_hits: dict[str, list[SearchHit]] = {}
+    for q in questions:
+        graph_hits[q.id] = runs[WORKSPACES[q.dataset]].graph.retrieve(q.question)
+    differing_b, unexpected_b = compare_retrieval(
+        {qid: _chunk_ids(as_retrieved(h)) for qid, h in graph_hits.items()}, row1
+    )
+
+    # Check C: the prompt the graph would send against the one the old pipeline builds from row
+    # 1's stored chunks (both are compared in memory and never saved or printed).
+    graph_prompts: dict[str, tuple[str, str] | None] = {}
+    old_prompts: dict[str, tuple[str, str] | None] = {}
+    for q in questions:
+        run = runs[WORKSPACES[q.dataset]]
+        graph_prompts[q.id] = run.graph.prompt_for(q.question, graph_hits[q.id])
+        stored = _stored_hits(sessions, run.workspace, row1[q.id]["retrieved"])
+        old_prompts[q.id] = build_prompt(q.question, stored) if stored else None
+    identical_c, differing_c, unexpected_c = compare_prompts(
+        graph_prompts, old_prompts, set(by_id) - set(differing_b)
+    )
+
+    refused = sum(r.abstained for r in results if r.is_unanswerable)
+    unanswerable = sum(r.is_unanswerable for r in results)
+    answerable_idk = sum(r.abstained for r in results if not r.is_unanswerable)
+    passed = not differences_a and not unexpected_b and not unexpected_c
+    check = {
+        "passed": passed,
+        "compared_with": compare_to.name,
+        "check_a": {
+            "questions": len(results),
+            "differences": [list(d) for d in differences_a],
+            "answers_from_cache": sum(r.cached.cache_hits for r in runs.values()),
+            "unanswerable_refused": f"{refused} of {unanswerable}",
+            "answerable_i_dont_know": answerable_idk,
+        },
+        "check_b": {
+            "same_top_k": len(questions) - len(differing_b),
+            "differing": differing_b,
+            "allowed": sorted(GRAPH_RETRIEVAL_EXCEPTIONS),
+            "unexpected": unexpected_b,
+        },
+        "check_c": {
+            "identical_prompts": identical_c,
+            "differing": differing_c,
+            "unexpected": unexpected_c,
+        },
+        "paid_calls": sum(r.llm.calls for r in runs.values()),
+    }
+    print(f"check A: {len(differences_a)} differences over {len(results)} questions")
+    for qid, name in differences_a:
+        print(f"  {qid}: {name}")
+    print(
+        f"check B: {check['check_b']['same_top_k']} of {len(questions)} same top {k}; differing: "
+        f"{', '.join(differing_b) or 'none'}; outside the allowed three: "
+        f"{', '.join(unexpected_b) or 'none'}"
+    )
+    print(
+        f"check C: {identical_c} of {len(questions)} prompts identical; differing: "
+        f"{', '.join(differing_c) or 'none'}; differing although the chunks match: "
+        f"{', '.join(unexpected_c) or 'none'}"
+    )
+    print(f"unanswerable refused: {refused} of {unanswerable}; paid calls: {check['paid_calls']}")
+    judge_info = {
+        "model": judge_model,
+        "reasoning_effort": effort,
+        "prompt_version": "v2",
+        "faithfulness_prompt_version": "f2",
+        "source": "judge cache only",
+        "new_calls": 0,
+        "cost_usd": 0.0,
+    }
+    pipeline_info = {
+        **new_pipeline_info(settings, k),
+        "graph_steps": sorted(graph_settings.steps),
+        "cache_label": cache_label(graph_settings),
+        "spent_this_run_usd": 0.0,
+    }
+    report = build_report(
+        results,
+        pipeline_name="graph",
+        datasets=datasets,
+        k=k,
+        judge_info=judge_info,
+        started=started,
+        pipeline_info=pipeline_info,
+        diagnostics={"graph_check": check},
+    )
+    write_report(report, out_dir, started, datasets, "graph")
+    print("graph check: " + ("PASSED" if passed else "FAILED"))
+    return 0 if passed else 1
+
+
 # --- the score file --------------------------------------------------------------------------
 
 
@@ -1061,6 +1554,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="whose vectors a retrieval-only run searches with (default: the small model of "
         "row 1). The large model's vectors must have been stored first (python -m eval.reembed)",
     )
+    parser.add_argument(
+        "--compare-to",
+        type=Path,
+        default=ROW1_RUN_FILE,
+        help="graph check: the score file to reproduce (default: row 1's)",
+    )
+    parser.add_argument(
+        "--rejudged",
+        type=Path,
+        default=ROW1_REJUDGED_FILE,
+        help="graph check: row 1's verdicts with v2 and f2",
+    )
     return parser
 
 
@@ -1097,6 +1602,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.retrieval_only and (args.judge or args.judge_dry_run or args.dry_run):
         parser.error("--retrieval-only uses no answer model and no judge; drop the other flags")
+    if args.pipeline == "graph":
+        if args.judge or args.judge_dry_run:
+            parser.error(
+                "the graph check reads verdicts from the judge cache only; drop judge flags"
+            )
+        if args.limit is not None or args.dataset != "all":
+            parser.error(
+                "the graph check compares all 197 questions with row 1; drop --limit/--dataset"
+            )
+        return run_graph_check(
+            load_datasets(list(DATASET_FILES)),
+            k=args.k,
+            out_dir=args.out_dir,
+            compare_to=args.compare_to,
+            rejudged_file=args.rejudged,
+            dry_run=args.dry_run,
+        )
     paid = args.pipeline == "naive" and not args.retrieval_only
     if args.dry_run and not paid:
         parser.error("--dry-run is for the paid naive pipeline; use --judge-dry-run for the judge")
