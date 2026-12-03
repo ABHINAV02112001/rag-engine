@@ -1643,3 +1643,29 @@ def test_a_cached_naive_answer_is_found_by_the_graph(engine, session, tmp_path):
 def test_the_graph_check_refuses_flags_that_do_not_fit(extra):
     with pytest.raises(SystemExit):
         main(["--pipeline", "graph", "--dry-run", *extra])
+
+
+def test_the_summary_of_a_graph_check_prints(tmp_path, capsys):
+    """The score file of a graph check goes through the usual summary printer without a gap."""
+    judge_info, pipeline_info = run_module.graph_run_info(
+        Settings(_env_file=None),
+        GraphSettings(),
+        judge_model="gpt-6-luna",
+        effort="none",
+        judge_hits=476,
+        answer_hits=197,
+    )
+    report = run_module.build_report(
+        [graph_result()],
+        pipeline_name="graph",
+        datasets=["financebench"],
+        k=5,
+        judge_info=judge_info,
+        started=run_module.datetime.now(run_module.UTC),
+        pipeline_info=pipeline_info,
+    )
+    run_module.print_summary(report, tmp_path / "graph.json")
+    out = capsys.readouterr().out
+    assert "judge: 0 new paid calls, 476 answered from the cache" in out
+    assert "answers: 197 reused from the cache, 0 generated now; spent this run: $0.0000" in out
+    assert "judge spent this run: $0.0000" in out

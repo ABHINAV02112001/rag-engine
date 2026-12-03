@@ -991,6 +991,39 @@ def print_graph_plan(plan: GraphPlan) -> None:
     print(f"paid calls needed: {plan.to_pay()}   cost: $0.0000   cap: ${GRAPH_CAP_USD:.2f}")
 
 
+def graph_run_info(
+    settings: Settings,
+    graph_settings: GraphSettings,
+    *,
+    judge_model: str,
+    effort: str,
+    judge_hits: int,
+    answer_hits: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The judge and pipeline details of a graph check's score file: everything from the caches,
+    nothing paid. They carry every field the summary printer reads."""
+    judge_info = {
+        "model": judge_model,
+        "reasoning_effort": effort,
+        "prompt_version": "v2",
+        "faithfulness_prompt_version": "f2",
+        "source": "judge cache only",
+        "new_calls": 0,
+        "cache_hits": judge_hits,
+        "cost_usd": 0.0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    pipeline_info = {
+        **new_pipeline_info(settings, graph_settings.k),
+        "graph_steps": sorted(graph_settings.steps),
+        "cache_label": cache_label(graph_settings),
+        "cache_hits": answer_hits,
+        "spent_this_run_usd": 0.0,
+    }
+    return judge_info, pipeline_info
+
+
 class _GraphRun:
     """The graph and its cache wrapper for one workspace."""
 
@@ -1109,11 +1142,13 @@ def run_graph_check(
         results.extend(evaluate(runs[WORKSPACES[dataset]].cached, group, k, None))
     old_verdicts: dict[str, dict[str, bool | None]] = {}
     new_verdicts: dict[str, dict[str, bool | None]] = {}
+    judge_hits = 0
     for r in results:
         q = by_id[r.id]
         passages = [c.text for c in r.retrieved if c.text]
         keys = judge_keys(q, r.answer_text, r.abstained, passages, judge_model, effort)
         found = {kind: verdicts.get(key) for kind, key in keys.items()}
+        judge_hits += sum(v is not None for v in found.values())
         answerable = not q.is_unanswerable and q.expected_answer is not None
 
         def verdict(kind: str, found: dict[str, Any] = found, answerable: bool = answerable) -> Any:
@@ -1193,21 +1228,14 @@ def run_graph_check(
         f"{', '.join(unexpected_c) or 'none'}"
     )
     print(f"unanswerable refused: {refused} of {unanswerable}; paid calls: {check['paid_calls']}")
-    judge_info = {
-        "model": judge_model,
-        "reasoning_effort": effort,
-        "prompt_version": "v2",
-        "faithfulness_prompt_version": "f2",
-        "source": "judge cache only",
-        "new_calls": 0,
-        "cost_usd": 0.0,
-    }
-    pipeline_info = {
-        **new_pipeline_info(settings, k),
-        "graph_steps": sorted(graph_settings.steps),
-        "cache_label": cache_label(graph_settings),
-        "spent_this_run_usd": 0.0,
-    }
+    judge_info, pipeline_info = graph_run_info(
+        settings,
+        graph_settings,
+        judge_model=judge_model,
+        effort=effort,
+        judge_hits=judge_hits,
+        answer_hits=check["check_a"]["answers_from_cache"],
+    )
     report = build_report(
         results,
         pipeline_name="graph",
