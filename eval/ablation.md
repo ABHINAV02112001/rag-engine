@@ -1606,6 +1606,45 @@ are counted separately and together make the row's cap of $1.85. Each cap covers
 together, is kept in a spend file across reruns, and is checked before every paid call against
 that call's worst case (its input tokens plus 600 output tokens).
 
+### Row 10: hand check before the decision is final
+
+Row 10's full run is kept by the code, but rule 1 is close on both parts (CS 79 of 189 against a
+line of 78; lower end of the 95% interval -0.0476 against -0.050), so, as recorded in the decision
+after the failed judge calibration, it is checked by hand before it is final. This section was
+committed before any label was made.
+
+- **What is labelled.** The 12 answerable questions whose correct-and-supported status differs
+  between row 1 (judged with `v2`/`f2`) and row 10: 5 correct and supported in row 10 only
+  (`fb-00382`, `fb-00917`, `fb-01009`, `fb-01091`, `fb-01912`), 7 in row 1 only (`fb-01198`,
+  `fb-01346`, `fb-01484`, `fb-01930`, `fb-01935`, `fb-03718`, `fb-04700`), all FinanceBench. Both
+  rows' answers to each are labelled: 24 answers. None is "I don't know", and each question has the
+  same 5 passages in both rows.
+- **How.** One labelling page, built like the calibration page: question, reference, the 5 passages
+  that answer was given and the answer text, as the judge saw them. No row names, no question ids,
+  no judge verdicts or reasons, no claims list. The two answers to a question are in opposite
+  halves of the page, each half shuffled (seed 20261201). The page is checked to contain none of
+  those things, and each item's text is checked against the judge's own cache keys.
+- **Marks.** Correct (yes/no) and supported (yes/no), as in calibration. An answer counts as correct
+  and supported only if both are yes. All 24 are labelled fresh; earlier calibration marks on 7 of
+  the row 1 answers are reported for information only. The marks are committed in
+  `eval/row10_hand_labels.json` (question id, row, the two marks and a one-word reason; no text).
+- **Corrected scores.** For each row: the labeller's marks on the 12 questions, the judge's verdicts
+  on the other 177 answerable questions. The paired change in CS is computed over the 189 answerable
+  questions, 10,000 resamples, seed 20261201.
+- **Rule.** Rule 1, applied to the corrected numbers, both parts compared unrounded:
+  1. corrected row 10 CS is at most 3 questions below corrected row 1 CS (a fall of 3 of 189 is
+     0.016 and holds; a fall of 4 is 0.021 and fails); and
+  2. the lower end of the 95% interval of the corrected paired change in CS is above -0.050.
+
+  Corrected row 10 CS against 78 of 189 is reported for information only and decides nothing.
+  Rules 2 to 5 stand as measured. Row 10 is kept only if rule 1 holds on the corrected numbers and
+  rules 2 to 5 hold.
+- **Final.** The corrected result is final even if it is again close to the line: no further
+  labelling, rerun or change to the line.
+- **Limits.** Only the questions on which the two rows differ are labelled. A judge error shared by
+  both rows cancels in the paired change. Rules 3 to 5 involve no judge. On rule 2 (golden correct
+  37 of 39 against 36) the margin is one question and the judge's verdicts are used.
+
 ### Row 11: verifier (fixed settings)
 
 Three layers, cheapest first:
