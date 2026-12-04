@@ -1650,6 +1650,17 @@ committed before any label was made.
   both rows cancels in the paired change. Rules 3 to 5 involve no judge. On rule 2 (golden correct
   37 of 39 against 36) the margin is one question and the judge's verdicts are used.
 
+### Row 10: hand check not carried out
+
+The hand check described above was set up and its labelling page was built, but the author chose
+not to label it, and no label of the hand-check page was ever made. Row 10's decision therefore
+rests on the registered rules as measured by the code, with the revised judge's verdicts.
+
+All five rules hold, and row 10 is kept. The margin on rule 1 was thin: CS 79 of 189 against a line
+of 78, and the lower end of the 95% interval of the paired change in CS -0.0476 against -0.050
+(change -0.0106, interval -0.0476 to +0.0265). Row 10 is kept with that margin stated and without
+the hand check.
+
 ### Row 11: verifier (fixed settings)
 
 Three layers, cheapest first:
