@@ -1522,6 +1522,90 @@ If row 10 is dropped, the work stops for a decision.
 - Caps: pilot $0.35, full run $1.50, counted separately, so the row's cap is $1.85.
 - Stop points: after the pilot and after the full run.
 
+### Row 10: settings fixed before any call
+
+Everything below was committed before any paid call of row 10.
+
+**The answer prompt `v2`.** The user message is byte for byte `v1`'s: the five passages, each
+labelled `[Source n: document, pages]`, then the question. The system prompt is `v1`'s system
+prompt unchanged, followed by a blank line and this paragraph:
+
+```text
+Reply in the JSON format you are given. Put your answer in "answer". List each claim the answer makes in "claims", and give each claim the number of the one source that supports it and the page of that source it comes from. Keep each claim to one short sentence. If the context does not contain the answer, set "answer" to exactly: I don't know. and give no claims.
+```
+
+**The JSON schema** (OpenAI structured output, strict mode, name `cited_answer`):
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "answer": {"type": "string"},
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "claim": {"type": "string"},
+          "source": {"type": "integer"},
+          "page": {"type": "integer"}
+        },
+        "required": ["claim", "source", "page"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["answer", "claims"],
+  "additionalProperties": false
+}
+```
+
+**Unchanged from row 1:** vector search, top 5, `text-embedding-3-small`; the passages and their
+labels; the answer model `gpt-6.1-terra`, reasoning effort `none`, at most 600 output tokens; the
+"I don't know." reply. The question vectors come from the embedding cache, as in the graph check,
+so for `nist-02`, `fb-01488` and `fb-00552` the top 5 differ slightly from row 1's (see "Result of
+the baseline as a graph").
+
+**The graph.** The `citation` step is switched on. The generate step sends prompt `v2` with the
+schema; a new `cite` step reads the reply. The answer-cache key carries the label
+`graph+citation`, prompt version `v2`, the hash of the `v2` system prompt and the hash of the
+schema, so no row 1 answer is reused.
+
+**Citations.** The model cites a source number (1 to 5); the code records the chunk id of that
+passage and the page given. A citation is valid if its source number is one of the 5 passages
+shown. Whether the page is one of that passage's pages is reported, and decides nothing. The claims
+of an "I don't know" answer are not counted.
+
+**A parse failure** is a reply that is not valid JSON for the schema (for example one cut off at
+600 tokens), or whose answer is empty. It is kept, never retried and never left out: it counts as
+not correct and as an answer given without support (in U), and it is never sent to the judge. A
+source number outside 1 to 5 is not a parse failure; it is an invalid citation.
+
+**The judge.** `gpt-6-luna` with `v2` and `f2`, effort `none`, by the decision above. It sees the
+"answer" text only, never the claims list. "I don't know" answers and parse failures are never
+sent.
+
+**Kept only if all of these hold** (the registered rule against the new row 1, CS 81 of 189 = 0.429):
+
+1. CS at least 78 of 189 (a fall of at most 0.020; 77 would be 0.021), and the lower end of the 95%
+   interval of the paired change in CS above -0.050 (paired by question id with row 1 judged with
+   `v2`/`f2`; 10,000 resamples, seed 20261201);
+2. golden "correct" at least 36 of 39 (row 1: 37);
+3. at least 7 of the 8 unanswerable questions refused;
+4. at most 2 of the 197 answers fail to parse;
+5. at least 95% of all citations valid. No citation at all fails this rule.
+
+U is reported against row 1's 31 of 189 (0.164) and decides nothing for this row.
+
+**Reported only, deciding nothing:** for each valid citation whose claim contains a number, how many
+of the claim's numbers appear in the text of the cited passage (thousands separators ignored).
+
+**Caps.** Pilot (the 47 golden questions): $0.35. Full run (all 197; the pilot's answers and
+verdicts are taken from the caches, so it pays for the 150 FinanceBench questions): $1.50. They
+are counted separately and together make the row's cap of $1.85. Each cap covers answers and judge
+together, is kept in a spend file across reruns, and is checked before every paid call against
+that call's worst case (its input tokens plus 600 output tokens).
+
 ### Row 11: verifier (fixed settings)
 
 Three layers, cheapest first:
