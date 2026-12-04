@@ -2029,6 +2029,93 @@ say whether any gain comes from seeing more passages rather than from the loop.
 - on the 38 multi-section questions, recall 0.33 or more and "correct" 0.25 or more (row 1: 0.237
   and 0.158).
 
+### Row 12: settings fixed before any call, part one
+
+Everything below was committed before any check or paid call of row 12. Row 12 is built in two
+parts. Part one is the router, the free checks and their stop rule. Part two (the rewrite step,
+gate A and gate B) is built only if part one allows it; its prompt, schema and merge are fixed in
+a later section before any paid call.
+
+**Baseline.** Row 12 is paired by question id with row 10, the best kept row (row 11 ended without
+a result). Gate A compares row 12's 5 passages with row 10's (recall@5 0.503, MRR 0.332); gate B
+compares its answers with row 10's (CS 79 of 189, golden "correct" 37 of 39, 8 of 8 unanswerable
+questions refused).
+
+**The router (rules only, no model).** It reads the question text only, never the reference answer
+or any retrieval result. A question is **complex** if any of these rules matches, and **simple**
+otherwise:
+
+1. **Question marks:** the question contains two or more `?` characters.
+2. **Years:** the question contains two or more different four-digit years from 1900 to 2099. A
+   year is four digits starting with `19` or `20` with no digit directly before or after it, so it
+   is also found inside forms such as `FY2019`.
+3. **Words:** the question contains any of these words, matched as whole words regardless of case
+   (a hyphenated word counts as one word):
+   `compare`, `compared`, `compares`, `comparing`, `comparison`, `difference`, `differences`,
+   `different`, `differ`, `change`, `changed`, `changes`, `increase`, `increased`, `increases`,
+   `decrease`, `decreased`, `decreases`, `growth`, `grew`, `grow`, `grown`, `ratio`, `ratios`,
+   `versus`, `vs`, `between`, `both`, `each`, `respectively`, `trend`, `trends`,
+   `year-over-year`, `yoy`.
+4. **Length:** the question has more than 40 words, counting the pieces of text separated by
+   spaces or line breaks.
+
+These rules were chosen from the wording of the rules alone, before any question text or retrieval
+result of row 12 was looked at, and they will not be changed after seeing any result. A change
+would be a new row.
+
+**The free checks ($0, no model, before any paid call).**
+
+1. **Router counts.** How many of the 197 questions the router sends to "complex" and to "simple",
+   by question set and by question type. Counts only.
+2. **The ceiling.** The most that rewriting could add to recall@5: the sum, over the answerable
+   questions routed to "complex", of 1 minus their recall@5 in row 10, divided by 189. Only complex
+   questions are rewritten, so a simple question's recall cannot change.
+3. **The control.** Plain vector search with the top 10 and the top 15, from the stored question
+   vectors (read-only): recall@10 and recall@15 over the 189 answerable questions, overall and by
+   question set, beside row 10's recall@5. It is reported only and decides nothing; it tells
+   whether a later gain could come from seeing more passages rather than from the loop.
+
+**The ceiling stop rule.** If the ceiling is below 0.030 (compared unrounded), gate A cannot pass,
+and row 12 ends before any paid call.
+
+**Applies only if part one allows it: the rewrite step and the merge.** A complex question is sent
+once to `gpt-6-luna` (reasoning effort `none`), which returns 1 to 3 search queries in a strict
+JSON schema: one query is a rewritten question, two or three are sub-questions. A reply that cannot
+be read falls back to the original question and is counted. Each query is embedded and searched
+(vector search, top 5, filtered by workspace); the results are merged by taking each query's
+results in turn, skipping chunks already taken, until exactly 5 passages are given to the answer
+model. The answer step is row 10's, unchanged (prompt `v2` with citations), with the original
+question. The exact prompt, schema and merge are fixed in part two before any paid call.
+
+**Applies only if part one allows it: gate A, retrieval only, no answers.** The keep rule of rows 5
+onward, against row 10, over the 189 answerable questions:
+
+1. recall@5 of the 5 passages given rises by at least 0.030 (from 0.503 to at least 0.533);
+2. the 95% interval of the paired change in recall@5 (10,000 resamples, seed 20261201) lies
+   entirely above 0;
+3. golden recall falls by at most one question.
+
+Reported only: a right page in the top 5 for FinanceBench (row 1: 61 of 150), recall and "correct"
+on the 38 multi-section questions, how many questions were rewritten or split, and rewrite parse
+failures. Cost about $0.02 (rewrites and query embeddings, cached for gate B); **cap $0.05**. If
+gate A fails, row 12 ends with no paid answers.
+
+**Applies only if gate A passes: gate B, answers.** Against row 10:
+
+1. CS rises by at least 0.030, which is 6 questions (from 79 to at least 85), and the 95% interval
+   of the paired change lies entirely above 0;
+2. golden "correct" falls by at most one question (at least 36 of 39);
+3. at least 7 of the 8 unanswerable questions are refused;
+4. mean cost per question at most $0.012 (answer, rewrite and embeddings, without the judge), and
+   mean latency at most 6.0 s.
+
+A question whose 5 passages and prompt are byte-identical to row 10's takes row 10's saved answer
+(proved by comparing the prompt hash); the judge cache serves verdicts for identical answer text;
+rewrites and query vectors come from gate A. **Caps: golden pilot $0.35, full run $1.15 ($1.50 in
+all).** As in rows 10 and 11, each cap is kept in a spend file across reruns and checked before
+every paid call against that call's worst case; every call is sent once, with no retries, and the
+first API error stops the run.
+
 ### Extra unanswerable questions (a separate set)
 
 About 30 extra unanswerable questions, written by hand, as a separate set reported apart from the
