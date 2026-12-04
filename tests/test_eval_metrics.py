@@ -3,17 +3,23 @@ import pytest
 from eval.metrics import (
     BOOTSTRAP_RESAMPLES,
     BOOTSTRAP_SEED,
+    ROW10_MIN_CS,
     QuestionResult,
+    citation_summary,
+    is_correct_and_supported,
+    is_unsupported_answer,
     keep_rule,
     paired_bootstrap,
     percentile,
     recall_at_k,
     reciprocal_rank,
+    row10_rules,
+    row_scores,
     summarize,
     summarize_by,
     top_k_chunks,
 )
-from src.common.types import RetrievedChunk
+from src.common.types import Citation, RetrievedChunk
 
 
 def chunk(document: str, pages: list[int], rank: int) -> RetrievedChunk:
@@ -337,3 +343,145 @@ def test_the_keep_rule_refuses_arms_with_different_questions() -> None:
     new = arm(scores([1.0] * 4, [0.0] * 15))
     with pytest.raises(ValueError):
         keep_rule(old, new)
+
+
+# --- row 10: answers with citations -----------------------------------------------------------
+
+
+def cited(valid=True, numbers=0, found=0) -> Citation:
+    return Citation(
+        claim="c",
+        source=1 if valid else 6,
+        page=1,
+        chunk_id=1 if valid else None,
+        valid=valid,
+        page_matches=valid,
+        numbers=numbers,
+        numbers_found=found,
+    )
+
+
+def test_a_parse_failure_counts_as_wrong_and_in_u_and_never_in_cs() -> None:
+    failed = result(parse_failed=True, correct=False, faithful=False)
+    assert is_unsupported_answer(failed) and not is_correct_and_supported(failed)
+    # Even a stray "yes" verdict cannot make a parse failure count as correct and supported.
+    assert not is_correct_and_supported(result(parse_failed=True, correct=True, faithful=True))
+    assert not is_unsupported_answer(result(abstained=True, faithful=None))
+
+
+def test_row_scores_count_cs_u_and_refusals() -> None:
+    results = [
+        result(id="a", correct=True, faithful=True),
+        result(id="b", correct=True, faithful=False),
+        result(id="c", parse_failed=True, correct=False, faithful=False),
+        result(id="d", abstained=True, correct=False),
+        result(id="e", dataset="financebench", correct=True, faithful=True),
+        result(id="u", type="unanswerable", is_unanswerable=True, abstained=True, recall=None),
+    ]
+    scores = row_scores(results)
+    assert (scores["answerable"], scores["cs"], scores["u"], scores["i_dont_know"]) == (5, 2, 2, 1)
+    assert (scores["golden_correct"], scores["golden_answerable"]) == (2, 4)
+    assert (scores["unanswerable_refused"], scores["parse_failures"]) == (1, 1)
+
+
+def test_citation_summary_counts_valid_citations_and_leaves_out_idk_and_failures() -> None:
+    results = [
+        result(id="a", citations=[cited(), cited(valid=False)]),
+        result(id="b", citations=[cited(numbers=2, found=1)]),
+        result(id="c", citations=[]),  # an answer with no citation
+        result(id="d", abstained=True, citations=[cited(valid=False)]),  # not counted
+        result(id="e", parse_failed=True),
+    ]
+    summary = citation_summary(results)
+    assert (summary["citations"], summary["valid"], summary["valid_share"]) == (3, 2, 0.6667)
+    assert (summary["answers_given"], summary["answers_without_citation"]) == (3, 1)
+    assert (summary["numbers"], summary["numbers_found_in_cited_passage"]) == (2, 1)
+
+
+def row10_set(*, cs=81, golden_correct=37, refused=8, failures=0, valid=100, invalid=0):
+    """189 answerable (39 golden) and 8 unanswerable questions, built to the given counts.
+
+    The correct-and-supported answers are FinanceBench ones, so golden "correct" is set apart.
+    """
+    results = []
+    for i in range(189):
+        golden = i < 39
+        in_cs = 39 <= i < 39 + cs
+        if valid > i:
+            citations = [cited()]
+        elif valid + invalid > i:
+            citations = [cited(valid=False)]
+        else:
+            citations = []
+        results.append(
+            result(
+                id=f"q{i}",
+                dataset="golden" if golden else "financebench",
+                correct=(i < golden_correct) if golden else in_cs,
+                faithful=in_cs,
+                parse_failed=i >= 189 - failures,
+                citations=citations,
+            )
+        )
+    for i in range(8):
+        results.append(
+            result(
+                id=f"u{i}",
+                type="unanswerable",
+                is_unanswerable=True,
+                recall=None,
+                abstained=i < refused,
+            )
+        )
+    return results
+
+
+BASELINE = {f"q{i}": 39 <= i < 120 for i in range(189)}
+
+
+def test_row10_keeps_a_row_that_meets_every_line() -> None:
+    rule = row10_rules(row10_set(), BASELINE)
+    assert rule["kept"] and all(rule["checks"].values())
+    assert rule["scores"]["cs"] == 81 and rule["cs_change"]["mean"] == 0
+
+
+@pytest.mark.parametrize(
+    ("changes", "failing"),
+    [
+        ({"cs": ROW10_MIN_CS - 1}, "cs"),
+        ({"golden_correct": 35}, "golden_correct"),
+        ({"refused": 6}, "unanswerable_refused"),
+        ({"failures": 3}, "parse_failures"),
+        ({"valid": 94, "invalid": 6}, "valid_citations"),
+        ({"valid": 0}, "valid_citations"),  # no citation at all fails rule 5
+    ],
+)
+def test_row10_fails_just_past_each_line(changes, failing) -> None:
+    rule = row10_rules(row10_set(**changes), BASELINE)
+    assert not rule["kept"] and [k for k, ok in rule["checks"].items() if not ok] == [failing]
+
+
+def test_row10_holds_exactly_on_each_line() -> None:
+    rule = row10_rules(
+        row10_set(cs=78, golden_correct=36, refused=7, failures=2, valid=95, invalid=5), BASELINE
+    )
+    assert rule["checks"]["golden_correct"] and rule["checks"]["unanswerable_refused"]
+    assert rule["checks"]["parse_failures"] and rule["checks"]["valid_citations"]
+    assert rule["scores"]["cs"] == 78
+
+
+def test_the_number_check_decides_nothing() -> None:
+    """Report-only: claims whose numbers are not in the cited passage never change the rule."""
+    plain = row10_rules(row10_set(), BASELINE)
+    results = row10_set()
+    for r in results:
+        r.citations = [c.model_copy(update={"numbers": 3, "numbers_found": 0}) for c in r.citations]
+    numbers_missing = row10_rules(results, BASELINE)
+    assert numbers_missing["checks"] == plain["checks"] and numbers_missing["kept"]
+    assert set(plain["checks"]) == {
+        "cs",
+        "golden_correct",
+        "unanswerable_refused",
+        "parse_failures",
+        "valid_citations",
+    }

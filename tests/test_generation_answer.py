@@ -1,15 +1,27 @@
 import hashlib
+import json
+import re
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from src.generation.answer import (
     ABSTAIN_REPLY,
     ANSWER_PROMPT_VERSION,
+    ANSWER_PROMPT_VERSION_V2,
+    ANSWER_SCHEMA,
+    CITATION_PARAGRAPH,
     SYSTEM_PROMPT,
+    SYSTEM_PROMPT_V2,
     build_prompt,
+    build_prompt_v2,
+    cite,
     format_pages,
     format_source,
     is_abstention,
+    numbers_in,
+    parse_cited_reply,
 )
 from src.retrieval.vector import SearchHit
 
@@ -224,3 +236,123 @@ def test_the_pdf_citation_for_the_command_line_is_the_same_text_as_before() -> N
     assert format_source(old_style_hit(1, "WALMART_2019_10K", (4, 5), "x")) == (
         "WALMART_2019_10K, pages 4-5"
     )
+
+
+# --- prompt v2: answers with citations (row 10) -------------------------------------------------
+
+
+# v1's system prompt, pinned: prompt v2 must leave it byte for byte as it is.
+V1_SYSTEM_SHA256 = "03d3dbe286662bb7a2b3f746e5f979b7ea81e40a349e68b6778cc07b34621ab5"
+NOTES = Path(__file__).parents[1] / "eval" / "ablation.md"
+
+
+def row10_notes() -> str:
+    text = NOTES.read_text(encoding="utf-8")
+    start = text.index("### Row 10: settings fixed before any call")
+    return text[start : text.index("### Row 11", start)]
+
+
+def test_v1_is_unchanged_and_v2_is_v1_plus_one_paragraph() -> None:
+    assert hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest() == V1_SYSTEM_SHA256
+    assert ANSWER_PROMPT_VERSION == "v1" and ANSWER_PROMPT_VERSION_V2 == "v2"
+    assert SYSTEM_PROMPT_V2 == SYSTEM_PROMPT + "\n\n" + CITATION_PARAGRAPH
+    assert "Keep each claim to one short sentence." in CITATION_PARAGRAPH
+
+
+def test_the_v2_paragraph_and_schema_are_the_ones_recorded_in_the_notes() -> None:
+    notes = row10_notes()
+    (paragraph,) = re.findall(r"```text\n(.*?)\n```", notes, re.S)
+    assert paragraph == CITATION_PARAGRAPH
+    (schema,) = re.findall(r"```json\n(.*?)\n```", notes, re.S)
+    assert json.loads(schema) == ANSWER_SCHEMA
+
+
+def test_v2_sends_v1s_user_message_byte_for_byte() -> None:
+    hits = [hit(1, "WALMART_2019_10K", (4, 5), "First."), hit(2, "NIKE_2021_10K", (88,), "Two.")]
+    system, user = build_prompt_v2("What was the revenue?", hits)
+    assert system == SYSTEM_PROMPT_V2
+    assert user == build_prompt("What was the revenue?", hits)[1]
+
+
+def reply(answer="Revenue was $1,234 million.", claims=None) -> str:
+    if claims is None:
+        claims = [{"claim": "Revenue was $1,234 million.", "source": 1, "page": 4}]
+    return json.dumps({"answer": answer, "claims": claims})
+
+
+def test_a_reply_that_fits_the_schema_is_read() -> None:
+    read = parse_cited_reply(reply())
+    assert not read.parse_failed
+    assert read.answer == "Revenue was $1,234 million."
+    assert read.claims == [("Revenue was $1,234 million.", 1, 4)]
+
+
+def test_i_dont_know_with_no_claims_is_read() -> None:
+    read = parse_cited_reply(reply(ABSTAIN_REPLY, []))
+    assert not read.parse_failed and is_abstention(read.answer) and read.claims == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "The revenue was $1,234 million.",  # plain text, not JSON
+        '{"answer": "Revenue was $1,2',  # cut off at the token limit
+        "[]",
+        json.dumps({"answer": "x"}),  # no claims
+        json.dumps({"answer": "x", "claims": [], "extra": 1}),
+        json.dumps({"answer": "   ", "claims": []}),  # an empty answer
+        json.dumps({"answer": 5, "claims": []}),
+        json.dumps({"answer": "x", "claims": "none"}),
+        json.dumps({"answer": "x", "claims": [{"claim": "c", "source": 1}]}),
+        json.dumps({"answer": "x", "claims": [{"claim": "c", "source": "1", "page": 2}]}),
+        json.dumps({"answer": "x", "claims": [{"claim": "c", "source": True, "page": 2}]}),
+        json.dumps({"answer": "x", "claims": [{"claim": 3, "source": 1, "page": 2}]}),
+    ],
+)
+def test_a_reply_that_does_not_fit_is_a_parse_failure_and_keeps_its_text(text: str) -> None:
+    read = parse_cited_reply(text)
+    assert read.parse_failed and read.claims is None
+    assert read.answer == text  # kept, never dropped
+
+
+def test_a_source_outside_the_passages_shown_is_read_not_a_parse_failure() -> None:
+    read = parse_cited_reply(reply(claims=[{"claim": "c", "source": 6, "page": 1}]))
+    assert not read.parse_failed and read.claims == [("c", 6, 1)]
+
+
+def cited_hits() -> list[SearchHit]:
+    return [
+        replace(hit(1, "DOC", (4, 5), "Revenue was $1,234 million in 2023."), chunk_id=901),
+        replace(hit(2, "DOC", (9,), "Margins rose 3.2 points."), chunk_id=902),
+    ]
+
+
+def test_each_source_number_maps_to_the_chunk_shown_under_it() -> None:
+    claims = [("Revenue was $1,234 million.", 1, 4), ("Margins rose.", 2, 10)]
+    first, second = cite(claims, cited_hits())
+    assert (first.chunk_id, first.valid, first.page_matches) == (901, True, True)
+    assert (second.chunk_id, second.valid, second.page_matches) == (902, True, False)
+
+
+@pytest.mark.parametrize("source", [0, 3, 6, -1])
+def test_a_source_that_was_not_shown_is_an_invalid_citation(source: int) -> None:
+    (citation,) = cite([("Revenue was $1,234 million.", source, 4)], cited_hits())
+    assert citation.valid is False and citation.chunk_id is None
+    assert citation.page_matches is False and citation.numbers == 0
+
+
+def test_the_number_check_counts_numbers_found_in_the_cited_passage() -> None:
+    claims = [
+        ("Revenue was $1,234 million in 2023.", 1, 4),  # both numbers in passage 1
+        ("Revenue was 1234 million in 2024.", 1, 4),  # 1234 found (separator ignored), 2024 not
+        ("Margins rose 3.2 points.", 1, 4),  # 3.2 is in passage 2, not in the one cited
+        ("Revenue rose.", 1, 4),  # no number
+    ]
+    counted = [(c.numbers, c.numbers_found) for c in cite(claims, cited_hits())]
+    assert counted == [(2, 2), (2, 1), (1, 0), (0, 0)]
+
+
+def test_numbers_are_read_without_thousands_separators() -> None:
+    assert numbers_in("$1,234.5 in 2023, up 3.2%.") == ["1234.5", "2023", "3.2"]
+    assert numbers_in("no numbers here") == []

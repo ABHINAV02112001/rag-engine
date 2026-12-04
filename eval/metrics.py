@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from src.common.types import RetrievedChunk
+from src.common.types import Citation, RetrievedChunk
 
 
 def top_k_chunks(chunks: list[RetrievedChunk], k: int) -> list[RetrievedChunk]:
@@ -69,6 +69,10 @@ class QuestionResult(BaseModel):
     cost_usd: float | None = None
     # Name of the exception type if the pipeline crashed on this question.
     error: str | None = None
+    # Cited answers only (row 10 onward): the claims and what they cite, and whether the reply
+    # could not be read. A parse failure counts as wrong and as unsupported, never left out.
+    citations: list[Citation] = []
+    parse_failed: bool = False
 
 
 def _mean(values: list[float]) -> float | None:
@@ -253,3 +257,101 @@ def keep_rule(
         checks=checks,
         keep=all(checks.values()),
     )
+
+
+# --- row 10: answers with citations --------------------------------------------------------
+# Written to match eval/ablation.md, "Row 10: settings fixed before any call", committed before
+# any paid call of row 10. The number check is reported and is deliberately not a rule.
+
+ROW10_MIN_CS = 78  # of 189: a fall of at most 0.020 from row 1's 81 (77 would be 0.021)
+ROW10_MIN_CS_INTERVAL_LOW = -0.050
+ROW10_MIN_GOLDEN_CORRECT = 36  # of 39 (row 1: 37)
+ROW10_MIN_REFUSED = 7  # of the 8 unanswerable questions
+ROW10_MAX_PARSE_FAILURES = 2  # of 197
+ROW10_MIN_VALID_CITATIONS = 0.95
+
+
+def is_unsupported_answer(r: QuestionResult) -> bool:
+    """U: an answer was given (not "I don't know") and is unsupported. A parse failure counts."""
+    return not r.abstained and (r.parse_failed or r.faithful is False)
+
+
+def is_correct_and_supported(r: QuestionResult) -> bool:
+    """CS: the judge says correct and every claim supported. A parse failure never counts."""
+    return not r.parse_failed and r.correct is True and r.faithful is True
+
+
+def row_scores(results: list[QuestionResult]) -> dict[str, Any]:
+    """Counts the rules of rows 10 onward are written in."""
+    answerable = [r for r in results if not r.is_unanswerable]
+    unanswerable = [r for r in results if r.is_unanswerable]
+    golden = [r for r in answerable if r.dataset == "golden"]
+    n = len(answerable)
+    cs = sum(is_correct_and_supported(r) for r in answerable)
+    u = sum(is_unsupported_answer(r) for r in answerable)
+    return {
+        "answerable": n,
+        "correct": sum(r.correct is True for r in answerable),
+        "cs": cs,
+        "cs_rate": round(cs / n, 4) if n else None,
+        "u": u,
+        "u_rate": round(u / n, 4) if n else None,
+        "i_dont_know": sum(r.abstained for r in answerable),
+        "golden_answerable": len(golden),
+        "golden_correct": sum(r.correct is True for r in golden),
+        "unanswerable": len(unanswerable),
+        "unanswerable_refused": sum(r.abstained for r in unanswerable),
+        "parse_failures": sum(r.parse_failed for r in results),
+        "errors": sum(r.error is not None for r in results),
+    }
+
+
+def citation_summary(results: list[QuestionResult]) -> dict[str, Any]:
+    """How the claims of the answers given cite the passages shown.
+
+    "I don't know" answers and parse failures have no counted claims. The page and number counts
+    are reported only.
+    """
+    answered = [r for r in results if not r.abstained and not r.parse_failed]
+    citations = [c for r in answered for c in r.citations]
+    valid = [c for c in citations if c.valid]
+    with_numbers = [c for c in valid if c.numbers]
+    return {
+        "answers_given": len(answered),
+        "answers_without_citation": sum(not r.citations for r in answered),
+        "citations": len(citations),
+        "valid": len(valid),
+        "valid_share": round(len(valid) / len(citations), 4) if citations else None,
+        "page_matches": sum(c.page_matches for c in valid),
+        "claims_with_numbers": len(with_numbers),
+        "numbers": sum(c.numbers for c in with_numbers),
+        "numbers_found_in_cited_passage": sum(c.numbers_found for c in with_numbers),
+    }
+
+
+def row10_rules(results: list[QuestionResult], baseline_cs: Mapping[str, bool]) -> dict[str, Any]:
+    """The keep rule of row 10, against row 1 judged with v2/f2 (``baseline_cs``: question id ->
+    correct and supported, for the 189 answerable questions)."""
+    scores = row_scores(results)
+    citing = citation_summary(results)
+    new_cs = {r.id: float(is_correct_and_supported(r)) for r in results if not r.is_unanswerable}
+    bootstrap = paired_bootstrap({i: float(v) for i, v in baseline_cs.items()}, new_cs)
+    share = citing["valid_share"]
+    checks = {
+        "cs": scores["cs"] >= ROW10_MIN_CS and bootstrap.low > ROW10_MIN_CS_INTERVAL_LOW,
+        "golden_correct": scores["golden_correct"] >= ROW10_MIN_GOLDEN_CORRECT,
+        "unanswerable_refused": scores["unanswerable_refused"] >= ROW10_MIN_REFUSED,
+        "parse_failures": scores["parse_failures"] <= ROW10_MAX_PARSE_FAILURES,
+        "valid_citations": share is not None and share >= ROW10_MIN_VALID_CITATIONS - _TOLERANCE,
+    }
+    return {
+        "scores": scores,
+        "citations": citing,
+        "cs_change": {
+            "mean": round(bootstrap.mean_difference, 6),
+            "low": round(bootstrap.low, 6),
+            "high": round(bootstrap.high, 6),
+        },
+        "checks": checks,
+        "kept": all(checks.values()),
+    }

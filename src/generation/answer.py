@@ -4,8 +4,13 @@ Deliberately naive. Retrieved text goes into the prompt as it is, with no untrus
 (that defence is Phase 5, and adding it now would hide what it adds). The model gets no tools.
 """
 
+import json
+import re
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
+from src.common.types import Citation
 from src.retrieval.vector import SearchHit
 
 ABSTAIN_REPLY = "I don't know."
@@ -63,3 +68,136 @@ def is_abstention(text: str) -> bool:
     """
     normalized = text.strip().replace("’", "'").casefold()
     return normalized.startswith(("i don't know", "i do not know"))
+
+
+# --- answers with citations (row 10): prompt v2 ------------------------------------------------
+#
+# The user message is v1's, byte for byte. The system prompt is v1's unchanged, then a blank line
+# and one paragraph asking for structured output with a source number for every claim. The exact
+# texts are recorded in eval/ablation.md ("Row 10: settings fixed before any call").
+
+ANSWER_PROMPT_VERSION_V2 = "v2"
+
+CITATION_PARAGRAPH = (
+    'Reply in the JSON format you are given. Put your answer in "answer". List each claim the '
+    'answer makes in "claims", and give each claim the number of the one source that supports '
+    "it and the page of that source it comes from. Keep each claim to one short sentence. If the "
+    f'context does not contain the answer, set "answer" to exactly: {ABSTAIN_REPLY} and give no '
+    "claims."
+)
+
+SYSTEM_PROMPT_V2 = SYSTEM_PROMPT + "\n\n" + CITATION_PARAGRAPH
+
+ANSWER_SCHEMA_NAME = "cited_answer"
+ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string"},
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": "string"},
+                    "source": {"type": "integer"},
+                    "page": {"type": "integer"},
+                },
+                "required": ["claim", "source", "page"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["answer", "claims"],
+    "additionalProperties": False,
+}
+
+
+def build_prompt_v2(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
+    """The (system, user) messages of prompt v2: v1's user message, and the v2 system prompt."""
+    _, user = build_prompt(question, hits)
+    return SYSTEM_PROMPT_V2, user
+
+
+@dataclass(frozen=True)
+class CitedReply:
+    """A reply read against the schema. ``claims`` is None when the reply could not be read."""
+
+    answer: str
+    claims: list[tuple[str, int, int]] | None
+
+    @property
+    def parse_failed(self) -> bool:
+        return self.claims is None
+
+
+def parse_cited_reply(text: str) -> CitedReply:
+    """Read a reply as prompt v2's JSON. Anything that does not fit the schema is a parse failure.
+
+    A failure keeps the raw reply as its answer text, so it is never silently dropped.
+    """
+    failed = CitedReply(answer=text, claims=None)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return failed
+    if not isinstance(data, dict) or set(data) != {"answer", "claims"}:
+        return failed
+    answer, claims = data["answer"], data["claims"]
+    if not isinstance(answer, str) or not answer.strip() or not isinstance(claims, list):
+        return failed
+    read: list[tuple[str, int, int]] = []
+    for item in claims:
+        if not isinstance(item, dict) or set(item) != {"claim", "source", "page"}:
+            return failed
+        claim, source, page = item["claim"], item["source"], item["page"]
+        if not isinstance(claim, str) or not _is_int(source) or not _is_int(page):
+            return failed
+        read.append((claim, source, page))
+    return CitedReply(answer=answer.strip(), claims=read)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def numbers_in(text: str) -> list[str]:
+    """The numbers in a text, with thousands separators removed: "1,234.5" -> "1234.5"."""
+    found = []
+    for match in _NUMBER.findall(text):
+        whole = match.rstrip(".,")
+        # A comma followed by exactly three digits is a thousands separator; drop it.
+        found.append(re.sub(r",(?=\d{3}(?:\D|$))", "", whole))
+    return found
+
+
+def cite(claims: Sequence[tuple[str, int, int]], hits: Sequence[SearchHit]) -> list[Citation]:
+    """Map each claim's source number to the passage shown under that number, and check it.
+
+    A source number names a passage by its rank among the passages shown. A number that is not
+    shown makes an invalid citation (not a parse failure). The number check is reported only.
+    """
+    by_rank = {hit.rank: hit for hit in hits}
+    citations = []
+    for claim, source, page in claims:
+        hit = by_rank.get(source)
+        numbers = numbers_in(claim)
+        found = 0
+        if hit is not None and numbers:
+            in_passage = set(numbers_in(hit.text))
+            found = sum(n in in_passage for n in numbers)
+        citations.append(
+            Citation(
+                claim=claim,
+                source=source,
+                page=page,
+                chunk_id=hit.chunk_id if hit is not None else None,
+                valid=hit is not None,
+                page_matches=hit is not None and page in hit.pages,
+                numbers=len(numbers) if hit is not None else 0,
+                numbers_found=found,
+            )
+        )
+    return citations

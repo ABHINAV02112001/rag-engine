@@ -14,7 +14,7 @@ from eval.answer_cache import (
     corpus_fingerprint,
 )
 from src.common.models import Chunk
-from src.common.types import Answer, RetrievedChunk
+from src.common.types import Answer, Citation, RetrievedChunk
 from src.ingestion.chunking import EMBEDDING_MODEL
 from tests.test_retrieval_vector import blend, unit
 from tests.test_retrieval_vector import store as store_chunks
@@ -316,3 +316,47 @@ def test_an_unknown_cost_is_reported_as_unknown(factory, session, tmp_path) -> N
     pipeline = cached_pipeline(FakeInner(fill(session), cost=None), factory, tmp_path)
     pipeline.answer("q?")
     assert pipeline.cost_so_far() is None and pipeline.spent_this_run == 0.0
+
+
+# --- cited answers (row 10) -----------------------------------------------------------------
+
+
+class CitedInner(FakeInner):
+    """A paid pipeline whose answers carry citations, or a parse failure."""
+
+    def __init__(self, chunk_ids, *, parse_failed=False) -> None:
+        super().__init__(chunk_ids)
+        self.parse_failed = parse_failed
+
+    def answer(self, question: str) -> Answer:
+        answer = super().answer(question)
+        citations = [Citation(claim="c", source=1, page=3, chunk_id=self.chunk_ids[0], valid=True)]
+        return answer.model_copy(
+            update={
+                "citations": [] if self.parse_failed else citations,
+                "parse_failed": self.parse_failed,
+            }
+        )
+
+
+@pytest.mark.parametrize("parse_failed", [False, True])
+def test_citations_and_parse_failures_come_back_from_the_cache(
+    factory, session, tmp_path, parse_failed
+) -> None:
+    ids = fill(session)
+    inner = CitedInner(ids, parse_failed=parse_failed)
+    first = cached_pipeline(inner, factory, tmp_path).answer("q?")
+    again = cached_pipeline(CitedInner(ids), factory, tmp_path, cap=0.0).answer("q?")  # no money
+    assert inner.calls == 1
+    assert again.citations == first.citations and again.parse_failed is parse_failed
+    if not parse_failed:
+        assert again.citations[0].chunk_id == ids[0] and again.citations[0].valid
+
+
+def test_rows_written_before_row_10_still_load_and_keep_their_form(factory, session, tmp_path):
+    ids = fill(session)
+    cached_pipeline(FakeInner(ids), factory, tmp_path).answer("q?")
+    (row,) = [json.loads(line) for line in (tmp_path / "answers.jsonl").read_text().splitlines()]
+    assert "citations" not in row and "parse_failed" not in row  # an old-style row, unchanged
+    again = cached_pipeline(FakeInner(ids), factory, tmp_path, cap=0.0).answer("q?")
+    assert again.citations == [] and again.parse_failed is False

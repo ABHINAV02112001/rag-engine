@@ -1,18 +1,28 @@
 """The baseline as a graph: it must do exactly what row 1's naive pipeline does."""
 
 import hashlib
+import json
 
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.agent.graph import (
     BASELINE_LABEL,
+    BUILT_STEPS,
     NEW_STEPS,
     GraphPipeline,
     GraphSettings,
     cache_label,
 )
-from src.generation.answer import ABSTAIN_REPLY, SYSTEM_PROMPT, build_prompt
+from src.generation.answer import (
+    ABSTAIN_REPLY,
+    ANSWER_SCHEMA,
+    SYSTEM_PROMPT,
+    SYSTEM_PROMPT_V2,
+    build_prompt,
+    build_prompt_v2,
+)
+from src.generation.llm import LLMResult
 from src.generation.naive import TOP_K, NaivePipeline
 from src.ingestion.chunking import EMBEDDING_MODEL
 from tests.test_generation_naive import FakeEmbedder, FakeLLM, fill, hybrid_corpus, store
@@ -139,17 +149,21 @@ def test_the_graph_searches_by_vector_only_as_row_1_did(factory, session):
 
 
 @pytest.mark.parametrize("step", NEW_STEPS)
-def test_a_new_step_changes_the_cache_label_and_cannot_be_built_yet(factory, step):
-    settings = GraphSettings(steps=frozenset({step}))
-    assert cache_label(settings) != BASELINE_LABEL
-    with pytest.raises(NotImplementedError):
-        GraphPipeline(
-            session_factory=factory,
-            workspace_id="w1",
-            embedder=FakeEmbedder(),
-            llm=FakeLLM(),
-            settings=settings,
-        )
+def test_a_new_step_changes_the_cache_label(step):
+    assert cache_label(GraphSettings(steps=frozenset({step}))) != BASELINE_LABEL
+
+
+@pytest.mark.parametrize("step", sorted(set(NEW_STEPS) - BUILT_STEPS))
+def test_a_step_that_is_not_built_cannot_be_switched_on(factory, step):
+    for steps in ({step}, {step, "citation"}):
+        with pytest.raises(NotImplementedError):
+            GraphPipeline(
+                session_factory=factory,
+                workspace_id="w1",
+                embedder=FakeEmbedder(),
+                llm=FakeLLM(),
+                settings=GraphSettings(steps=frozenset(steps)),
+            )
 
 
 def test_unknown_steps_and_bad_k_are_refused():
@@ -187,3 +201,96 @@ def test_nothing_is_printed(factory, session, capsys):
     graph.retrieve("SECRET QUESTION")
     out = capsys.readouterr()
     assert out.out == "" and out.err == ""
+
+
+# --- the citation step (row 10) -----------------------------------------------------------------
+
+
+class FakeCitedLLM(FakeLLM):
+    """Answers in prompt v2's JSON. ``reply`` is sent back as it is."""
+
+    def __init__(self, reply: str) -> None:
+        super().__init__(reply)
+        self.json_calls: list[tuple[str, str, dict, str]] = []
+
+    def generate_json(self, system, user, schema, name) -> LLMResult:
+        self.json_calls.append((system, user, schema, name))
+        return LLMResult(text=self.text, input_tokens=4200, output_tokens=60)
+
+
+def cited_graph(factory, reply: str):
+    llm = FakeCitedLLM(reply)
+    graph = GraphPipeline(
+        session_factory=factory,
+        workspace_id="w1",
+        embedder=FakeEmbedder(),
+        llm=llm,
+        settings=GraphSettings(steps=frozenset({"citation"})),
+    )
+    return graph, llm
+
+
+def v2_reply(answer="The answer is 42.", claims=((("It is 42.", 1, 3)),)) -> str:
+    return json.dumps(
+        {"answer": answer, "claims": [{"claim": c, "source": s, "page": p} for c, s, p in claims]}
+    )
+
+
+def test_the_citation_step_sends_prompt_v2_with_the_schema(factory, session):
+    fill(session)
+    graph, llm = cited_graph(factory, v2_reply())
+    reply = graph.respond("What is the answer?")
+    ((system, user, schema, name),) = llm.json_calls
+    assert (system, user) == build_prompt_v2("What is the answer?", reply.hits)
+    assert system == SYSTEM_PROMPT_V2 and schema == ANSWER_SCHEMA and name == "cited_answer"
+    assert user == build_prompt("What is the answer?", reply.hits)[1]  # v1's user message
+    assert llm.prompts == []  # sent once, through generate_json only: never plain generate
+    nodes = set(graph._graph.get_graph().nodes) - {"__start__", "__end__"}
+    assert nodes == {"embed", "retrieve", "generate", "cite", "abstain"}
+
+
+def test_a_cited_answer_maps_each_source_to_its_chunk(factory, session):
+    fill(session)
+    graph, _ = cited_graph(factory, v2_reply(claims=[("It is 42.", 1, 3), ("Also 7.", 9, 1)]))
+    reply = graph.respond("q?")
+    answer = reply.answer
+    assert answer.text == "The answer is 42." and not answer.abstained and not answer.parse_failed
+    first, second = answer.citations
+    assert first.valid and first.chunk_id == reply.hits[0].chunk_id and first.page_matches
+    assert not second.valid and second.chunk_id is None
+    assert [c.rank for c in answer.chunks] == [1, 2, 3]
+    assert graph.usage.llm_input_tokens == 4200 and graph.usage.llm_output_tokens == 60
+
+
+def test_i_dont_know_from_the_citation_step_is_an_abstention_with_no_citations(factory, session):
+    fill(session)
+    graph, _ = cited_graph(factory, v2_reply(ABSTAIN_REPLY, [("ignored", 1, 3)]))
+    answer = graph.answer("q?")
+    assert answer.abstained and answer.citations == [] and not answer.parse_failed
+    assert len(answer.chunks) == 3  # retrieval can still be scored
+
+
+def test_a_reply_that_cannot_be_read_is_kept_as_a_parse_failure(factory, session):
+    fill(session)
+    broken = '{"answer": "The answer is 4'  # cut off at the token limit
+    graph, _ = cited_graph(factory, broken)
+    answer = graph.answer("q?")
+    assert answer.parse_failed and not answer.abstained
+    assert answer.text == broken and answer.citations == [] and len(answer.chunks) == 3
+
+
+def test_the_citation_step_needs_a_model_that_answers_in_a_schema(factory):
+    with pytest.raises(ValueError, match="JSON schema"):
+        GraphPipeline(
+            session_factory=factory,
+            workspace_id="w1",
+            embedder=FakeEmbedder(),
+            llm=FakeLLM(),  # no generate_json
+            settings=GraphSettings(steps=frozenset({"citation"})),
+        )
+
+
+def test_an_empty_workspace_still_abstains_without_a_call_with_citations_on(factory):
+    graph, llm = cited_graph(factory, v2_reply())
+    answer = graph.answer("q?")
+    assert answer.abstained and answer.text == ABSTAIN_REPLY and llm.json_calls == []

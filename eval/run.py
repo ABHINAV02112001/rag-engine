@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,33 +37,65 @@ from eval.datasets import DATASET_FILES, EvalQuestion, load_datasets
 from eval.judge import (
     PROMPT_VERSION,
     CachedJudge,
+    DollarCapReached,
     DryRunJudge,
     JudgeCache,
     JudgeError,
+    JudgeUsage,
+    RevisedJudge,
+    build_faithfulness_prompt_f2,
     cache_key,
     cache_key_v2,
     estimate_cost,
+    estimate_tokens,
     faithfulness_cache_key,
     faithfulness_cache_key_f2,
+    make_openai_invoke,
     make_openai_judge,
 )
+from eval.judge import build_prompt_v2 as build_judge_prompt_v2
 from eval.judge_base import Judge
 from eval.metrics import (
     QuestionResult,
+    citation_summary,
     recall_at_k,
     reciprocal_rank,
+    row10_rules,
+    row_scores,
     summarize,
     summarize_by,
 )
 from eval.stub import OraclePipeline, StubPipeline, WrongNumbersPipeline, WrongSwapPipeline
-from src.agent.graph import BASELINE_LABEL, GraphPipeline, GraphSettings, cache_label
+from src.agent.graph import (
+    BASELINE_LABEL,
+    NEW_STEPS,
+    GraphPipeline,
+    GraphSettings,
+    cache_label,
+)
 from src.common.config import Settings, get_settings
 from src.common.db import make_engine, make_session_factory
 from src.common.interfaces import Pipeline, Reranker
 from src.common.models import TEXT_SEARCH_CONFIG, Chunk, Document
 from src.common.types import Answer
-from src.generation.answer import ABSTAIN_REPLY, ANSWER_PROMPT_VERSION, SYSTEM_PROMPT, build_prompt
-from src.generation.llm import LLM, LLMResult, OpenAILLM, llm_cost_usd
+from src.generation.answer import (
+    ABSTAIN_REPLY,
+    ANSWER_PROMPT_VERSION,
+    ANSWER_PROMPT_VERSION_V2,
+    ANSWER_SCHEMA,
+    SYSTEM_PROMPT,
+    SYSTEM_PROMPT_V2,
+    build_prompt,
+)
+from src.generation.llm import (
+    LLM,
+    MAX_ANSWER_TOKENS,
+    LLMError,
+    LLMResult,
+    OpenAILLM,
+    StructuredLLM,
+    llm_cost_usd,
+)
 from src.generation.naive import NaivePipeline
 from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache, text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
@@ -153,8 +186,11 @@ def evaluate(
     questions: list[EvalQuestion],
     k: int,
     judge: Judge | None = None,
+    *,
+    stop_on_error: bool = False,
 ) -> list[QuestionResult]:
-    """Ask every question and score the answers. A crash on one question is recorded, not fatal."""
+    """Ask every question and score the answers. A crash on one question is recorded, not fatal,
+    unless ``stop_on_error`` (row 10 onward): then the first failed call stops the whole run."""
     results = []
     reports_cost = callable(getattr(pipeline, "cost_so_far", None))
     for q in questions:
@@ -166,6 +202,8 @@ def evaluate(
         except BudgetExceeded:
             raise  # stop the whole run: the answers finished so far are already saved
         except Exception as exc:  # record the type only, never the message
+            if stop_on_error:
+                raise
             error = type(exc).__name__
             answer = Answer(text="", abstained=False, chunks=[])
         latency = time.perf_counter() - started
@@ -184,7 +222,7 @@ def evaluate(
 
         judged, correct, reason = False, None, None
         if judge is not None and not q.is_unanswerable and q.expected_answer is not None:
-            if answer.abstained or not answer.text.strip():
+            if answer.abstained or answer.parse_failed or not answer.text.strip():
                 correct = False  # no judge call needed: nothing to grade
             else:
                 verdict = judge.grade(q.question, q.expected_answer, answer.text)
@@ -194,7 +232,13 @@ def evaluate(
         # pipeline gave us the passage text it was shown.
         faithful, faithful_reason = None, None
         passages = [c.text for c in answer.chunks if c.text]
-        if judge is not None and not answer.abstained and answer.text.strip() and passages:
+        if (
+            judge is not None
+            and not answer.abstained
+            and not answer.parse_failed
+            and answer.text.strip()
+            and passages
+        ):
             checked = judge.check_faithfulness(passages, answer.text)
             faithful, faithful_reason = checked.correct, checked.reason
 
@@ -218,6 +262,8 @@ def evaluate(
                 latency_seconds=round(latency, 4),
                 cost_usd=cost,
                 error=error,
+                citations=answer.citations,
+                parse_failed=answer.parse_failed,
             )
         )
     return results
@@ -806,6 +852,12 @@ def graph_key_parts(
     label = cache_label(graph_settings)
     if label != BASELINE_LABEL:
         parts = {**parts, "pipeline": label, "steps": sorted(graph_settings.steps)}
+    if "citation" in graph_settings.steps:
+        parts["prompt_version"] = ANSWER_PROMPT_VERSION_V2
+        parts["system_prompt_sha256"] = hashlib.sha256(
+            SYSTEM_PROMPT_V2.encode("utf-8")
+        ).hexdigest()[:16]
+        parts["answer_schema_sha256"] = answer_schema_sha256()
     return parts
 
 
@@ -1251,6 +1303,505 @@ def run_graph_check(
     return 0 if passed else 1
 
 
+# --- row 10: answers with citations ------------------------------------------------------------
+#
+# The graph with the citation step on (prompt v2, structured output), judged with v2/f2. Settings,
+# rule and caps are in eval/ablation.md, "Row 10: settings fixed before any call". Two stages,
+# each with its own cap covering answers and judge together, kept in a spend file across reruns:
+# the pilot (the golden questions) and the full run (all 197, reusing the pilot's answers and
+# verdicts from the caches). Without --yes a stage only shows what it would send and cost.
+
+ROW10_STAGES: dict[str, tuple[str, ...]] = {
+    "pilot": ("golden",),
+    "full": ("golden", "financebench"),
+}
+ROW10_CAPS_USD = {"pilot": 0.35, "full": 1.50}
+ROW10_SPEND_NAME = "row10_spend.json"
+ROW10_JUDGE_MODEL = "gpt-6-luna"
+ROW10_JUDGE_EFFORT = "none"
+JUDGE_OUTPUT_TOKENS_LOW = 50  # as in the judge fix's estimates
+# The longest answer prompt v2 allows (600 tokens at about 4 characters each): what a judge
+# prompt is estimated with before the answer exists.
+WORST_ANSWER_TEXT = "x" * (MAX_ANSWER_TOKENS * 4)
+
+
+def answer_schema_sha256() -> str:
+    text = json.dumps(ANSWER_SCHEMA, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+class CappedAnswerLLM:
+    """The answer model with the stage cap checked before every call against the call's worst
+    case: its input tokens and the full 600 output tokens."""
+
+    def __init__(
+        self, inner: StructuredLLM, encoder: Encoder, *, cap_usd: float, spent_before: float
+    ) -> None:
+        self.model = inner.model
+        self._inner = inner
+        self._encoder = encoder
+        self.cap_usd = cap_usd
+        self.spent_before = spent_before
+        self.spent = 0.0  # billed in this run
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+
+    def _check(self, system: str, user: str) -> None:
+        tokens = len(self._encoder.encode(system)) + len(self._encoder.encode(user))
+        worst = llm_cost_usd(self.model, tokens, MAX_ANSWER_TOKENS)
+        if worst is None:
+            raise BudgetExceeded(f"no known price for {self.model}, so the cap cannot be enforced")
+        if self.spent_before + self.spent + worst > self.cap_usd:
+            raise BudgetExceeded(
+                f"the next answer could take this stage past its ${self.cap_usd:.2f} cap"
+            )
+
+    def _count(self, result: LLMResult) -> LLMResult:
+        self.calls += 1
+        self.input_tokens += result.input_tokens
+        self.output_tokens += result.output_tokens
+        self.spent += llm_cost_usd(self.model, result.input_tokens, result.output_tokens) or 0.0
+        return result
+
+    def generate(self, system: str, user: str) -> LLMResult:
+        self._check(system, user)
+        return self._count(self._inner.generate(system, user))
+
+    def generate_json(self, system: str, user: str, schema: dict[str, Any], name: str) -> LLMResult:
+        self._check(system, user)
+        return self._count(self._inner.generate_json(system, user, schema, name))
+
+
+class DryRunCitedLLM(DryRunLLM):
+    """--dry-run for row 10: counts the prompt tokens, sends nothing, replies "I don't know"."""
+
+    def generate_json(self, system: str, user: str, schema: dict[str, Any], name: str) -> LLMResult:
+        result = self.generate(system, user)
+        reply = json.dumps({"answer": ABSTAIN_REPLY, "claims": []})
+        return LLMResult(text=reply, input_tokens=result.input_tokens, output_tokens=0)
+
+
+def read_row10_spend(out_dir: Path) -> dict[str, Any]:
+    path = out_dir / ROW10_SPEND_NAME
+    if not path.exists():
+        return {"caps_usd": ROW10_CAPS_USD, "entries": []}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def row10_spent(out_dir: Path, stage: str) -> float:
+    """What this stage has already spent, over every earlier run of it."""
+    return sum(e["cost_usd"] for e in read_row10_spend(out_dir)["entries"] if e["stage"] == stage)
+
+
+def record_row10_spend(out_dir: Path, entry: dict[str, Any]) -> None:
+    ledger = read_row10_spend(out_dir)
+    ledger["entries"].append(entry)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ROW10_SPEND_NAME).write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+
+def row10_baseline_cs(row1_file: Path, rejudged_file: Path) -> dict[str, bool]:
+    """Row 1 judged with v2/f2, per answerable question: correct and supported."""
+    row1 = json.loads(row1_file.read_text(encoding="utf-8"))["results"]
+    rejudged = json.loads(rejudged_file.read_text(encoding="utf-8"))["verdicts"]
+    baseline = {}
+    for r in row1:
+        if r["is_unanswerable"]:
+            continue
+        verdict = rejudged.get(r["id"])
+        baseline[r["id"]] = bool(verdict and verdict["correct"] and verdict["supported"])
+    return baseline
+
+
+def _judge_sendable(r: QuestionResult) -> bool:
+    """Only a real answer is ever sent to the judge: never "I don't know", never a parse failure."""
+    return not r.abstained and not r.parse_failed and bool(r.answer_text.strip())
+
+
+def judge_cited(
+    results: list[QuestionResult], questions: Mapping[str, EvalQuestion], judge: RevisedJudge
+) -> None:
+    """Fill in the v2/f2 verdicts. A parse failure counts as not correct and not supported."""
+    for r in results:
+        q = questions[r.id]
+        answerable = not q.is_unanswerable and q.expected_answer is not None
+        if r.parse_failed:
+            r.judged, r.correct, r.faithful = False, (False if answerable else None), False
+            continue
+        if not _judge_sendable(r):
+            r.judged, r.correct = False, (False if answerable else None)
+            continue
+        if answerable:
+            assert q.expected_answer is not None
+            verdict = judge.grade(q.question, q.expected_answer, r.answer_text)
+            r.judged, r.correct, r.judge_reason = True, verdict.correct, verdict.reason
+        passages = [c.text for c in r.retrieved if c.text]
+        if passages:
+            checked = judge.check_faithfulness(q.question, passages, r.answer_text)
+            r.faithful, r.faithfulness_reason = checked.correct, checked.reason
+
+
+@dataclass
+class Row10Plan:
+    """What a stage would send and cost. Counts only."""
+
+    questions: dict[str, int]
+    answers_cached: dict[str, int]
+    answers_to_pay: dict[str, int]
+    answer_input_tokens: dict[str, int]
+    vectors_missing: int
+    judge_cached: int
+    judge_calls: int  # at most: every answer to pay is assumed to be judged
+    judge_input_tokens: int
+
+    def answer_cost(self, model: str) -> tuple[float, float]:
+        calls, tokens = sum(self.answers_to_pay.values()), sum(self.answer_input_tokens.values())
+        low = llm_cost_usd(model, tokens, calls * ANSWER_TOKENS_LOW) or 0.0
+        high = llm_cost_usd(model, tokens, calls * MAX_ANSWER_TOKENS) or 0.0
+        return low, high
+
+    def judge_cost(self) -> tuple[float, float]:
+        low = llm_cost_usd(
+            ROW10_JUDGE_MODEL, self.judge_input_tokens, self.judge_calls * JUDGE_OUTPUT_TOKENS_LOW
+        )
+        high = llm_cost_usd(
+            ROW10_JUDGE_MODEL, self.judge_input_tokens, self.judge_calls * MAX_ANSWER_TOKENS
+        )
+        return low or 0.0, high or 0.0
+
+
+def _judge_plan(
+    q: EvalQuestion, answer: Answer, cached_answer: bool, verdicts: JudgeCache
+) -> tuple[int, int, int]:
+    """(verdicts cached, calls to pay, their input tokens) for one answer."""
+    passages = [c.text for c in answer.chunks if c.text]
+    answerable = not q.is_unanswerable and q.expected_answer is not None
+    if cached_answer:  # a real answer: look its verdicts up
+        if answer.abstained or answer.parse_failed or not answer.text.strip():
+            return 0, 0, 0
+        text = answer.text
+    else:  # not answered yet: assume the worst, a full-length answer that is judged
+        text = WORST_ANSWER_TEXT
+    cached = calls = tokens = 0
+    wanted = []
+    if answerable:
+        assert q.expected_answer is not None
+        key = cache_key_v2(
+            ROW10_JUDGE_MODEL, ROW10_JUDGE_EFFORT, q.question, q.expected_answer, text
+        )
+        wanted.append((key, build_judge_prompt_v2(q.question, q.expected_answer, text)))
+    if passages:
+        key = faithfulness_cache_key_f2(
+            ROW10_JUDGE_MODEL, ROW10_JUDGE_EFFORT, q.question, passages, text
+        )
+        wanted.append((key, build_faithfulness_prompt_f2(q.question, passages, text)))
+    for key, (system, user) in wanted:
+        if cached_answer and verdicts.get(key) is not None:
+            cached += 1
+        else:
+            calls += 1
+            tokens += estimate_tokens(system) + estimate_tokens(user)
+    return cached, calls, tokens
+
+
+class _CitedRun:
+    """The graph with the citation step and its cache wrapper, for one workspace."""
+
+    def __init__(
+        self,
+        *,
+        workspace: str,
+        settings: Settings,
+        sessions: sessionmaker[Session],
+        answers: AnswerCache,
+        vectors: dict[str, list[float]],
+        llm: Any,
+        read_only: bool,
+        cap_usd: float,
+    ) -> None:
+        graph_settings = GraphSettings(steps=frozenset({"citation"}))
+        self.graph = GraphPipeline(
+            session_factory=sessions,
+            workspace_id=workspace,
+            embedder=StoredVectorEmbedder(vectors),
+            llm=llm,
+            settings=graph_settings,
+        )
+        self.cached = CachedPipeline(
+            self.graph,
+            answers,
+            key_parts=graph_key_parts(settings, workspace, graph_settings),
+            fingerprint=corpus_fingerprint(sessions, workspace, graph_settings.embedding_model),
+            session_factory=sessions,
+            workspace_id=workspace,
+            max_spend_usd=cap_usd,
+            read_only=read_only,
+        )
+
+
+def print_row10_plan(stage: str, plan: Row10Plan, model: str, spent: float, cap: float) -> None:
+    n = sum(plan.questions.values())
+    print(f"row 10 (answers with citations), stage {stage}: {n} questions")
+    for dataset in plan.questions:
+        print(
+            f"  {dataset}: {plan.questions[dataset]} questions, {plan.answers_cached[dataset]} "
+            f"answers in the cache, {plan.answers_to_pay[dataset]} to pay, "
+            f"{plan.answer_input_tokens[dataset]:,} input tokens"
+        )
+    a_low, a_high = plan.answer_cost(model)
+    j_low, j_high = plan.judge_cost()
+    print(f"answers ({model}): ${a_low:.4f} to ${a_high:.4f}")
+    print(
+        f"judge ({ROW10_JUDGE_MODEL}, v2/f2): {plan.judge_cached} verdicts in the cache; at most "
+        f"{plan.judge_calls} calls to pay, about {plan.judge_input_tokens:,} input tokens: "
+        f"${j_low:.4f} to ${j_high:.4f}"
+    )
+    print(
+        f"stage total: ${a_low + j_low:.4f} to ${a_high + j_high:.4f}; spent on this stage so "
+        f"far ${spent:.4f}; cap ${cap:.2f}"
+    )
+    if plan.vectors_missing:
+        print(f"question vectors not stored: {plan.vectors_missing} (this run never embeds)")
+
+
+def run_cited(
+    stage: str,
+    *,
+    k: int,
+    out_dir: Path,
+    yes: bool,
+    dry_run: bool,
+    compare_to: Path,
+    rejudged_file: Path,
+) -> int:
+    """Row 10, one stage. Returns 0 when the stage finished (or the dry run found no problem)."""
+    if k != 5:
+        print("row 10 uses row 1's k of 5")
+        return 2
+    settings = get_settings()
+    datasets = list(ROW10_STAGES[stage])
+    questions = [q for q in load_datasets(list(DATASET_FILES)) if q.dataset in datasets]
+    by_id = {q.id: q for q in questions}
+    sessions = make_session_factory(make_engine())
+    problem = check_workspaces(sessions, datasets)
+    if problem:
+        print(problem)
+        return 2
+    cap = ROW10_CAPS_USD[stage]
+    spent_before = row10_spent(out_dir, stage)
+    answers = AnswerCache(out_dir / "answer_cache.jsonl")
+    verdicts = JudgeCache(out_dir / "judge_cache.jsonl")
+    vector_plans = {
+        p.workspace: p
+        for p in plan_question_vectors(questions, EmbeddingCache(sessions), TiktokenEncoder())
+    }
+    vectors = {
+        ws: {h: found[0] for h, found in p.plan.found.items()} for ws, p in vector_plans.items()
+    }
+
+    # The plan: a dry pass through the graph (cached answers are reloaded, the others go to a
+    # stand-in that counts tokens and sends nothing).
+    dry = DryRunCitedLLM(settings.answer_model, TiktokenEncoder())
+    plan = Row10Plan(
+        questions={d: 0 for d in datasets},
+        answers_cached={d: 0 for d in datasets},
+        answers_to_pay={d: 0 for d in datasets},
+        answer_input_tokens={d: 0 for d in datasets},
+        vectors_missing=sum(p.missing for p in vector_plans.values()),
+        judge_cached=0,
+        judge_calls=0,
+        judge_input_tokens=0,
+    )
+    for dataset in datasets:
+        workspace = WORKSPACES[dataset]
+        run = _CitedRun(
+            workspace=workspace,
+            settings=settings,
+            sessions=sessions,
+            answers=answers,
+            vectors=vectors[workspace],
+            llm=dry,
+            read_only=True,
+            cap_usd=float("inf"),
+        )
+        for q in (q for q in questions if q.dataset == dataset):
+            plan.questions[dataset] += 1
+            before = (dry.calls, dry.input_tokens)
+            try:
+                answer = run.cached.answer(q.question)
+            except PaidCallRefused:  # its question vector is not stored
+                continue
+            paid = dry.calls > before[0]
+            if paid:
+                plan.answers_to_pay[dataset] += 1
+                plan.answer_input_tokens[dataset] += dry.input_tokens - before[1]
+            else:
+                plan.answers_cached[dataset] += 1
+            cached, calls, tokens = _judge_plan(q, answer, not paid, verdicts)
+            plan.judge_cached += cached
+            plan.judge_calls += calls
+            plan.judge_input_tokens += tokens
+    print_row10_plan(stage, plan, settings.answer_model, spent_before, cap)
+    if plan.vectors_missing:
+        print("stopped: every question vector must be stored first; nothing was sent")
+        return 2
+    if dry_run or not yes:
+        print("nothing was sent and no file was written" + ("" if dry_run else "; add --yes"))
+        return 0 if dry_run else 2
+    if settings.openai_api_key is None:
+        print("OPENAI_API_KEY is not set in .env")
+        return 2
+
+    # The paid run: answers first (each checked against the cap), then the judge.
+    started = datetime.now(UTC)
+    llm = CappedAnswerLLM(
+        OpenAILLM(
+            settings.openai_api_key,
+            settings.answer_model,
+            settings.answer_reasoning_effort,
+            max_retries=0,  # a failed call stops the run; it is never sent again
+        ),
+        TiktokenEncoder(),
+        cap_usd=cap,
+        spent_before=spent_before,
+    )
+    usage = JudgeUsage()
+    judge: RevisedJudge | None = None
+    runs: dict[str, _CitedRun] = {}
+    outcome = 0
+    results: list[QuestionResult] = []
+    try:
+        for dataset in datasets:
+            workspace = WORKSPACES[dataset]
+            runs[dataset] = _CitedRun(
+                workspace=workspace,
+                settings=settings,
+                sessions=sessions,
+                answers=answers,
+                vectors=vectors[workspace],
+                llm=llm,
+                read_only=False,
+                cap_usd=cap,
+            )
+            group = [q for q in questions if q.dataset == dataset]
+            results.extend(evaluate(runs[dataset].cached, group, k, None, stop_on_error=True))
+        judge = RevisedJudge(
+            ROW10_JUDGE_MODEL,
+            ROW10_JUDGE_EFFORT,
+            make_openai_invoke(
+                ROW10_JUDGE_MODEL, ROW10_JUDGE_EFFORT, settings.openai_api_key, usage, max_retries=0
+            ),
+            usage,
+            verdicts,
+            cap_usd=cap,
+            spent_before=spent_before + llm.spent,
+        )
+        judge_cited(results, by_id, judge)
+    except (BudgetExceeded, DollarCapReached) as exc:
+        print(f"stopped: {exc}; answers and verdicts so far are saved, so a rerun continues")
+        outcome = 2
+    except JudgeError as exc:
+        print(f"stopped: judge error: {exc}; nothing was retried")
+        outcome = 2
+    except LLMError as exc:
+        print(f"stopped: answer model error: {exc}; nothing was retried")
+        outcome = 2
+    finally:  # money spent is recorded even when the run stops part-way
+        judge_spent = (judge.spent_usd() - judge.spent_before) if judge is not None else 0.0
+        record_row10_spend(
+            out_dir,
+            {
+                "stage": stage,
+                "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "answer_calls": llm.calls,
+                "answer_input_tokens": llm.input_tokens,
+                "answer_output_tokens": llm.output_tokens,
+                "answer_cost_usd": round(llm.spent, 6),
+                "judge_calls": judge.calls if judge is not None else 0,
+                "judge_cache_hits": judge.cache_hits if judge is not None else 0,
+                "judge_input_tokens": usage.input_tokens,
+                "judge_output_tokens": usage.output_tokens,
+                "judge_cost_usd": round(judge_spent, 6),
+                "cost_usd": round(llm.spent + judge_spent, 6),
+            },
+        )
+    if outcome:
+        print("no score file was written")
+        return outcome
+
+    assert judge is not None
+    judge_spent = judge.spent_usd() - judge.spent_before
+    scores = row_scores(results)
+    citing = citation_summary(results)
+    row10: dict[str, Any] = {
+        "stage": stage,
+        "cap_usd": cap,
+        "spent_before_usd": round(spent_before, 6),
+        "spent_this_run_usd": round(llm.spent + judge_spent, 6),
+        "scores": scores,
+        "citations": citing,
+    }
+    if stage == "full":
+        row10["rule"] = row10_rules(results, row10_baseline_cs(compare_to, rejudged_file))
+    judge_info = {
+        "model": ROW10_JUDGE_MODEL,
+        "reasoning_effort": ROW10_JUDGE_EFFORT,
+        "prompt_version": "v2",
+        "faithfulness_prompt_version": "f2",
+        "new_calls": judge.calls,
+        "cache_hits": judge.cache_hits,
+        "cost_usd": round(judge_spent, 6),
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+    }
+    pipeline_info = {
+        **new_pipeline_info(settings, k),
+        "graph_steps": ["citation"],
+        "cache_label": "graph+citation",
+        "prompt_version": ANSWER_PROMPT_VERSION_V2,
+        "cache_hits": sum(r.cached.cache_hits for r in runs.values()),
+        "cache_misses": sum(r.cached.cache_misses for r in runs.values()),
+        "spent_this_run_usd": round(llm.spent, 6),
+        "reported_cost_usd": round(sum(r.cached.cost_so_far() or 0.0 for r in runs.values()), 6),
+    }
+    name = f"graph-citation-{stage}"
+    report = build_report(
+        results,
+        pipeline_name=name,
+        datasets=datasets,
+        k=k,
+        judge_info=judge_info,
+        started=started,
+        pipeline_info=pipeline_info,
+        diagnostics={"row10": row10},
+    )
+    write_report(report, out_dir, started, datasets, name)
+    print(
+        f"row 10 {stage}: CS {scores['cs']} of {scores['answerable']}, U {scores['u']}, golden "
+        f"correct {scores['golden_correct']} of {scores['golden_answerable']}, unanswerable "
+        f"refused {scores['unanswerable_refused']} of {scores['unanswerable']}, parse failures "
+        f"{scores['parse_failures']}, valid citations {citing['valid']} of {citing['citations']}"
+    )
+    print(
+        f"numbers in claims (reported only): {citing['numbers_found_in_cited_passage']} of "
+        f"{citing['numbers']} found in the cited passage"
+    )
+    if "rule" in row10:
+        rule = row10["rule"]
+        failing = [name for name, ok in rule["checks"].items() if not ok]
+        print(
+            f"keep rule: {'all five hold' if rule['kept'] else 'fails: ' + ', '.join(failing)}; "
+            f"CS change {rule['cs_change']['mean']:+.4f} "
+            f"(95% interval {rule['cs_change']['low']:+.4f} to {rule['cs_change']['high']:+.4f})"
+        )
+    print(
+        f"spent this run ${llm.spent + judge_spent:.4f}; this stage in all "
+        f"${spent_before + llm.spent + judge_spent:.4f} of ${cap:.2f}"
+    )
+    return 0
+
+
 # --- the score file --------------------------------------------------------------------------
 
 
@@ -1583,6 +2134,19 @@ def build_parser() -> argparse.ArgumentParser:
         "row 1). The large model's vectors must have been stored first (python -m eval.reembed)",
     )
     parser.add_argument(
+        "--steps",
+        nargs="+",
+        choices=list(NEW_STEPS),
+        default=None,
+        help="graph: switch new steps on (only citation, row 10, is built)",
+    )
+    parser.add_argument(
+        "--stage",
+        choices=list(ROW10_STAGES),
+        default=None,
+        help="row 10: the pilot (golden questions, cap $0.35) or the full run (cap $1.50)",
+    )
+    parser.add_argument(
         "--compare-to",
         type=Path,
         default=ROW1_RUN_FILE,
@@ -1630,6 +2194,24 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.retrieval_only and (args.judge or args.judge_dry_run or args.dry_run):
         parser.error("--retrieval-only uses no answer model and no judge; drop the other flags")
+    if args.pipeline == "graph" and args.steps:
+        if args.steps != ["citation"]:
+            parser.error("only the citation step is built (row 10): use --steps citation")
+        if args.stage is None:
+            parser.error("row 10 runs in stages: add --stage pilot or --stage full")
+        if args.judge or args.judge_dry_run or args.limit is not None or args.dataset != "all":
+            parser.error("row 10 judges with v2/f2 itself and picks its questions by --stage")
+        return run_cited(
+            args.stage,
+            k=args.k,
+            out_dir=args.out_dir,
+            yes=args.yes,
+            dry_run=args.dry_run,
+            compare_to=args.compare_to,
+            rejudged_file=args.rejudged,
+        )
+    if args.stage is not None:
+        parser.error("--stage is for row 10: add --pipeline graph --steps citation")
     if args.pipeline == "graph":
         if args.judge or args.judge_dry_run:
             parser.error(

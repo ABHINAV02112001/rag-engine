@@ -17,15 +17,25 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.types import Answer
-from src.generation.answer import ABSTAIN_REPLY, build_prompt, is_abstention
-from src.generation.llm import LLM
+from src.generation.answer import (
+    ABSTAIN_REPLY,
+    ANSWER_SCHEMA,
+    ANSWER_SCHEMA_NAME,
+    build_prompt,
+    build_prompt_v2,
+    cite,
+    is_abstention,
+    parse_cited_reply,
+)
+from src.generation.llm import LLM, LLMResult
 from src.generation.naive import TOP_K, Reply, Usage
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import Embedder
 from src.retrieval.vector import SearchHit, as_retrieved, search
 
-# The steps later rows may add. None is built yet, so none can be switched on.
+# The steps later rows may add. Only "citation" (row 10) is built; the others cannot be switched on.
 NEW_STEPS = ("route", "rewrite", "citation", "verify", "retry")
+BUILT_STEPS = frozenset({"citation"})
 
 # The answer-cache label of the graph with every new step off. It is the naive pipeline's label on
 # purpose: the claim under test is that this graph IS row 1's pipeline, so it must find row 1's
@@ -60,6 +70,7 @@ class GraphState(TypedDict, total=False):
     question: str
     vector: list[float]
     hits: list[SearchHit]
+    reply: LLMResult
     answer: Answer
 
 
@@ -80,10 +91,12 @@ class GraphPipeline:
         if not workspace_id:
             raise ValueError("workspace_id is required")
         self.settings = settings or GraphSettings()
-        if self.settings.steps:
-            raise NotImplementedError(
-                f"steps {sorted(self.settings.steps)} are not built yet; row 1's graph has none"
-            )
+        unbuilt = self.settings.steps - BUILT_STEPS
+        if unbuilt:
+            raise NotImplementedError(f"steps {sorted(unbuilt)} are not built yet")
+        self.cites = "citation" in self.settings.steps
+        if self.cites and not callable(getattr(llm, "generate_json", None)):
+            raise ValueError("the citation step needs a model that can answer in a JSON schema")
         self._session_factory = session_factory
         self._workspace_id = workspace_id
         self._embedder = embedder
@@ -112,9 +125,16 @@ class GraphPipeline:
 
     def _generate(self, state: GraphState) -> dict[str, Any]:
         system, user = self._prompt(state["question"], state["hits"])
-        result = self._llm.generate(system, user)
+        if self.cites:
+            result = self._llm.generate_json(  # type: ignore[attr-defined]  # checked in __init__
+                system, user, ANSWER_SCHEMA, ANSWER_SCHEMA_NAME
+            )
+        else:
+            result = self._llm.generate(system, user)
         self.usage.llm_input_tokens += result.input_tokens
         self.usage.llm_output_tokens += result.output_tokens
+        if self.cites:
+            return {"reply": result}  # read by the cite step
         answer = Answer(
             text=result.text,
             abstained=is_abstention(result.text),
@@ -122,13 +142,33 @@ class GraphPipeline:
         )
         return {"answer": answer}
 
+    def _cite(self, state: GraphState) -> dict[str, Any]:
+        """Read the v2 reply: the answer, and each claim mapped to the passage it cites.
+
+        A reply that does not fit the schema is kept as a parse failure: its raw text is the
+        answer text, it is not an abstention, and it has no citations.
+        """
+        reply = parse_cited_reply(state["reply"].text)
+        chunks = as_retrieved(state["hits"])
+        if reply.claims is None:
+            return {"answer": Answer(text=reply.answer, chunks=chunks, parse_failed=True)}
+        abstained = is_abstention(reply.answer)
+        citations = [] if abstained else cite(reply.claims, state["hits"])
+        return {
+            "answer": Answer(
+                text=reply.answer, abstained=abstained, chunks=chunks, citations=citations
+            )
+        }
+
     def _abstain(self, state: GraphState) -> dict[str, Any]:
         # Nothing stored for this workspace: do not ask the model to guess.
         return {"answer": Answer(text=ABSTAIN_REPLY, abstained=True, chunks=[])}
 
-    @staticmethod
-    def _prompt(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
-        """The (system, user) messages the generate step sends: row 1's, unchanged."""
+    def _prompt(self, question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
+        """The (system, user) messages the generate step sends: row 1's, or prompt v2 when the
+        citation step is on (v1's user message with the v2 system prompt)."""
+        if self.cites:
+            return build_prompt_v2(question, hits)
         return build_prompt(question, hits)
 
     @staticmethod
@@ -145,7 +185,12 @@ class GraphPipeline:
             graph.add_node("generate", self._generate)
             graph.add_node("abstain", self._abstain)
             graph.add_conditional_edges("retrieve", self._after_retrieve, ["generate", "abstain"])
-            graph.add_edge("generate", END)
+            if self.cites:
+                graph.add_node("cite", self._cite)
+                graph.add_edge("generate", "cite")
+                graph.add_edge("cite", END)
+            else:
+                graph.add_edge("generate", END)
             graph.add_edge("abstain", END)
         else:
             graph.add_edge("retrieve", END)

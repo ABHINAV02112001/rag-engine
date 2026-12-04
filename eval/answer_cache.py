@@ -13,7 +13,7 @@ import hashlib
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.interfaces import Pipeline
 from src.common.models import Chunk
-from src.common.types import Answer, RetrievedChunk
+from src.common.types import Answer, Citation, RetrievedChunk
 
 
 class BudgetExceeded(Exception):
@@ -61,6 +61,9 @@ class CachedAnswer:
     chunks: list[dict[str, Any]]  # document, pages, rank, chunk_id (no text)
     cost_usd: float | None  # what the answer cost when it was first made
     latency_seconds: float  # how long it took when it was first made
+    # Cited answers only (row 10 onward). Rows written before then have neither field.
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    parse_failed: bool = False
 
 
 class AnswerCache:
@@ -79,6 +82,8 @@ class AnswerCache:
                         chunks=row["chunks"],
                         cost_usd=row["cost_usd"],
                         latency_seconds=row["latency_seconds"],
+                        citations=row.get("citations", []),
+                        parse_failed=row.get("parse_failed", False),
                     )
                 except (ValueError, KeyError):
                     continue  # a half-written last line (for example after a crash) is ignored
@@ -97,6 +102,9 @@ class AnswerCache:
             "cost_usd": answer.cost_usd,
             "latency_seconds": answer.latency_seconds,
         }
+        if answer.citations or answer.parse_failed:  # rows without them keep their old form
+            row["citations"] = answer.citations
+            row["parse_failed"] = answer.parse_failed
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -189,6 +197,8 @@ class CachedPipeline:
                     ],
                     cost_usd=spent if self._cost_known else None,
                     latency_seconds=round(elapsed, 4),
+                    citations=[c.model_dump() for c in answer.citations],
+                    parse_failed=answer.parse_failed,
                 ),
             )
         return answer
@@ -218,7 +228,13 @@ class CachedPipeline:
             )
             for c in cached.chunks
         ]
-        return Answer(text=cached.text, abstained=cached.abstained, chunks=chunks)
+        return Answer(
+            text=cached.text,
+            abstained=cached.abstained,
+            chunks=chunks,
+            citations=[Citation(**c) for c in cached.citations],
+            parse_failed=cached.parse_failed,
+        )
 
     def _passage_texts(self, ids: Sequence[int]) -> dict[int, str]:
         with self._session_factory() as session:

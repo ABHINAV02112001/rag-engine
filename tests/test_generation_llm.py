@@ -26,11 +26,17 @@ class FakeChat:
     def __init__(self, **kwargs) -> None:
         FakeChat.created.append(kwargs)
 
+    bound: list[dict] = []
+
     def invoke(self, messages):
         FakeChat.sent.append(messages)
         if FakeChat.error is not None:
             raise FakeChat.error
         return FakeChat.reply
+
+    def bind(self, **kwargs):
+        FakeChat.bound.append(kwargs)
+        return self
 
 
 def reply(content, usage=None):
@@ -39,7 +45,7 @@ def reply(content, usage=None):
 
 @pytest.fixture
 def fake_chat(monkeypatch: pytest.MonkeyPatch):
-    FakeChat.created, FakeChat.sent = [], []
+    FakeChat.created, FakeChat.sent, FakeChat.bound = [], [], []
     FakeChat.reply, FakeChat.error = reply("ok"), None
     monkeypatch.setattr(llm_module, "ChatOpenAI", FakeChat)
     return FakeChat
@@ -116,3 +122,47 @@ def test_a_failed_call_shows_only_the_error_type_and_status(fake_chat) -> None:
 def test_the_key_does_not_appear_in_the_object_text(fake_chat) -> None:
     llm = OpenAILLM(SecretStr(KEY))
     assert KEY not in repr(llm) and KEY not in str(vars(llm).get("model"))
+
+
+# --- structured output (row 10) -------------------------------------------------------------
+
+
+def test_generate_json_asks_for_the_schema_in_strict_mode(fake_chat) -> None:
+    schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    fake_chat.reply = reply(
+        '{"answer": "x", "claims": []}', {"input_tokens": 40, "output_tokens": 9}
+    )
+    llm = OpenAILLM(SecretStr(KEY))
+    result = llm.generate_json("system text", "user text", schema, "cited_answer")
+    assert fake_chat.bound == [
+        {
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "cited_answer", "strict": True, "schema": schema},
+            }
+        }
+    ]
+    assert fake_chat.sent[-1] == [("system", "system text"), ("user", "user text")]
+    assert result == LLMResult(
+        text='{"answer": "x", "claims": []}', input_tokens=40, output_tokens=9
+    )
+    assert fake_chat.created[-1]["max_tokens"] == MAX_ANSWER_TOKENS  # the 600-token limit stays
+
+
+def test_generate_json_hides_the_error_message_too(fake_chat) -> None:
+    fake_chat.error = RuntimeError(f"server said: {KEY} and the prompt text")
+    with pytest.raises(LLMError) as caught:
+        OpenAILLM(SecretStr(KEY)).generate_json("s", "u", {}, "cited_answer")
+    assert KEY not in str(caught.value) and "prompt text" not in str(caught.value)
+
+
+def test_plain_generate_sends_no_response_format(fake_chat) -> None:
+    OpenAILLM(SecretStr(KEY)).generate("s", "u")
+    assert fake_chat.bound == []
+
+
+def test_retries_are_three_by_default_and_can_be_turned_off(fake_chat) -> None:
+    OpenAILLM(SecretStr(KEY))
+    assert fake_chat.created[-1]["max_retries"] == 3  # row 1 and the naive pipeline: unchanged
+    OpenAILLM(SecretStr(KEY), max_retries=0)
+    assert fake_chat.created[-1]["max_retries"] == 0  # row 10 onward: never sent twice

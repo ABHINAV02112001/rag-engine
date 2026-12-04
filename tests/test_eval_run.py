@@ -21,6 +21,7 @@ from eval.answer_cache import (
 )
 from eval.datasets import EvalQuestion, load_datasets
 from eval.judge import (
+    JudgeError,
     JudgeUsage,
     LLMJudge,
     cache_key,
@@ -36,7 +37,7 @@ from src.agent.graph import NEW_STEPS, GraphPipeline, GraphSettings
 from src.common.config import Settings
 from src.common.models import Chunk
 from src.common.types import Answer, RetrievedChunk
-from src.generation.llm import LLMResult
+from src.generation.llm import LLMError, LLMResult
 from src.ingestion.cache import text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, META_EMBEDDING_MODEL, EmbeddingResult
@@ -1669,3 +1670,367 @@ def test_the_summary_of_a_graph_check_prints(tmp_path, capsys):
     assert "judge: 0 new paid calls, 476 answered from the cache" in out
     assert "answers: 197 reused from the cache, 0 generated now; spent this run: $0.0000" in out
     assert "judge spent this run: $0.0000" in out
+
+
+# --- row 10: answers with citations -------------------------------------------------------------
+
+ROW10_QUESTIONS = [
+    EvalQuestion(
+        id="g-1",
+        dataset="golden",
+        document="docX",
+        question="Golden question one?",
+        expected_answer="42",
+        pages=[1],
+        type="single_fact",
+    ),
+    EvalQuestion(
+        id="g-2",
+        dataset="golden",
+        document="docX",
+        question="Golden question BROKEN?",
+        expected_answer="7",
+        pages=[2],
+        type="single_fact",
+    ),
+    EvalQuestion(
+        id="g-u",
+        dataset="golden",
+        document="docX",
+        question="Golden question IDK?",
+        expected_answer=None,
+        pages=[],
+        type="unanswerable",
+    ),
+    EvalQuestion(
+        id="f-1",
+        dataset="financebench",
+        document="docX",
+        question="Finance question one?",
+        expected_answer="1",
+        pages=[1],
+        type="single_fact",
+    ),
+]
+
+
+class FakeCitedAnswerLLM:
+    """The answer model for row 10 tests: replies in prompt v2's JSON. No network."""
+
+    instances = 0
+    calls = 0
+    users: list[str] = []
+    retries: list[int] = []
+    fail_on: str | None = None  # a word in the question that makes the call fail
+
+    def __init__(self, key, model, effort, max_retries=3) -> None:
+        FakeCitedAnswerLLM.instances += 1
+        FakeCitedAnswerLLM.retries.append(max_retries)
+        self.model = model
+
+    def generate(self, system, user) -> LLMResult:
+        raise AssertionError("row 10 must answer through generate_json")
+
+    def generate_json(self, system, user, schema, name) -> LLMResult:
+        FakeCitedAnswerLLM.calls += 1
+        FakeCitedAnswerLLM.users.append(user)
+        if FakeCitedAnswerLLM.fail_on and FakeCitedAnswerLLM.fail_on in user:
+            raise LLMError("model call failed: RateLimitError (status 429)")
+        if "BROKEN" in user:
+            text = '{"answer": "It is 4'  # cut off: a parse failure
+        elif "IDK" in user:
+            text = json.dumps({"answer": "I don't know.", "claims": []})
+        else:
+            text = json.dumps(
+                {
+                    "answer": "It is 42.",
+                    "claims": [{"claim": "It is 42.", "source": 1, "page": 1}],
+                }
+            )
+        return LLMResult(text=text, input_tokens=4000, output_tokens=60)
+
+
+JUDGE_SEEN: list[str] = []
+JUDGE_RETRIES: list[int] = []
+JUDGE_FAILS: list[bool] = [False]
+
+
+def fake_judge_invoke(model, effort, key, usage, max_retries=2):
+    JUDGE_RETRIES.append(max_retries)
+
+    def invoke(system, user):
+        if JUDGE_FAILS[0]:
+            raise JudgeError("model call failed: APITimeoutError")
+        JUDGE_SEEN.append(user)
+        usage.input_tokens += 1000
+        usage.output_tokens += 50
+        return JudgeVerdict(correct=True, reason="fake")
+
+    return invoke
+
+
+@pytest.fixture
+def row10(naive, engine, monkeypatch):
+    """The command wired to the test database, stored question vectors and fake models."""
+    FakeCitedAnswerLLM.instances = FakeCitedAnswerLLM.calls = 0
+    FakeCitedAnswerLLM.users, FakeCitedAnswerLLM.retries = [], []
+    FakeCitedAnswerLLM.fail_on = None
+    JUDGE_SEEN.clear()
+    JUDGE_RETRIES.clear()
+    JUDGE_FAILS[0] = False
+    monkeypatch.setattr(run_module, "OpenAILLM", FakeCitedAnswerLLM)
+    monkeypatch.setattr(run_module, "make_openai_invoke", fake_judge_invoke)
+    monkeypatch.setattr(
+        run_module,
+        "load_datasets",
+        lambda names: [q for q in ROW10_QUESTIONS if q.dataset in names],
+    )
+    with engine.begin() as connection:
+        connection.execute(sql("TRUNCATE embedding_cache"))
+    cache = run_module.EmbeddingCache(sessionmaker(engine, expire_on_commit=False))
+    for q in ROW10_QUESTIONS:
+        workspace = run_module.WORKSPACES[q.dataset]
+        cache.store(workspace, EMBEDDING_MODEL, [(text_sha256(q.question), unit(0), 4)])
+    return naive
+
+
+def row10_args(tmp_path, stage, *extra):
+    return [
+        "--pipeline",
+        "graph",
+        "--steps",
+        "citation",
+        "--stage",
+        stage,
+        "--out-dir",
+        str(tmp_path),
+        *extra,
+    ]
+
+
+def row10_baseline_files(tmp_path):
+    """Row 1's score file and its v2/f2 verdicts, made up for the test questions."""
+    row1 = {
+        "results": [{"id": q.id, "is_unanswerable": q.is_unanswerable} for q in ROW10_QUESTIONS]
+    }
+    rejudged = {"verdicts": {"g-1": {"correct": True, "supported": True}}}
+    (tmp_path / "row1.json").write_text(json.dumps(row1), encoding="utf-8")
+    (tmp_path / "rejudged.json").write_text(json.dumps(rejudged), encoding="utf-8")
+    return [
+        "--compare-to",
+        str(tmp_path / "row1.json"),
+        "--rejudged",
+        str(tmp_path / "rejudged.json"),
+    ]
+
+
+def row10_report(tmp_path, stage):
+    newest = sorted(tmp_path.glob(f"*_graph-citation-{stage}.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def test_row10_dry_run_counts_and_sends_nothing(row10, tmp_path, capsys):
+    out_dir = tmp_path / "out"
+    assert main(row10_args(out_dir, "pilot", "--dry-run")) == 0
+    out = capsys.readouterr().out
+    assert "golden: 3 questions, 0 answers in the cache, 3 to pay" in out
+    assert "cap $0.35" in out and "nothing was sent" in out
+    assert FakeCitedAnswerLLM.instances == 0 and JUDGE_SEEN == []
+    assert not out_dir.exists()  # nothing written, not even the spend file
+    for q in ROW10_QUESTIONS:
+        assert q.question not in out
+
+
+def test_row10_without_yes_only_shows_the_plan(row10, tmp_path, capsys):
+    assert main(row10_args(tmp_path / "out", "pilot")) == 2
+    assert "add --yes" in capsys.readouterr().out
+    assert FakeCitedAnswerLLM.instances == 0 and JUDGE_SEEN == []
+
+
+def test_row10_pilot_then_full_run(row10, tmp_path, capsys):
+    out_dir = tmp_path / "out"
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 0
+    pilot = row10_report(out_dir, "pilot")
+    results = {r["id"]: r for r in pilot["results"]}
+    assert set(results) == {"g-1", "g-2", "g-u"}  # the parse failure is kept, never left out
+    assert results["g-2"]["parse_failed"] and results["g-2"]["correct"] is False
+    assert results["g-2"]["faithful"] is False  # counted in U
+    assert results["g-u"]["abstained"] and results["g-1"]["citations"][0]["valid"]
+    assert FakeCitedAnswerLLM.calls == 3
+    # Only the real answer went to the judge: correctness and faithfulness, v2 and f2.
+    assert len(JUDGE_SEEN) == 2
+    assert not any("I don't know" in u or '"answer"' in u for u in JUDGE_SEEN)
+    scores = pilot["diagnostics"]["row10"]["scores"]
+    assert (scores["parse_failures"], scores["u"], scores["cs"]) == (1, 1, 1)
+    assert "rule" not in pilot["diagnostics"]["row10"]  # the rule is decided on the full run
+    assert pilot["run"]["judge"]["prompt_version"] == "v2"
+
+    assert main(row10_args(out_dir, "full", "--yes", *row10_baseline_files(tmp_path))) == 0
+    full = row10_report(out_dir, "full")
+    assert FakeCitedAnswerLLM.calls == 4  # the pilot's 3 answers came from the cache
+    assert len(JUDGE_SEEN) == 4  # and their verdicts too: only f-1 was judged
+    details = full["run"]["pipeline_details"]
+    assert (details["cache_hits"], details["cache_misses"]) == (3, 1)
+    rule = full["diagnostics"]["row10"]["rule"]
+    assert set(rule["checks"]) == {
+        "cs",
+        "golden_correct",
+        "unanswerable_refused",
+        "parse_failures",
+        "valid_citations",
+    }
+
+    ledger = json.loads((out_dir / "row10_spend.json").read_text(encoding="utf-8"))
+    pilot_entry, full_entry = ledger["entries"]
+    assert pilot_entry["stage"] == "pilot" and full_entry["stage"] == "full"
+    assert pilot_entry["answer_calls"] == 3 and full_entry["answer_calls"] == 1
+    assert pilot_entry["cost_usd"] == pytest.approx(3 * 0.0043 + 2 * 0.000125)
+    assert full_entry["judge_calls"] == 2 and full_entry["judge_cache_hits"] == 2
+    out = capsys.readouterr().out
+    for q in ROW10_QUESTIONS:
+        assert q.question not in out
+
+
+def test_row10_stops_before_a_call_that_could_pass_the_cap(row10, tmp_path, capsys, monkeypatch):
+    # The test tokenizer counts words, so a worst case is about $0.0031 while each fake answer
+    # bills $0.0043: a cap of $0.006 leaves room for exactly one answer.
+    monkeypatch.setitem(run_module.ROW10_CAPS_USD, "pilot", 0.006)
+    out_dir = tmp_path / "out"
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 2
+    assert "stopped" in capsys.readouterr().out
+    assert FakeCitedAnswerLLM.calls == 1 and JUDGE_SEEN == []
+    assert list(out_dir.glob("*_graph-citation-pilot.json")) == []  # no score file
+    (entry,) = json.loads((out_dir / "row10_spend.json").read_text(encoding="utf-8"))["entries"]
+    assert entry["answer_calls"] == 1 and entry["cost_usd"] == pytest.approx(0.0043)
+    # A rerun counts what was already spent: it stops before paying again.
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 2
+    assert FakeCitedAnswerLLM.calls == 1
+
+
+def test_the_capped_answer_model_refuses_before_sending():
+    class Inner:
+        model = "gpt-6.1-terra"
+        sent = 0
+
+        def generate_json(self, system, user, schema, name):
+            Inner.sent += 1
+            return LLMResult(text="{}", input_tokens=10, output_tokens=10)
+
+    llm = run_module.CappedAnswerLLM(Inner(), WordEncoder(), cap_usd=0.00305, spent_before=0.0)
+    # Worst case: 2 words in x $1/M + 600 out x $5/M = $0.003002. The first call fits; it bills
+    # $0.00006, and $0.00006 + $0.003002 would pass $0.00305, so the second is refused.
+    llm.generate_json("s", "u", {}, "n")
+    assert Inner.sent == 1
+    with pytest.raises(BudgetExceeded):
+        llm.generate_json("s", "u", {}, "n")  # spent + worst case would pass the cap
+    assert Inner.sent == 1
+
+
+def test_judge_cited_never_sends_idk_or_a_parse_failure():
+    class Judge:
+        sent: list[str] = []
+
+        def grade(self, question, reference, answer):
+            Judge.sent.append(answer)
+            return JudgeVerdict(correct=True, reason="r")
+
+        def check_faithfulness(self, question, passages, answer):
+            Judge.sent.append(answer)
+            return JudgeVerdict(correct=True, reason="r")
+
+    chunk = RetrievedChunk(document="docX", pages=[1], rank=1, chunk_id=1, text="passage")
+    questions = {q.id: q for q in ROW10_QUESTIONS}
+    results = [
+        graph_result("g-1", answer_text="It is 42.", retrieved=[chunk]),
+        graph_result("g-2", answer_text='{"answer": "It', parse_failed=True, retrieved=[chunk]),
+        graph_result("g-u", answer_text="I don't know.", abstained=True, retrieved=[chunk]),
+    ]
+    run_module.judge_cited(results, questions, Judge())
+    assert Judge.sent == ["It is 42.", "It is 42."]
+    failed = results[1]
+    assert (failed.judged, failed.correct, failed.faithful) == (False, False, False)
+
+
+def test_the_citation_key_carries_prompt_v2_and_the_schema():
+    settings = Settings(_env_file=None)
+    parts = run_module.graph_key_parts(
+        settings, "eval-golden", GraphSettings(steps=frozenset({"citation"}))
+    )
+    naive = run_module.naive_key_parts(settings, "eval-golden", 5)
+    assert parts["pipeline"] == "graph+citation" and parts["steps"] == ["citation"]
+    assert parts["prompt_version"] == "v2" != naive["prompt_version"]
+    assert parts["system_prompt_sha256"] != naive["system_prompt_sha256"]
+    assert parts["answer_schema_sha256"] == run_module.answer_schema_sha256()
+    assert answer_cache_key(parts, "fp", "q?") != answer_cache_key(naive, "fp", "q?")
+
+
+def test_row10_baseline_counts_correct_and_supported(tmp_path):
+    row10_baseline_files(tmp_path)
+    baseline = run_module.row10_baseline_cs(tmp_path / "row1.json", tmp_path / "rejudged.json")
+    assert baseline == {"g-1": True, "g-2": False, "f-1": False}  # unanswerable left out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--pipeline", "graph", "--steps", "verify", "--stage", "pilot"],
+        ["--pipeline", "graph", "--steps", "citation"],
+        ["--pipeline", "naive", "--stage", "pilot"],
+        ["--pipeline", "graph", "--steps", "citation", "--stage", "pilot", "--judge"],
+        ["--pipeline", "graph", "--steps", "citation", "--stage", "pilot", "--limit", "2"],
+    ],
+)
+def test_row10_refuses_flags_that_do_not_fit(args):
+    with pytest.raises(SystemExit):
+        main(args)
+
+
+def test_row10_sends_every_call_once_with_no_client_retries(row10, tmp_path):
+    assert main(row10_args(tmp_path / "out", "pilot", "--yes")) == 0
+    assert FakeCitedAnswerLLM.retries == [0] and JUDGE_RETRIES == [0]
+
+
+def test_an_answer_api_error_stops_row10_and_is_not_cached_or_a_parse_failure(
+    row10, tmp_path, capsys
+):
+    """An HTTP error, a rejected schema, a timeout or a rate limit all reach the run as LLMError."""
+    FakeCitedAnswerLLM.fail_on = "BROKEN"  # the second golden question's call fails
+    out_dir = tmp_path / "out"
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 2
+    out = capsys.readouterr().out
+    assert "stopped: answer model error: model call failed: RateLimitError (status 429)" in out
+    assert FakeCitedAnswerLLM.calls == 2  # the failed call was sent once, never again
+    assert JUDGE_SEEN == []  # the run stopped before the judge
+    assert list(out_dir.glob("*_graph-citation-pilot.json")) == []  # no score file
+    rows = (out_dir / "answer_cache.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1  # only the answer before the error is saved
+    assert not any(json.loads(r).get("parse_failed") for r in rows)
+    (entry,) = json.loads((out_dir / "row10_spend.json").read_text(encoding="utf-8"))["entries"]
+    assert entry["answer_calls"] == 1  # the failed call billed nothing
+
+
+def test_a_judge_api_error_stops_row10(row10, tmp_path, capsys):
+    JUDGE_FAILS[0] = True
+    out_dir = tmp_path / "out"
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 2
+    assert "stopped: judge error: model call failed: APITimeoutError" in capsys.readouterr().out
+    assert list(out_dir.glob("*_graph-citation-pilot.json")) == []
+    assert JUDGE_RETRIES == [0]
+
+
+def test_evaluate_can_stop_on_the_first_error():
+    questions = [graph_question("fb-1"), graph_question("fb-2")]
+
+    class Failing:
+        name = "failing"
+        calls = 0
+
+        def answer(self, question):
+            Failing.calls += 1
+            raise LLMError("model call failed: APIConnectionError")
+
+    with pytest.raises(LLMError):
+        evaluate(Failing(), questions, 5, None, stop_on_error=True)
+    assert Failing.calls == 1
+    recorded = evaluate(Failing(), questions, 5, None)  # the default records and goes on
+    assert [r.error for r in recorded] == ["LLMError", "LLMError"]

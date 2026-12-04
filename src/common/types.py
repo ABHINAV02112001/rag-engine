@@ -43,6 +43,19 @@ class RetrievedChunk(BaseModel):
     section: list[str] = Field(default_factory=list, exclude=True, repr=False)
 
 
+class Citation(BaseModel):
+    """One claim of a cited answer (row 10 onward) and the passage it cites."""
+
+    claim: str
+    source: int  # the source number the model gave: 1 to 5 for the passages shown
+    page: int  # the page the model gave
+    chunk_id: int | None = None  # the cited passage's chunk id; None if the source is not shown
+    valid: bool = False  # the source number is one of the passages shown
+    page_matches: bool = False  # the page is one of the cited passage's pages (reported only)
+    numbers: int = 0  # numbers in the claim (reported only)
+    numbers_found: int = 0  # of those, how many appear in the cited passage's text
+
+
 class Answer(BaseModel):
     """What a pipeline returns for one question."""
 
@@ -51,3 +64,7 @@ class Answer(BaseModel):
     abstained: bool = False
     # Retrieved chunks, best first.
     chunks: list[RetrievedChunk] = Field(default_factory=list)
+    # Cited answers only (row 10 onward): the claims and what they cite, and whether the reply
+    # could not be read (a parse failure counts as wrong and is never left out).
+    citations: list[Citation] = Field(default_factory=list)
+    parse_failed: bool = False

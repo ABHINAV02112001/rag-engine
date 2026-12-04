@@ -192,8 +192,11 @@ def make_openai_invoke(
     reasoning_effort: str | None,
     api_key: SecretStr,
     usage: JudgeUsage | None = None,
+    max_retries: int = 2,
 ) -> Invoke:
     """Build the function that really calls OpenAI. Tests never call this.
+
+    ``max_retries`` is how often the client itself retries a failed call; row 10 onward uses 0.
 
     If ``usage`` is given, the tokens each call is billed for are added to it, even when the
     call then fails to give a usable verdict (the money was spent either way).
@@ -202,7 +205,7 @@ def make_openai_invoke(
         model=model,
         api_key=api_key,
         reasoning_effort=reasoning_effort or None,
-        max_retries=2,
+        max_retries=max_retries,
         request_timeout=60,
     ).with_structured_output(JudgeVerdict)
 

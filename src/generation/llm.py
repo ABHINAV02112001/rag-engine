@@ -40,6 +40,14 @@ class LLM(Protocol):
     def generate(self, system: str, user: str) -> LLMResult: ...
 
 
+class StructuredLLM(LLM, Protocol):
+    """A model that can also answer in a given JSON schema (row 10 onward)."""
+
+    def generate_json(
+        self, system: str, user: str, schema: dict[str, Any], name: str
+    ) -> LLMResult: ...
+
+
 def llm_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
     """Estimated dollars for one call, or None if the model's price is not known."""
     prices = PRICES_PER_MILLION.get(model)
@@ -69,20 +77,39 @@ class OpenAILLM:
         api_key: SecretStr,
         model: str = "gpt-6.1-terra",
         reasoning_effort: str | None = "none",
+        max_retries: int = 3,
     ) -> None:
+        """``max_retries`` is how often the client itself retries a failed call. Row 10 onward
+        uses 0: a failed call then stops the run instead of being sent again."""
         self.model = model
         self._client = ChatOpenAI(
             model=model,
             api_key=api_key,
             reasoning_effort=reasoning_effort or None,
             max_tokens=MAX_ANSWER_TOKENS,
-            max_retries=3,
+            max_retries=max_retries,
             request_timeout=120,
         )
 
     def generate(self, system: str, user: str) -> LLMResult:
+        return self._call(self._client, system, user)
+
+    def generate_json(self, system: str, user: str, schema: dict[str, Any], name: str) -> LLMResult:
+        """Like ``generate``, but the reply must follow ``schema`` (OpenAI structured output,
+        strict mode). The reply's text is returned as it is; reading it is the caller's job, so
+        a reply that does not fit is never lost."""
+        bound = self._client.bind(
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": name, "strict": True, "schema": schema},
+            }
+        )
+        return self._call(bound, system, user)
+
+    @staticmethod
+    def _call(client: Any, system: str, user: str) -> LLMResult:
         try:
-            message = self._client.invoke([("system", system), ("user", user)])
+            message = client.invoke([("system", system), ("user", user)])
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             suffix = f" (status {status})" if status else ""
