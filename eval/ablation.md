@@ -7,7 +7,9 @@ below), and row 5 was scored on retrieval only, with no answer model and no judg
 questions (see "Result of row 5"). Row 6 was dropped on speed and memory from a timing run on 10
 questions, and its recall was not measured (see "Result of row 6"). Row 7 was scored on
 retrieval only, on all 197 questions, and dropped (see "Result of row 7"). Row 8 was scored the
-same way and dropped (see "Result of row 8").
+same way and dropped (see "Result of row 8"). Row 10 is judged with the revised judge
+(`v2`/`f2`), so its Correct and Faithfulness compare with row 1 judged again, not with the row 1
+line (see "Result of row 10").
 
 ## Summary
 
@@ -21,6 +23,7 @@ same way and dropped (see "Result of row 8").
 | 6. Reranker | BGE base cross-encoder reorders the top 30 vector candidates, top 5 kept. **Dropped on speed and memory**, from a timing run on 10 questions: median added latency 33.7 s against the 1.0 s limit, peak memory 2,355 MB against the 2,000 MB limit. **Recall and MRR were not measured** (see "Result of row 6") | not measured | not measured | n/a | n/a | n/a | n/a | +33.7 s (median, reranking step only) | $0 |
 | 7. Embedding model | `text-embedding-3-large` shortened to 1536 numbers instead of `text-embedding-3-small`, same chunks. **Dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions; recall@5 rose by 0.019 (95% interval -0.040 to +0.077) and two golden questions were lost, so all three conditions of the keep rule fail (rule and result in "Result of row 7") | 0.521 | 0.369 | n/a | n/a | n/a | n/a | 0.084 s (mean search only; baseline 0.143 s) | $0.0000043 to embed a question; $1.48 once for the chunks |
 | 8. Fixed label on each chunk | A line built from the document's name (company, kind of filing, period) is put in front of each chunk before it is embedded; same model, same stored text. **Dropped**: scored on retrieval only (no answer model, no judge) on all 197 questions; recall@5 rose by 0.008 (95% interval -0.045 to +0.064) and two golden questions were lost, so all three conditions of the keep rule fail (rule and result in "Result of row 8") | 0.511 | 0.357 | n/a | n/a | n/a | n/a | 0.090 s (mean search only; baseline 0.143 s) | $0 to embed a question; $0.23 once for the chunks |
+| 10. Answers with citations | The model answers in JSON and cites, for each claim, the number of the passage that supports it (prompt `v2`); the code records the chunk. **Kept**, on a thin margin: CS 79 of 189 against a line of 78 (see "Result of row 10"). Judged with the revised judge (`v2`/`f2`): on that judge row 1 scores Correct 0.513 and Faithfulness 0.739 | 0.503 | 0.332 | 0.481 | 0.769 | 1.000 (8 of 8) | 0.381 | 2.79 s | $0.0046 |
 
 How to read the columns:
 
@@ -1605,6 +1608,85 @@ verdicts are taken from the caches, so it pays for the 150 FinanceBench question
 are counted separately and together make the row's cap of $1.85. Each cap covers answers and judge
 together, is kept in a spend file across reruns, and is checked before every paid call against
 that call's worst case (its input tokens plus 600 output tokens).
+
+### Result of row 10: answers with citations, kept
+
+Row 10 ran on 2026-12-04 from commit `e175910` (the code), with no uncommitted changes; its
+settings were committed before any call in `f7adab4`. A pilot on the 47 golden questions came
+first; the full run on all 197 then took the pilot's 47 answers and their verdicts from the caches
+and paid for the 150 FinanceBench questions. Score files (local, git-ignored):
+`eval/results/20261204T172057Z_golden_graph-citation-pilot.json` and
+`eval/results/20261204T173323Z_golden+financebench_graph-citation-full.json`; spend in
+`eval/results/row10_spend.json`. Judge: `gpt-6-luna`, prompts `v2` and `f2`, effort `none`. Row 1
+is compared as judged again with `v2` and `f2` (CS 81 of 189, U 31).
+
+**Kept by the code: all five rules hold.**
+
+| Rule | Row 10 | Line | Holds |
+| --- | --- | --- | --- |
+| 1. CS, and the paired change in CS | 79 of 189 (0.418); change -0.0106, 95% interval -0.0476 to +0.0265 | at least 78; lower end above -0.050 | yes |
+| 2. Golden "correct" | 37 of 39 | at least 36 | yes |
+| 3. Unanswerable refused | 8 of 8 | at least 7 | yes |
+| 4. Parse failures | 0 of 197 (none cut off, none broken, none empty) | at most 2 | yes |
+| 5. Valid citations | 197 of 197 (1.000); each of the 117 answers given cites at least one passage | at least 95% | yes |
+
+The margin on rule 1 is thin on both parts. The hand check registered for close decisions was not
+carried out (see "Row 10: hand check not carried out").
+
+**Answers against row 1.** U is 27 of 189 (0.143) against row 1's 31 (0.164); it is reported only.
+
+| | Golden, row 1 | Golden, row 10 | FinanceBench, row 1 | FinanceBench, row 10 |
+| --- | --- | --- | --- | --- |
+| Correct and supported | 37 | 37 | 44 | 42 |
+| Correct but unsupported | 0 | 0 | 16 | 12 |
+| Wrong but supported | 0 | 1 | 7 | 10 |
+| Wrong and unsupported | 1 | 0 | 14 | 15 |
+| "I don't know" | 1 | 1 | 69 | 71 |
+| **Answerable questions** | 39 | 39 | 150 | 150 |
+
+- "Correct" is 91 of 189 (0.481) against 97 (0.513). Faithfulness is 90 of the 117 answers judged
+  (0.769) against 88 of 119 (0.739).
+- "I don't know" on the 189 answerable questions: 72 against 70. Seven questions that row 1
+  answered are now "I don't know" (row 1's verdicts: 3 correct but unsupported, 4 wrong and
+  unsupported). Five that row 1 refused are now answered (1 correct but unsupported, 4 wrong and
+  unsupported).
+- The answer text is identical to row 1's on 96 of the 189 answerable questions (65 of them "I
+  don't know" in both rows) and on all 8 unanswerable ones. The 31 identical answers that are not
+  "I don't know" kept their verdicts. Of the 112 questions answered in both rows, "correct" changed
+  on 8 (6 from yes to no, 2 from no to yes) and "supported" on 14 (6 from yes to no, 8 from no to
+  yes).
+
+**Retrieval.** recall@5 0.503 and MRR 0.332 (row 1: 0.503 and 0.331). The question vectors come
+from the embedding cache, as in the graph check, so the top 5 differ slightly from row 1's on the
+same three questions as there: `fb-00552`, `fb-01488` and `nist-02`.
+
+**Reported only, deciding nothing.**
+
+- Page check: pilot, 44 of 55 citations give a page that is one of the cited passage's pages; full
+  run, 185 of 197 (golden 44 of 55, FinanceBench 141 of 142). In 12 of the 197 citations (about
+  6%, 11 of them on golden questions) the page the model gave is not one of the passage's pages, so
+  the web app should show the cited passage's own pages rather than the page the model gave.
+- Number check: pilot, 80 of the 83 numbers in 39 claims are found in the cited passage; full run,
+  316 of 346 numbers in 152 claims (golden 80 of 83, FinanceBench 236 of 263).
+- Output tokens per answer: mean 59.6 (11,735 over 197 answers, from the spend file). The maximum
+  is not recorded per answer; from each answer's billed cost and an offline recount of its prompt
+  it is at most about 237 (the recount overcounts the total by 287 tokens, so this is an upper
+  bound). No answer reached the 600-token limit.
+- Mean latency per question was 2.79 s against row 1's 1.41 s (from the two score files); it is
+  reported only.
+
+**Calls and errors.** Before the pilot, the run was changed so that row 10 sends every answer and
+judge call once, with no client retries, and stops on the first API error; a failed call is not
+written to the answer cache and does not count as a parse failure (part of `e175910`). No API error
+happened in either run.
+
+**Spend** (from `row10_spend.json`):
+
+| Stage | Answers | Judge | Total | Cap |
+| --- | --- | --- | --- | --- |
+| Pilot | $0.2165 (47 calls) | $0.0118 (44 calls; 32 verdicts from the cache) | $0.2283 | $0.35 |
+| Full run | $0.6906 (150 calls) | $0.0346 (128 calls; 106 verdicts from the cache) | $0.7252 | $1.50 |
+| **Row 10** | | | **$0.9535** | **$1.85** |
 
 ### Row 10: hand check before the decision is final
 
