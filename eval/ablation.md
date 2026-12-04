@@ -2116,6 +2116,139 @@ all).** As in rows 10 and 11, each cap is kept in a spend file across reruns and
 every paid call against that call's worst case; every call is sent once, with no retries, and the
 first API error stops the run.
 
+### Row 12 control: ten passages, settings fixed before any call
+
+Everything below was committed before any paid call of this row. The free checks of row 12 part
+one found that plain vector search with the top 10 already raises recall from 0.503 (recall@5)
+to 0.627 (recall@10) over the 189 answerable questions. This control row measures what showing
+10 passages instead of 5 does to the answers, with nothing else changed. **The rewrite loop (row
+12 part two) is parked until this result is in.**
+
+**What changes.** Only the number of passages given to the answer model: the top 10 from vector
+search on the stored question vectors, instead of the top 5. The answer model is given them in
+rank order, labelled `[Source n: document, pages]` with n from 1 to 10. A citation is valid if its
+source number is one of the 10 passages shown (1 to 10).
+
+**What does not change.** The pipeline is row 10's: the graph with citations, prompt `v2` and its
+schema `cited_answer`, the same answer model and settings, the same judge (`gpt-6-luna`, prompts
+`v2` and `f2`, reasoning effort `none`). The faithfulness check gives the judge the same 10
+passages the answer model saw. No question is embedded again.
+
+**No prompt text changes.** Neither the `v1` system prompt nor the paragraph `v2` adds to it says
+"five" or "5": the `v1` system prompt speaks of "the context provided with the question", and the
+`v2` paragraph of "the number of the one source that supports it". The judge's `f2` system prompt
+speaks of "several numbered passages". So no prompt version `v3` is needed: the system prompt is
+`v2` byte for byte, and only the user message is longer (10 labelled passages instead of 5).
+
+**Baseline.** Row 10, the best kept row, paired by question id: CS 79 of 189, U 27, golden
+"correct" 37 of 39, 8 of 8 unanswerable questions refused, mean cost $0.004605 per question, mean
+latency 2.79 s.
+
+**The keep rule** (the same as row 12 gate B). The control is kept only if all of these hold:
+
+1. CS rises by at least 0.030, which is 6 questions (from 79 to at least 85), and the 95% interval
+   of the paired change in CS (10,000 resamples, seed 20261201) lies entirely above 0;
+2. golden "correct" is at least 36 of 39;
+3. at least 7 of the 8 unanswerable questions are refused;
+4. at most 2 of the 197 replies are parse failures;
+5. at least 95% of all citations are valid;
+6. mean cost per question at most $0.012 and mean latency at most 6.0 s, both for the answer only
+   (without the judge);
+7. golden and FinanceBench together, "correct" (without the support check) is at least 91 of 189,
+   row 10's own count.
+
+Line 7 is there because the support judge now sees 10 passages instead of 5: CS alone could rise
+from the extra text the judge is shown, without better answers.
+
+Reported only, deciding nothing: U, faithfulness, the number of "I don't know" answers, the change
+in the "correct" count against row 10 with its paired 95% interval (10,000 resamples, seed
+20261201), recall@10 against row 10's recall@5, and the number and share of answers that cite at
+least one passage ranked 6 to 10.
+
+**How the result is written.** The result states that support (faithfulness, U and CS) was judged
+against the 10 passages shown here, and against 5 in row 10.
+
+**Cache label and key.** A new answer-cache label, `graph+citation+k10`: the label names the number
+of passages whenever it is not 5, and the key holds that number as well. Row 10's label
+(`graph+citation`) and its saved answers stay as they are. A test fails if the label stays the same
+while the number of passages differs.
+
+**Cost.** Input tokens were counted with the repository's tokenizer (`cl100k_base`) on all 197
+prompts built from the stored vectors in a read-only transaction; nothing was sent. The top-5
+prompts of FinanceBench count 641,005 tokens, equal to row 10's own count, which checks the method.
+
+| | Questions | Input tokens, top 10 | (top 5) | Largest prompt |
+| --- | --- | --- | --- | --- |
+| Golden | 47 | 391,279 | 198,908 | 8,394 |
+| FinanceBench | 150 | 1,256,263 | 641,005 | 8,505 |
+| All | 197 | 1,647,542 | 839,913 | |
+
+Answers (input $1/M, output $5/M, 20 to 600 output tokens per answer):
+
+- golden pilot: 391,279 x $1/M = $0.3913, plus 47 x 20 to 47 x 600 output tokens (940 to 28,200)
+  x $5/M = $0.0047 to $0.1410: **$0.396 to $0.532**;
+- FinanceBench in the full run: 1,256,263 x $1/M = $1.2563, plus 3,000 to 90,000 output tokens x
+  $5/M = $0.0150 to $0.4500: **$1.271 to $1.706**.
+
+Judge (`gpt-6-luna`, input $0.10/M, output $0.50/M, 30 to 200 output tokens per call), counted as
+if every answer were judged (a faithfulness call for every question, a correctness call for every
+answerable one), with a stand-in answer of about 100 tokens:
+
+- golden: 401,746 (faithfulness) + 16,034 (correctness) = 417,780 input tokens x $0.10/M = $0.0418,
+  plus 86 calls x 30 to 200 output tokens x $0.50/M = $0.0013 to $0.0086: **$0.043 to $0.050**;
+- FinanceBench: 1,286,042 + 62,181 = 1,348,223 input tokens x $0.10/M = $0.1348, plus 300 calls x
+  30 to 200 output tokens x $0.50/M = $0.0045 to $0.0300: **$0.139 to $0.165**.
+
+| Stage | Answers | Judge | Stage total | Expected |
+| --- | --- | --- | --- | --- |
+| Golden pilot | $0.396 to $0.532 | $0.043 to $0.050 | $0.439 to $0.582 | about $0.44 |
+| Full run (FinanceBench; golden reused from the pilot) | $1.271 to $1.706 | $0.139 to $0.165 | $1.410 to $1.871 | about $1.38 |
+| Row | | | $1.849 to $2.453 | about $1.83 |
+
+The expected figures use row 10's mean output (about 70 tokens per answer, from its cost of
+$0.004605 per question) and judge only the answers that are not "I don't know" (about 60%, as in
+row 10). Expected mean cost per question: about $1.72 / 197 = $0.0087 for the answers, under the
+$0.012 limit. The worst case of each stage, and of the row ($2.45), fits inside the caps below
+($2.50 in all).
+
+**Caps: golden pilot $0.60, full run $1.90 ($2.50 in all).** The worst case of each stage fits
+inside its cap ($0.582 within $0.60, $1.871 within $1.90), and the worst case of the whole row
+($2.45) fits inside $2.50. The expected cost is still about $1.83: a cap is a safety stop, not an
+expected spend. As in rows 10 and 11, each cap is kept in a spend file across reruns and checked before every paid
+call against that call's worst case; every call is sent once, with no retries, and the first API
+error stops the run. A stop at a cap leaves the row unfinished, and what happens next is decided
+then.
+
+**What is reused.** No answer: every user message changes (10 passages instead of 5), and the new
+label keeps every row 10 answer out. No faithfulness verdict: its key holds the passages. A
+correctness verdict (`v2`) is reused only where an answer is byte-identical to one already judged
+for the same question; the estimate above assumes none. The golden answers and verdicts of the
+pilot are reused by the full run. The question vectors are all stored: $0 for embeddings.
+
+**Stop points.**
+
+1. These notes, committed before any call.
+2. The code and tests, with the breaks and a dry run of both stages (counts, tokens and cost;
+   nothing sent).
+3. **The golden pilot** (47 questions, cap $0.60). If it already breaks the golden rule (fewer than
+   36 of 39 correct), the refusal rule (fewer than 7 of 8 refused) or the parse-failure rule (more
+   than 2 parse failures), the row cannot pass, and the next step is decided then.
+4. The full run (cap $1.90), then the keep rule, written up with its result.
+
+**Tests.** The cache label is `graph+citation+k10` with 10 passages and stays `graph+citation`
+with 5 (so row 10's saved answers are still served to row 10), and the key holds the number of
+passages; the user message holds `[Source 1: ...]` to `[Source 10: ...]` in rank order, and the
+system prompt is `v2` byte for byte; a citation of source 6 to 10 is valid with 10 passages shown,
+and source 11 is not; the judge's faithfulness check gets the same 10 passages; the count of answers
+citing a passage ranked 6 to 10; each keep-rule line at its edge (CS +6 holds and +5 fails; an
+interval whose lower end is 0 fails; golden 36 holds and 35 fails; 7 refused holds and 6 fails; 2
+parse failures hold and 3 fail; 95% valid citations hold and less fails; $0.012 and 6.0 s hold and
+anything above fails; "correct" 91 of 189 holds and 90 fails); the pilot's stop; the caps, the spend file and an API error stopping the run.
+
+**Breaks**, each of which must turn a test red, then be restored byte for byte: the label ignores the
+number of passages (row 10's saved answers would be served); the parse-failure limit raised to 3;
+citations checked against the first 5 passages only; the cap check skipped.
+
 ### Extra unanswerable questions (a separate set)
 
 About 30 extra unanswerable questions, written by hand, as a separate set reported apart from the
