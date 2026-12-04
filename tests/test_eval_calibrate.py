@@ -1163,7 +1163,7 @@ HAND_CASES = {
     "fb-q00": ("CS", "CS"),
     "fb-q01": ("CS", "CU"),  # differs: row 1 only
     "fb-q02": ("WS", "CS"),  # differs: row 10 only
-    "fb-q03": ("CS", "IDK"),  # differs: only row 1's answer can be labelled
+    "fb-q03": ("CS", "WU"),  # differs: row 1 only
     "fb-q04": ("IDK", "IDK"),
     "fb-q05": ("CS", "WU"),  # differs: row 1 only
     "fb-q06": ("WU", "WU"),
@@ -1281,26 +1281,59 @@ def test_the_hand_check_labels_only_the_questions_whose_status_differs():
         ("fb-q01", "row10"),
         ("fb-q02", "row1"),
         ("fb-q02", "row10"),
-        ("fb-q03", "row1"),  # row 10 said "I don't know": nothing to label there
+        ("fb-q03", "row1"),
+        ("fb-q03", "row10"),
         ("fb-q05", "row1"),
         ("fb-q05", "row10"),
     ]
     assert order == calibrate.hand_order(HAND_DIFFERING, rows)  # the same every time
 
 
-def test_the_two_answers_to_a_question_sit_in_opposite_halves():
+@pytest.mark.parametrize("seed", [calibrate.HAND_ORDER_SEED, *range(200)])
+def test_every_build_has_exactly_6_and_6_in_each_half(seed):
     questions = [f"fb-{n:05d}" for n in range(12)]
-    rows = {row: {q: object() for q in questions} for row in calibrate.HAND_ROWS}
-    order = calibrate.hand_order(questions, rows)
+    rows = {row: dict.fromkeys(questions) for row in calibrate.HAND_ROWS}
+    order = calibrate.hand_order(questions, rows, seed=seed)
     first, second = order[:12], order[12:]
-    assert {q for q, _ in first} == {q for q, _ in second} == set(questions)
-    leads = [row for _, row in first]
-    assert 0 < leads.count("row1") < 12  # the coin picks both rows, so the half says nothing
+    for half in (first, second):
+        assert sorted(q for q, _ in half) == questions  # each question once in each half
+        assert [row for _, row in half].count("row1") == 6
+        assert [row for _, row in half].count("row10") == 6
+    for q, row in first:  # the two answers to a question are in opposite halves
+        assert (q, "row10" if row == "row1" else "row1") in second
+    assert calibrate.hand_balance_ok(order)
+
+
+def test_the_page_order_uses_the_recorded_seed():
+    assert calibrate.HAND_ORDER_SEED == 20261205
+    questions = [f"fb-{n:05d}" for n in range(12)]
+    rows = {row: dict.fromkeys(questions) for row in calibrate.HAND_ROWS}
+    assert calibrate.hand_order(questions, rows) == calibrate.hand_order(
+        questions, rows, seed=20261205
+    )
+
+
+def test_the_balance_check_refuses_an_uneven_order():
+    questions = [f"fb-{n:05d}" for n in range(12)]
+    uneven = [(q, "row1") for q in questions[:11]] + [(questions[11], "row10")]
+    uneven += [(q, "row10") for q in questions[:11]] + [(questions[11], "row1")]
+    assert not calibrate.hand_balance_ok(uneven)
+    same_half = [(q, r) for q in questions[:6] for r in calibrate.HAND_ROWS]
+    same_half += [(q, r) for q in questions[6:] for r in calibrate.HAND_ROWS]
+    assert not calibrate.hand_balance_ok(same_half)
+
+
+def test_a_question_without_both_answers_cannot_be_ordered():
+    rows = {"row1": {"fb-a": 1, "fb-b": 1}, "row10": {"fb-a": 1}}
+    with pytest.raises(ValueError, match="one row has no answer"):
+        calibrate.hand_order(["fb-a", "fb-b"], rows)
+    with pytest.raises(ValueError, match="split evenly"):
+        calibrate.hand_order(["fb-a"], rows)
 
 
 def test_hand_prepare_writes_a_page_that_holds_nothing_it_must_not(tmp_path):
     counts = hand_prepare(tmp_path)
-    assert (counts["questions"], counts["items"], counts["matched"]) == (4, 7, 7)
+    assert (counts["questions"], counts["items"], counts["matched"]) == (4, 8, 8)
     assert counts["leaks"] == {
         "question ids": 0,
         "judge reasons": 0,
@@ -1310,7 +1343,7 @@ def test_hand_prepare_writes_a_page_that_holds_nothing_it_must_not(tmp_path):
     }
     page = (tmp_path / "out" / calibrate.HAND_PAGE_NAME).read_text(encoding="utf-8")
     data = calibrate.read_page_data(page)
-    assert [i["id"] for i in data["items"]] == [f"h{n:02d}" for n in range(1, 8)]
+    assert [i["id"] for i in data["items"]] == [f"h{n:02d}" for n in range(1, 9)]
     assert data["marksFormat"] == calibrate.HAND_MARKS_FORMAT
     assert calibrate.HAND_TITLE in page and calibrate.HAND_MARKS_FILE in page
     assert "SECRET" not in page  # no reason and no claim, anywhere
@@ -1386,7 +1419,7 @@ def hand_marks(key: dict, marks: dict[tuple[str, str], tuple[bool, bool]]) -> di
 
 
 # Row 1: q01 yes/yes, q02 no/no, q03 yes/yes, q05 no/yes. Row 10: q01 yes/yes, q02 yes/yes,
-# q05 no/no.
+# q03 no/no, q05 no/no.
 WORKED_MARKS = {
     ("fb-q01", "row1"): (True, True),
     ("fb-q02", "row1"): (False, False),
@@ -1394,6 +1427,7 @@ WORKED_MARKS = {
     ("fb-q05", "row1"): (False, True),
     ("fb-q01", "row10"): (True, True),
     ("fb-q02", "row10"): (True, True),
+    ("fb-q03", "row10"): (False, False),
     ("fb-q05", "row10"): (False, False),
 }
 
@@ -1413,10 +1447,10 @@ def test_corrected_scores_use_the_marks_on_the_labelled_answers_only():
     assert result["judge_cs"] == {"row1": 4, "row10": 2}
     # Corrected: row 1 q00 + q01 + q03 = 3; row 10 q00 + q01 + q02 = 3.
     assert result["corrected_cs"] == {"row1": 3, "row10": 3} and result["fall"] == 0
-    assert result["change"]["mean"] == 0 and result["labelled"] == 7
+    assert result["change"]["mean"] == 0 and result["labelled"] == 8
     # Agreement with the judge's CS: row 1 on q01, q02, q03 (q05: the judge yes, the marks no);
-    # row 10 on q02 and q05 (q01: the judge no, the marks yes).
-    assert result["marks_agree_with_judge"] == {"row1": 3, "row10": 2}
+    # row 10 on q02, q03 and q05 (q01: the judge no, the marks yes).
+    assert result["marks_agree_with_judge"] == {"row1": 3, "row10": 3}
     every_no = {k: (False, False) for k in WORKED_MARKS}
     nothing = calibrate.hand_score(hand_labels(every_no), *hand_files())
     assert nothing["corrected_cs"] == {"row1": 1, "row10": 1}  # q00 alone, from the judge
@@ -1426,7 +1460,7 @@ def test_the_labels_must_be_exactly_the_answers_to_label():
     missing = dict(WORKED_MARKS)
     del missing[("fb-q05", "row10")]
     extra = {**WORKED_MARKS, ("fb-q00", "row1"): (True, True)}
-    idk = {**WORKED_MARKS, ("fb-q03", "row10"): (True, True)}
+    idk = {**WORKED_MARKS, ("fb-q04", "row10"): (True, True)}  # "I don't know": never labelled
     for marks in (missing, extra, idk):
         with pytest.raises(ValueError, match="exactly the answers"):
             calibrate.hand_score(hand_labels(marks), *hand_files())
@@ -1492,7 +1526,7 @@ def test_the_hand_check_from_page_to_decision(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(calibrate, "LABELS_FILE", tmp_path / "no_calibration_labels.json")
     assert calibrate.main(["hand-check", "import-marks", str(marks_file), *common]) == 0
     written = json.loads(labels.read_text(encoding="utf-8"))
-    assert written["version"] == "row10-hand-v0" and len(written["labels"]) == 7
+    assert written["version"] == "row10-hand-v0" and len(written["labels"]) == 8
     assert all(
         set(m) == {"question_id", "row", "correct", "supported", "reason"}
         for m in written["labels"]

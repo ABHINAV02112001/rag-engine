@@ -1281,6 +1281,7 @@ HAND_DIR = CALIBRATION_DIR / "row10_hand_check"  # ignored by git
 HAND_LABELS_FILE = EVAL_DIR / "row10_hand_labels.json"  # the committed marks
 ROW10_FULL_FILE = RESULTS_DIR / "20261204T173323Z_golden+financebench_graph-citation-full.json"
 HAND_ROWS = ("row1", "row10")
+HAND_ORDER_SEED = 20261205  # the page order (a first page on seed 20261201 was discarded)
 HAND_JUDGE_MODEL = "gpt-6-luna"  # the revised judge, as in eval/run.py
 HAND_JUDGE_EFFORT = "none"
 HAND_PAGE_NAME = "hand_check_page.html"
@@ -1337,28 +1338,50 @@ def differing_questions(
 
 
 def hand_order(
-    questions: Sequence[str], rows: Mapping[str, Mapping[str, JudgedAnswer]], seed: int = SEED
+    questions: Sequence[str],
+    rows: Mapping[str, Mapping[str, JudgedAnswer]],
+    seed: int = HAND_ORDER_SEED,
 ) -> list[tuple[str, str]]:
-    """(question id, row) in page order. "I don't know" answers are never labelled.
+    """(question id, row) in page order: an exactly balanced split, as written in the notes.
 
-    For each question a coin decides which row's answer goes in the first half; the other goes in
-    the second half, and each half is shuffled. The two answers to a question are never side by
-    side, and the order says nothing about the row. The same seed always gives the same order.
+    Each question has one answer in each half. A draw on the seed chooses which half of the
+    questions show their row 1 answer in the first half (the others show their row 10 answer
+    there); each half is then shuffled by the same generator. So each half holds exactly as many
+    answers from one row as from the other, and the order says nothing about the row. Every
+    question needs an answer from both rows ("I don't know" is never labelled).
     """
+    ordered = sorted(questions)
+    for q in ordered:
+        if any(q not in rows[row] for row in HAND_ROWS):
+            raise ValueError(f"question {q}: one row has no answer to label")
+    if len(ordered) % 2:
+        raise ValueError("an odd number of questions cannot be split evenly")
     rng = random.Random(seed)
-    first: list[tuple[str, str]] = []
-    second: list[tuple[str, str]] = []
-    for q in sorted(questions):
-        answered = [row for row in HAND_ROWS if q in rows[row]]
-        if len(answered) == 2:
-            lead = rng.choice(HAND_ROWS)
-            first.append((q, lead))
-            second.append((q, "row10" if lead == "row1" else "row1"))
-        else:
-            first.extend((q, row) for row in answered)
+    row1_first = set(rng.sample(ordered, len(ordered) // 2))
+    first = [(q, "row1" if q in row1_first else "row10") for q in ordered]
+    second = [(q, "row10" if q in row1_first else "row1") for q in ordered]
     rng.shuffle(first)
     rng.shuffle(second)
     return first + second
+
+
+def hand_balance_ok(order: Sequence[tuple[str, str]]) -> bool:
+    """True if each half holds each question once and exactly half its answers from each row."""
+    half = len(order) // 2
+    first, second = order[:half], order[half:]
+    if len(order) % 2 or half % 2:
+        return False
+    if sorted(q for q, _ in first) != sorted(q for q, _ in second):
+        return False
+    if len({q for q, _ in first}) != half:
+        return False
+    if any((q, row) in first for q, row in second):
+        return False
+    return all(
+        sum(row == wanted for _, row in part) == half // 2
+        for part in (first, second)
+        for wanted in HAND_ROWS
+    )
 
 
 def hand_item_id(position: int) -> str:
@@ -1461,6 +1484,8 @@ def hand_prepare(
     order = hand_order(differing, rows)
     if not order:
         raise ValueError("no answer to label")
+    if not hand_balance_ok(order):
+        raise ValueError("balance check failed")
     by_item = {hand_item_id(n): rows[row][q] for n, (q, row) in enumerate(order)}
     item_questions = {hand_item_id(n): questions[q] for n, (q, _) in enumerate(order)}
     workspaces = {c: WORKSPACES[a.dataset] for a in by_item.values() for c in a.chunk_ids}
@@ -1492,6 +1517,7 @@ def hand_prepare(
         "questions": len(differing),
         "items": len(items),
         "matched": len(items),
+        "halves": 2,
         "passages": len(workspaces),
         "leaks": leaks,
     }
@@ -1610,6 +1636,8 @@ def run_hand_check(args: argparse.Namespace) -> int:
             f"{counts['matched']} of {counts['items']} items match the judge cache "
             f"({counts['passages']} passages read)."
         )
+        print("balance check: pass")  # it stopped above otherwise; nothing from the key is shown
+        print(f"{counts['items']} items in {counts['halves']} halves")
         print("found on the page outside the shown texts:", counts["leaks"])
         print(f"Wrote {HAND_PAGE_NAME} and {HAND_KEY_NAME} to {out_dir}")
     elif args.step == "import-marks":
