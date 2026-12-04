@@ -26,7 +26,14 @@ from eval.calibrate import (
     prepare,
     report,
 )
-from eval.judge import JudgeCache, JudgeVerdict, cache_key, faithfulness_cache_key
+from eval.judge import (
+    JudgeCache,
+    JudgeVerdict,
+    cache_key,
+    cache_key_v2,
+    faithfulness_cache_key,
+    faithfulness_cache_key_f2,
+)
 
 # The draw as pre-registered in eval/ablation.md, written out here rather than read from the tool.
 REGISTERED_QUOTAS = {
@@ -1146,3 +1153,378 @@ def test_read_head_reads_the_committed_notes():
 def test_the_decision_heading_is_written_in_the_notes():
     notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
     assert calibrate.DECISION_HEADING in notes
+
+
+# --- the hand check of row 10 --------------------------------------------------------------------
+
+HAND_MODEL, HAND_EFFORT = calibrate.HAND_JUDGE_MODEL, calibrate.HAND_JUDGE_EFFORT
+# Per question: row 1 (v2/f2 verdicts) and row 10, each "CS", "CU", "WS", "WU" or "IDK".
+HAND_CASES = {
+    "fb-q00": ("CS", "CS"),
+    "fb-q01": ("CS", "CU"),  # differs: row 1 only
+    "fb-q02": ("WS", "CS"),  # differs: row 10 only
+    "fb-q03": ("CS", "IDK"),  # differs: only row 1's answer can be labelled
+    "fb-q04": ("IDK", "IDK"),
+    "fb-q05": ("CS", "WU"),  # differs: row 1 only
+    "fb-q06": ("WU", "WU"),
+    "fb-q07": ("CU", "WS"),
+}
+HAND_DIFFERING = ["fb-q01", "fb-q02", "fb-q03", "fb-q05"]
+HAND_CHECKS = {
+    "cs": True,
+    "golden_correct": True,
+    "unanswerable_refused": True,
+    "parse_failures": True,
+    "valid_citations": True,
+}
+
+
+def _hand_result(qid: str, case: str, row: str) -> dict:
+    judged = case != "IDK"
+    return {
+        "id": qid,
+        "dataset": "financebench",
+        "is_unanswerable": False,
+        "abstained": not judged,
+        "judged": judged,
+        # Row 1's score file holds its v1 verdicts: the opposite of v2/f2 here, so a test fails
+        # if the hand check reads them.
+        "correct": (case[0] != "C") if row == "row1" else (case[0] == "C") if judged else None,
+        "faithful": (case[1] != "S") if row == "row1" else (case[1] == "S") if judged else None,
+        "answer_text": f"Answer of {row} to {qid}." if judged else "I don't know.",
+        "retrieved": [{"chunk_id": 100 * int(qid[-2:]) + k, "rank": k + 1} for k in range(5)],
+        "judge_reason": f"SECRET-REASON-C-{row}-{qid}",
+        "faithfulness_reason": f"SECRET-REASON-F-{row}-{qid}",
+        "citations": [{"claim": f"SECRET-CLAIM-{qid}"}] if row == "row10" and judged else [],
+    }
+
+
+def hand_files(checks: dict | None = None) -> tuple[dict, dict, dict]:
+    unanswerable = {
+        "id": "fb-u",
+        "dataset": "financebench",
+        "is_unanswerable": True,
+        "abstained": True,
+        "judged": False,
+        "answer_text": "I don't know.",
+        "retrieved": [],
+    }
+    row1 = {"results": [_hand_result(q, c[0], "row1") for q, c in HAND_CASES.items()]}
+    row1["results"].append(dict(unanswerable))
+    row10 = {"results": [_hand_result(q, c[1], "row10") for q, c in HAND_CASES.items()]}
+    row10["results"].append(dict(unanswerable))
+    row10["diagnostics"] = {"row10": {"rule": {"checks": dict(checks or HAND_CHECKS)}}}
+    rejudged = {
+        "verdicts": {
+            q: {
+                "correct": c[0][0] == "C",
+                "supported": c[0][1] == "S",
+                "correct_reason": f"SECRET-REJUDGE-C-{q}",
+                "supported_reason": f"SECRET-REJUDGE-F-{q}",
+            }
+            for q, c in HAND_CASES.items()
+            if c[0] != "IDK"
+        }
+    }
+    return row1, rejudged, row10
+
+
+def hand_cache(tmp_path: Path, row1: dict, rejudged: dict, row10: dict) -> JudgeCache:
+    """The revised judge's cache for both rows, keyed as the judge keys it (v2 and f2)."""
+    cache = JudgeCache(tmp_path / "judge_cache.jsonl")
+    questions = fake_questions(row1)
+    for row, run in (("row1", row1), ("row10", row10)):
+        for r in run["results"]:
+            if not r["judged"]:
+                continue
+            if row == "row1":
+                v = rejudged["verdicts"][r["id"]]
+                correct, supported = v["correct"], v["supported"]
+            else:
+                correct, supported = r["correct"], r["faithful"]
+            question, reference = questions[r["id"]]
+            passages = [passage_text(c["chunk_id"]) for c in r["retrieved"]]
+            cache.put(
+                cache_key_v2(HAND_MODEL, HAND_EFFORT, question, reference, r["answer_text"]),
+                JudgeVerdict(correct=correct, reason="r"),
+            )
+            cache.put(
+                faithfulness_cache_key_f2(
+                    HAND_MODEL, HAND_EFFORT, question, passages, r["answer_text"]
+                ),
+                JudgeVerdict(correct=supported, reason="r"),
+            )
+    return cache
+
+
+def hand_prepare(tmp_path: Path, files=None, fetch=fake_fetch, cache=None) -> dict:
+    row1, rejudged, row10 = files or hand_files()
+    return calibrate.hand_prepare(
+        row1,
+        rejudged,
+        row10,
+        questions=fake_questions(row1),
+        fetch_texts=fetch,
+        cache=cache or hand_cache(tmp_path, row1, rejudged, row10),
+        out_dir=tmp_path / "out",
+    )
+
+
+def test_the_hand_check_labels_only_the_questions_whose_status_differs():
+    row1, rejudged, row10 = hand_files()
+    answerable, rows = calibrate.hand_rows(row1, rejudged, row10)
+    assert answerable == sorted(HAND_CASES)  # the unanswerable question is left out
+    assert calibrate.differing_questions(answerable, rows) == HAND_DIFFERING
+    order = calibrate.hand_order(HAND_DIFFERING, rows)
+    assert sorted(order) == [
+        ("fb-q01", "row1"),
+        ("fb-q01", "row10"),
+        ("fb-q02", "row1"),
+        ("fb-q02", "row10"),
+        ("fb-q03", "row1"),  # row 10 said "I don't know": nothing to label there
+        ("fb-q05", "row1"),
+        ("fb-q05", "row10"),
+    ]
+    assert order == calibrate.hand_order(HAND_DIFFERING, rows)  # the same every time
+
+
+def test_the_two_answers_to_a_question_sit_in_opposite_halves():
+    questions = [f"fb-{n:05d}" for n in range(12)]
+    rows = {row: {q: object() for q in questions} for row in calibrate.HAND_ROWS}
+    order = calibrate.hand_order(questions, rows)
+    first, second = order[:12], order[12:]
+    assert {q for q, _ in first} == {q for q, _ in second} == set(questions)
+    leads = [row for _, row in first]
+    assert 0 < leads.count("row1") < 12  # the coin picks both rows, so the half says nothing
+
+
+def test_hand_prepare_writes_a_page_that_holds_nothing_it_must_not(tmp_path):
+    counts = hand_prepare(tmp_path)
+    assert (counts["questions"], counts["items"], counts["matched"]) == (4, 7, 7)
+    assert counts["leaks"] == {
+        "question ids": 0,
+        "judge reasons": 0,
+        "claims": 0,
+        "row and run names": 0,
+        "prompt versions": 0,
+    }
+    page = (tmp_path / "out" / calibrate.HAND_PAGE_NAME).read_text(encoding="utf-8")
+    data = calibrate.read_page_data(page)
+    assert [i["id"] for i in data["items"]] == [f"h{n:02d}" for n in range(1, 8)]
+    assert data["marksFormat"] == calibrate.HAND_MARKS_FORMAT
+    assert calibrate.HAND_TITLE in page and calibrate.HAND_MARKS_FILE in page
+    assert "SECRET" not in page  # no reason and no claim, anywhere
+    key = json.loads((tmp_path / "out" / calibrate.HAND_KEY_NAME).read_text(encoding="utf-8"))
+    for item, shown in zip(key["items"], data["items"], strict=True):
+        assert shown["answer"].startswith(f"Answer of {item['row']} to {item['question_id']}")
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "fb-q01",
+        "SECRET-REASON-C-row10-fb-q02",
+        "SECRET-REJUDGE-F-fb-q05",
+        "SECRET-CLAIM-fb-q01",
+        "row 10",
+        "graph+citation",
+        "naive",
+        "f2",
+    ],
+)
+def test_anything_planted_on_the_page_stops_the_hand_check(tmp_path, monkeypatch, planted):
+    monkeypatch.setattr(calibrate, "GUIDE_PARAGRAPHS", [*calibrate.GUIDE_PARAGRAPHS, planted])
+    with pytest.raises(ValueError, match="must not"):
+        hand_prepare(tmp_path)
+    assert not (tmp_path / "out").exists()  # nothing written
+
+
+def test_the_page_data_must_be_exactly_the_shown_items():
+    item = PageItem("h01", "q", "r", "a", ("p",) * 5)
+    page = calibrate.build_page([item], "k")
+    assert calibrate.hand_leak_counts(page, [item], {"x": ["zzz"]}) == {"x": 0}
+    with pytest.raises(ValueError, match="exactly the shown texts"):
+        calibrate.hand_leak_counts(page.replace('"answer": "a"', '"answer": "b"'), [item], {})
+    extra = page.replace('"items":', '"row": "row10", "items":')
+    with pytest.raises(ValueError, match="unexpected fields"):
+        calibrate.hand_leak_counts(extra, [item], {})
+
+
+def test_a_passage_or_answer_the_judge_did_not_see_stops_the_hand_check(tmp_path):
+    def changed_fetch(chunk_ids, workspaces):
+        texts = fake_fetch(chunk_ids, workspaces)
+        first = sorted(texts)[0]
+        texts[first] = (texts[first][0], "A passage the judge never saw.")
+        return texts
+
+    with pytest.raises(ValueError, match="passages are not the text the judge saw"):
+        hand_prepare(tmp_path, fetch=changed_fetch)
+    row1, rejudged, row10 = hand_files()
+    cache = hand_cache(tmp_path, row1, rejudged, row10)
+    for r in row10["results"]:
+        if r["id"] == "fb-q02":
+            r["answer_text"] = "An answer the judge never saw."
+    with pytest.raises(ValueError, match="not found in the judge cache"):
+        hand_prepare(tmp_path, files=(row1, rejudged, row10), cache=cache)
+    assert not (tmp_path / "out").exists()
+
+
+def hand_marks(key: dict, marks: dict[tuple[str, str], tuple[bool, bool]]) -> dict:
+    """A marks file as the page downloads it, from marks by (question id, row)."""
+    return {
+        "format": calibrate.HAND_MARKS_FORMAT,
+        "marks": [
+            {
+                "id": k["id"],
+                "correct": marks[(k["question_id"], k["row"])][0],
+                "supported": marks[(k["question_id"], k["row"])][1],
+                "reason": "",
+            }
+            for k in key["items"]
+        ],
+    }
+
+
+# Row 1: q01 yes/yes, q02 no/no, q03 yes/yes, q05 no/yes. Row 10: q01 yes/yes, q02 yes/yes,
+# q05 no/no.
+WORKED_MARKS = {
+    ("fb-q01", "row1"): (True, True),
+    ("fb-q02", "row1"): (False, False),
+    ("fb-q03", "row1"): (True, True),
+    ("fb-q05", "row1"): (False, True),
+    ("fb-q01", "row10"): (True, True),
+    ("fb-q02", "row10"): (True, True),
+    ("fb-q05", "row10"): (False, False),
+}
+
+
+def hand_labels(marks=WORKED_MARKS) -> dict:
+    return {
+        "labels": [
+            {"question_id": q, "row": row, "correct": c, "supported": s, "reason": ""}
+            for (q, row), (c, s) in marks.items()
+        ]
+    }
+
+
+def test_corrected_scores_use_the_marks_on_the_labelled_answers_only():
+    result = calibrate.hand_score(hand_labels(), *hand_files())
+    # The judge: row 1 CS on q00, q01, q03, q05 (4); row 10 on q00, q02 (2).
+    assert result["judge_cs"] == {"row1": 4, "row10": 2}
+    # Corrected: row 1 q00 + q01 + q03 = 3; row 10 q00 + q01 + q02 = 3.
+    assert result["corrected_cs"] == {"row1": 3, "row10": 3} and result["fall"] == 0
+    assert result["change"]["mean"] == 0 and result["labelled"] == 7
+    # Agreement with the judge's CS: row 1 on q01, q02, q03 (q05: the judge yes, the marks no);
+    # row 10 on q02 and q05 (q01: the judge no, the marks yes).
+    assert result["marks_agree_with_judge"] == {"row1": 3, "row10": 2}
+    every_no = {k: (False, False) for k in WORKED_MARKS}
+    nothing = calibrate.hand_score(hand_labels(every_no), *hand_files())
+    assert nothing["corrected_cs"] == {"row1": 1, "row10": 1}  # q00 alone, from the judge
+
+
+def test_the_labels_must_be_exactly_the_answers_to_label():
+    missing = dict(WORKED_MARKS)
+    del missing[("fb-q05", "row10")]
+    extra = {**WORKED_MARKS, ("fb-q00", "row1"): (True, True)}
+    idk = {**WORKED_MARKS, ("fb-q03", "row10"): (True, True)}
+    for marks in (missing, extra, idk):
+        with pytest.raises(ValueError, match="exactly the answers"):
+            calibrate.hand_score(hand_labels(marks), *hand_files())
+
+
+@pytest.mark.parametrize(
+    ("row1", "row10", "low", "fall", "interval"),
+    [
+        (81, 78, -0.04, True, True),  # a fall of 3 holds
+        (81, 77, -0.04, False, True),  # a fall of 4 fails
+        (63, 60, -0.04, True, True),  # relative: a fall of 3 holds far below 78
+        (90, 86, -0.04, False, True),  # and a fall of 4 fails far above 78
+        (81, 81, -0.0499, True, True),
+        (81, 81, -0.050, True, False),  # must be above -0.050, unrounded
+        (81, 81, -0.0500001, True, False),
+    ],
+)
+def test_rule_1_on_the_corrected_numbers(row1, row10, low, fall, interval):
+    assert calibrate.hand_rule_holds(row1, row10, low) == {"fall": fall, "interval": interval}
+
+
+def test_rules_2_to_5_stand_as_measured(monkeypatch):
+    # Eight questions give a wide interval; loosen its line so that rule 1 holds here.
+    monkeypatch.setattr(calibrate, "HAND_MIN_INTERVAL_LOW", -1.0)
+    kept = calibrate.hand_score(hand_labels(), *hand_files())
+    assert kept["rule1"]["fall"] and kept["kept"]
+    assert set(kept["rules_2_to_5"]) == set(HAND_CHECKS) - {"cs"}
+    failing = calibrate.hand_score(
+        hand_labels(), *hand_files({**HAND_CHECKS, "golden_correct": False})
+    )
+    assert failing["rule1"] == kept["rule1"] and not failing["kept"]
+    # The measured rule 1 ("cs") is replaced by the corrected one, never read.
+    replaced = calibrate.hand_score(hand_labels(), *hand_files({**HAND_CHECKS, "cs": False}))
+    assert replaced["kept"]
+
+
+def test_the_hand_check_from_page_to_decision(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(calibrate, "HAND_MIN_INTERVAL_LOW", -1.0)  # eight questions: see above
+    row1, rejudged, row10 = hand_files()
+    paths = {}
+    for name, data in (("row1", row1), ("rejudged", rejudged), ("row10", row10)):
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(data), encoding="utf-8")
+    out_dir = tmp_path / "hand"
+    hand_prepare(tmp_path)  # the page step itself needs the database: built here with fakes
+    (tmp_path / "out").rename(out_dir)
+    key = json.loads((out_dir / calibrate.HAND_KEY_NAME).read_text(encoding="utf-8"))
+    marks_file = tmp_path / "hand_check_marks.json"
+    marks_file.write_text(json.dumps(hand_marks(key, WORKED_MARKS)), encoding="utf-8")
+    labels = tmp_path / "row10_hand_labels.json"
+    common = [
+        "--row1-file",
+        str(paths["row1"]),
+        "--rejudged",
+        str(paths["rejudged"]),
+        "--row10-file",
+        str(paths["row10"]),
+        "--labels",
+        str(labels),
+        "--out-dir",
+        str(out_dir),
+    ]
+    monkeypatch.setattr(calibrate, "LABELS_FILE", tmp_path / "no_calibration_labels.json")
+    assert calibrate.main(["hand-check", "import-marks", str(marks_file), *common]) == 0
+    written = json.loads(labels.read_text(encoding="utf-8"))
+    assert written["version"] == "row10-hand-v0" and len(written["labels"]) == 7
+    assert all(
+        set(m) == {"question_id", "row", "correct", "supported", "reason"}
+        for m in written["labels"]
+    )
+    assert calibrate.main(["hand-check", "import-marks", str(marks_file), *common]) == 1  # kept
+    assert calibrate.main(["hand-check", "score", *common]) == 0
+    out = capsys.readouterr().out
+    assert "corrected CS: row 1 3 of 8, row 10 3 of 8" in out and "decision: KEPT" in out
+    assert "Answer of" not in out and "Question" not in out and "SECRET" not in out
+    report = json.loads((out_dir / calibrate.HAND_REPORT_NAME).read_text(encoding="utf-8"))
+    assert report["corrected_cs"] == {"row1": 3, "row10": 3}
+
+
+def test_hand_check_marks_and_calibration_marks_are_never_taken_for_each_other(tmp_path):
+    hand_prepare(tmp_path)
+    key = json.loads((tmp_path / "out" / calibrate.HAND_KEY_NAME).read_text(encoding="utf-8"))
+    sample = [k["id"] for k in key["items"]]
+    marks = hand_marks(key, WORKED_MARKS)
+    calibrate.parse_marks(marks, sample, marks_format=calibrate.HAND_MARKS_FORMAT)
+    with pytest.raises(ValueError, match="not a marks file"):
+        calibrate.parse_marks(marks, sample)  # the calibration format
+    marks["marks"].pop()
+    with pytest.raises(ValueError, match="not fully marked"):
+        calibrate.parse_marks(marks, sample, marks_format=calibrate.HAND_MARKS_FORMAT)
+
+
+def test_earlier_calibration_marks_are_reported_for_information_only():
+    earlier = {"labels": [{"id": "fb-q01", "correct": True, "supported": False}]}
+    result = calibrate.hand_score(hand_labels(), *hand_files(), calibration_labels=earlier)
+    assert result["earlier_calibration_marks"] == {
+        "answers": 1,
+        "correct_same": 1,
+        "supported_same": 0,
+    }
+    assert result["kept"] == calibrate.hand_score(hand_labels(), *hand_files())["kept"]

@@ -9,6 +9,10 @@ calibration", before any label was made. This file carries them out in three com
   import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
   report         compare the labels with the judge's verdicts and apply the pass marks
   demo           write a demo page from made-up answers, to try the page before the real one
+  hand-check     row 10's hand check, in three steps (rule in eval/ablation.md):
+                   prepare       write the page and its key file (reads only; no model call)
+                   import-marks  check the downloaded marks; write eval/row10_hand_labels.json
+                   score         corrected CS for both rows, the paired change and rule 1
   fix            the registered judge fix (prompts v2 and f2), in four stages:
                    dry-run    count calls, tokens and dollars; sends nothing
                    design     judge the 30 design answers (decides nothing)
@@ -64,7 +68,7 @@ from eval.judge import (
     faithfulness_cache_key_f2,
     make_openai_invoke,
 )
-from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, percentile
+from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, paired_bootstrap, percentile
 
 EVAL_DIR = Path(__file__).parent
 RESULTS_DIR = EVAL_DIR / "results"  # ignored by git
@@ -132,6 +136,7 @@ GUIDE_EXAMPLES = [
 
 
 PAGE_TITLE = "Labelling: judge calibration"
+MARKS_FILE_NAME = "judge_marks_v0.json"  # the name the page gives the downloaded marks
 DEMO_TITLE = "DEMO - Labelling: judge calibration"
 DEMO_BANNER = (
     '<p class="demo">DEMO: 5 made-up answers about an invented company, for trying the page. '
@@ -331,15 +336,24 @@ def _safe_json(data: Any) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def build_page(items: Sequence[PageItem], sample_key: str, *, demo: bool = False) -> str:
+def build_page(
+    items: Sequence[PageItem],
+    sample_key: str,
+    *,
+    demo: bool = False,
+    title: str = PAGE_TITLE,
+    marks_format: str = MARKS_FORMAT,
+    marks_file: str = MARKS_FILE_NAME,
+) -> str:
     """One self-contained HTML page that works offline. Marks are kept in the browser.
 
     The demo page uses the same template and code, with a DEMO banner, its own marks format and
-    its own place in the browser's storage, so demo marks never mix with real ones.
+    its own place in the browser's storage, so demo marks never mix with real ones. The hand check
+    of row 10 uses it too, with its own title, marks format and downloaded file name.
     """
     data = {
         "key": (DEMO_PREFIX + sample_key) if demo else sample_key,
-        "marksFormat": DEMO_MARKS_FORMAT if demo else MARKS_FORMAT,
+        "marksFormat": DEMO_MARKS_FORMAT if demo else marks_format,
         "items": [
             {
                 "id": item.id,
@@ -354,10 +368,11 @@ def build_page(items: Sequence[PageItem], sample_key: str, *, demo: bool = False
     guide = "\n".join(f"<p>{html.escape(p, quote=False)}</p>" for p in GUIDE_PARAGRAPHS)
     examples = "\n".join(f"<li>{html.escape(e, quote=False)}</li>" for e in GUIDE_EXAMPLES)
     return (
-        PAGE_TEMPLATE.replace("{{TITLE}}", DEMO_TITLE if demo else PAGE_TITLE)
+        PAGE_TEMPLATE.replace("{{TITLE}}", DEMO_TITLE if demo else title)
         .replace("{{BANNER}}", DEMO_BANNER if demo else "")
         .replace("{{GUIDE}}", guide)
         .replace("{{EXAMPLES}}", examples)
+        .replace(f'link.download = "{MARKS_FILE_NAME}";', f'link.download = "{marks_file}";')
         .replace("{{DATA}}", _safe_json(data))
     )
 
@@ -401,22 +416,31 @@ def check_against_judge_cache(
     cache: JudgeCache,
     model: str,
     reasoning_effort: str | None,
+    *,
+    revised: bool = False,
 ) -> None:
     """Stop unless each item rebuilds the judge's own cache keys, with the run's verdicts.
 
     The keys hash the exact question, reference, answer and passages the judge was given, so a
-    match proves the page shows the same text the judge saw.
+    match proves the page shows the same text the judge saw. ``revised`` uses the keys of the
+    revised judge (prompts v2 and f2) instead of v1 and f1.
     """
     for item in items:
         a = answers[item.id]
-        graded = cache.get(
-            cache_key(model, reasoning_effort, item.question, item.reference, a.answer)
-        )
+        if revised:
+            grade_key = cache_key_v2(
+                model, reasoning_effort, item.question, item.reference, a.answer
+            )
+            check_key = faithfulness_cache_key_f2(
+                model, reasoning_effort, item.question, item.passages, a.answer
+            )
+        else:
+            grade_key = cache_key(model, reasoning_effort, item.question, item.reference, a.answer)
+            check_key = faithfulness_cache_key(model, reasoning_effort, item.passages, a.answer)
+        graded = cache.get(grade_key)
         if graded is None:
             raise ValueError(f"question {item.id}: question or answer not found in the judge cache")
-        checked = cache.get(
-            faithfulness_cache_key(model, reasoning_effort, item.passages, a.answer)
-        )
+        checked = cache.get(check_key)
         if checked is None:
             raise ValueError(f"question {item.id}: the passages are not the text the judge saw")
         if graded.correct != a.judge_correct or checked.correct != a.judge_supported:
@@ -510,14 +534,17 @@ def write_demo(out_dir: Path) -> None:
 # --- the marks and the labels file -------------------------------------------------------------
 
 
-def parse_marks(raw: Any, sample: Sequence[str], *, demo: bool = False) -> list[dict[str, Any]]:
+def parse_marks(
+    raw: Any, sample: Sequence[str], *, demo: bool = False, marks_format: str = MARKS_FORMAT
+) -> list[dict[str, Any]]:
     """Check a marks file downloaded from the page. Returns the marks in page order.
 
-    Real marks and demo marks have different formats and ids, so neither is taken for the other.
+    Real marks and demo marks have different formats and ids, so neither is taken for the other;
+    the hand check's marks have a format of their own too.
     """
     if not all(qid.startswith(DEMO_PREFIX) == demo for qid in sample):
         raise ValueError("the sample file does not match --demo")
-    expected = DEMO_MARKS_FORMAT if demo else MARKS_FORMAT
+    expected = DEMO_MARKS_FORMAT if demo else marks_format
     if not isinstance(raw, dict) or raw.get("format") != expected:
         page = "demo page" if demo else "labelling page"
         raise ValueError(f"this is not a marks file downloaded from the {page}")
@@ -1243,6 +1270,385 @@ def run_fix_stage(
 # --- command line ------------------------------------------------------------------------------
 
 
+# --- the hand check of row 10 ---------------------------------------------------------------------
+#
+# The rule is written in eval/ablation.md, "Row 10: hand check before the decision is final", and
+# was committed before any label was made. Only the answerable questions whose correct-and-supported
+# status differs between row 1 (judged with v2/f2) and row 10 are labelled, both rows' answers to
+# each. The page never shows a row name, a question id, a verdict, a judge reason or a claims list.
+
+HAND_DIR = CALIBRATION_DIR / "row10_hand_check"  # ignored by git
+HAND_LABELS_FILE = EVAL_DIR / "row10_hand_labels.json"  # the committed marks
+ROW10_FULL_FILE = RESULTS_DIR / "20261204T173323Z_golden+financebench_graph-citation-full.json"
+HAND_ROWS = ("row1", "row10")
+HAND_JUDGE_MODEL = "gpt-6-luna"  # the revised judge, as in eval/run.py
+HAND_JUDGE_EFFORT = "none"
+HAND_PAGE_NAME = "hand_check_page.html"
+HAND_KEY_NAME = "hand_check_key.json"  # which page item is which (question, row): never on the page
+HAND_REPORT_NAME = "hand_check_report.json"
+HAND_TITLE = "Labelling: hand check"
+HAND_MARKS_FORMAT = "hand-check-marks-v0"
+HAND_MARKS_FILE = "hand_check_marks.json"
+HAND_LABELS_VERSION = "row10-hand-v0"
+HAND_MAX_FALL = 3  # rule 1, first part: corrected row 10 CS at most 3 questions below row 1's
+HAND_MIN_INTERVAL_LOW = -0.050  # rule 1, second part: compared unrounded, must be above
+HAND_INFO_LINE = 78  # the old absolute line: reported for information only
+# Words that name a row, a run or a prompt version. None may appear on the page outside the
+# question, reference, answer and passage texts.
+HAND_ROW_WORDS = ("naive", "graph", "citation", "pilot", "row 1", "row 10", "row1", "row10")
+HAND_PROMPT_WORDS = ("v1", "v2", "f1", "f2")
+
+
+def _cs(a: JudgedAnswer | None) -> bool:
+    """Correct and supported by the judge; "I don't know" (no judged answer) is never."""
+    return a is not None and a.judge_correct and a.judge_supported
+
+
+def hand_rows(
+    row1_run: Mapping[str, Any], rejudged: Mapping[str, Any], row10_run: Mapping[str, Any]
+) -> tuple[list[str], dict[str, dict[str, JudgedAnswer]]]:
+    """The answerable question ids, and each row's judged answers by question id.
+
+    Row 1's verdicts are the v2/f2 ones from the re-judge, not the v1 ones in its score file.
+    """
+    verdicts = rejudged["verdicts"]
+    row1 = {}
+    for a in judged_answers(row1_run):
+        v = verdicts[a.id]
+        row1[a.id] = JudgedAnswer(
+            a.id, a.dataset, a.answer, a.chunk_ids, bool(v["correct"]), bool(v["supported"])
+        )
+    row10 = {a.id: a for a in judged_answers(row10_run)}
+    answerable = sorted(r["id"] for r in row10_run["results"] if not r["is_unanswerable"])
+    if answerable != sorted(r["id"] for r in row1_run["results"] if not r["is_unanswerable"]):
+        raise ValueError("row 1 and row 10 do not have the same answerable questions")
+    return answerable, {"row1": row1, "row10": row10}
+
+
+def hand_cs(answerable: Sequence[str], answers: Mapping[str, JudgedAnswer]) -> dict[str, float]:
+    return {q: float(_cs(answers.get(q))) for q in answerable}
+
+
+def differing_questions(
+    answerable: Sequence[str], rows: Mapping[str, Mapping[str, JudgedAnswer]]
+) -> list[str]:
+    """The questions whose correct-and-supported status differs between the two rows."""
+    return [q for q in answerable if _cs(rows["row1"].get(q)) != _cs(rows["row10"].get(q))]
+
+
+def hand_order(
+    questions: Sequence[str], rows: Mapping[str, Mapping[str, JudgedAnswer]], seed: int = SEED
+) -> list[tuple[str, str]]:
+    """(question id, row) in page order. "I don't know" answers are never labelled.
+
+    For each question a coin decides which row's answer goes in the first half; the other goes in
+    the second half, and each half is shuffled. The two answers to a question are never side by
+    side, and the order says nothing about the row. The same seed always gives the same order.
+    """
+    rng = random.Random(seed)
+    first: list[tuple[str, str]] = []
+    second: list[tuple[str, str]] = []
+    for q in sorted(questions):
+        answered = [row for row in HAND_ROWS if q in rows[row]]
+        if len(answered) == 2:
+            lead = rng.choice(HAND_ROWS)
+            first.append((q, lead))
+            second.append((q, "row10" if lead == "row1" else "row1"))
+        else:
+            first.extend((q, row) for row in answered)
+    rng.shuffle(first)
+    rng.shuffle(second)
+    return first + second
+
+
+def hand_item_id(position: int) -> str:
+    return f"h{position + 1:02d}"
+
+
+def hand_leak_counts(
+    page: str, items: Sequence[PageItem], secrets: Mapping[str, Sequence[str]]
+) -> dict[str, int]:
+    """How often each kind of secret appears on the page outside the shown texts. All must be 0.
+
+    The page's data must hold exactly the shown items: their opaque ids and their question,
+    reference, answer and passage texts, and nothing else. The shown texts (and the data's own
+    storage key) are then blanked, and every secret is counted in what is left: the template, the
+    guide and the data's structure.
+    """
+    data = read_page_data(page)
+    if set(data) != {"key", "marksFormat", "items"}:
+        raise ValueError("the page data has missing or unexpected fields")
+    expected = [
+        {
+            "id": i.id,
+            "question": i.question,
+            "reference": i.reference,
+            "answer": i.answer,
+            "passages": list(i.passages),
+        }
+        for i in items
+    ]
+    if data["items"] != expected:
+        raise ValueError("the page items are not exactly the shown texts")
+    blank = {
+        "key": "",
+        "marksFormat": data["marksFormat"],
+        "items": [
+            {
+                "id": i.id,
+                "question": "",
+                "reference": "",
+                "answer": "",
+                "passages": [""] * len(i.passages),
+            }
+            for i in items
+        ],
+    }
+    match = re.search(
+        r'(<script id="page-data" type="application/json">)(.*?)(</script>)', page, re.DOTALL
+    )
+    assert match is not None  # read_page_data found it
+    rest = page[: match.start(2)] + _safe_json(blank) + page[match.end(2) :]
+    lowered = rest.lower()
+    return {
+        kind: sum(lowered.count(s.lower()) for s in values if s) for kind, values in secrets.items()
+    }
+
+
+def hand_secrets(
+    row1_run: Mapping[str, Any],
+    rejudged: Mapping[str, Any],
+    row10_run: Mapping[str, Any],
+    order: Sequence[tuple[str, str]],
+) -> dict[str, list[str]]:
+    """What must never be on the page, for the labelled questions."""
+    labelled = {q for q, _ in order}
+    reasons: list[str] = []
+    for r in row10_run["results"]:
+        if r["id"] in labelled:
+            reasons += [r.get("judge_reason") or "", r.get("faithfulness_reason") or ""]
+    for q in labelled:
+        v = rejudged["verdicts"].get(q, {})
+        reasons += [v.get("correct_reason") or "", v.get("supported_reason") or ""]
+    claims = [
+        c["claim"]
+        for r in row10_run["results"]
+        if r["id"] in labelled
+        for c in r.get("citations", [])
+    ]
+    return {
+        "question ids": sorted(labelled),
+        "judge reasons": reasons,
+        "claims": [*claims, '"claims"', '"source"'],
+        "row and run names": list(HAND_ROW_WORDS),
+        "prompt versions": list(HAND_PROMPT_WORDS),
+    }
+
+
+def hand_prepare(
+    row1_run: Mapping[str, Any],
+    rejudged: Mapping[str, Any],
+    row10_run: Mapping[str, Any],
+    *,
+    questions: Mapping[str, tuple[str, str]],
+    fetch_texts: FetchTexts,
+    cache: JudgeCache,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Build the hand-check page and its key file. Nothing is written unless every check passes."""
+    answerable, rows = hand_rows(row1_run, rejudged, row10_run)
+    differing = differing_questions(answerable, rows)
+    order = hand_order(differing, rows)
+    if not order:
+        raise ValueError("no answer to label")
+    by_item = {hand_item_id(n): rows[row][q] for n, (q, row) in enumerate(order)}
+    item_questions = {hand_item_id(n): questions[q] for n, (q, _) in enumerate(order)}
+    workspaces = {c: WORKSPACES[a.dataset] for a in by_item.values() for c in a.chunk_ids}
+    texts = fetch_texts(sorted(workspaces), workspaces)
+    items = page_items(list(by_item), by_item, item_questions, texts)
+    check_against_judge_cache(
+        items, by_item, cache, HAND_JUDGE_MODEL, HAND_JUDGE_EFFORT, revised=True
+    )
+    key_items = [
+        {"id": hand_item_id(n), "question_id": q, "row": row} for n, (q, row) in enumerate(order)
+    ]
+    sample_key = hashlib.sha256(json.dumps(key_items).encode("utf-8")).hexdigest()[:16]
+    page = build_page(
+        items,
+        sample_key,
+        title=HAND_TITLE,
+        marks_format=HAND_MARKS_FORMAT,
+        marks_file=HAND_MARKS_FILE,
+    )
+    leaks = hand_leak_counts(page, items, hand_secrets(row1_run, rejudged, row10_run, order))
+    if any(leaks.values()):
+        raise ValueError(f"the page would show what it must not: {leaks}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        out_dir / HAND_KEY_NAME, {"seed": SEED, "sample_key": sample_key, "items": key_items}
+    )
+    (out_dir / HAND_PAGE_NAME).write_text(page, encoding="utf-8")
+    return {
+        "questions": len(differing),
+        "items": len(items),
+        "matched": len(items),
+        "passages": len(workspaces),
+        "leaks": leaks,
+    }
+
+
+def hand_labels_document(
+    marks: Sequence[Mapping[str, Any]], key: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The committed marks, with the key resolved: question id, row, two marks, a reason word."""
+    where = {k["id"]: (k["question_id"], k["row"]) for k in key["items"]}
+    labels = [
+        {
+            "question_id": where[m["id"]][0],
+            "row": where[m["id"]][1],
+            "correct": m["correct"],
+            "supported": m["supported"],
+            "reason": m["reason"],
+        }
+        for m in marks
+    ]
+    labels.sort(key=lambda m: (m["question_id"], HAND_ROWS.index(m["row"])))
+    return {"version": HAND_LABELS_VERSION, "seed": SEED, "labels": labels}
+
+
+def hand_rule_holds(row1_cs: int, row10_cs: int, interval_low: float) -> dict[str, bool]:
+    """Rule 1 on the corrected numbers, both parts compared unrounded."""
+    return {
+        "fall": row1_cs - row10_cs <= HAND_MAX_FALL,
+        "interval": interval_low > HAND_MIN_INTERVAL_LOW,
+    }
+
+
+def hand_score(
+    labels: Mapping[str, Any],
+    row1_run: Mapping[str, Any],
+    rejudged: Mapping[str, Any],
+    row10_run: Mapping[str, Any],
+    calibration_labels: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Corrected CS for each row, the paired change and rule 1; rules 2 to 5 as measured."""
+    answerable, rows = hand_rows(row1_run, rejudged, row10_run)
+    differing = differing_questions(answerable, rows)
+    wanted = {(q, row) for q, row in hand_order(differing, rows)}
+    marks = {(m["question_id"], m["row"]): m for m in labels["labels"]}
+    if set(marks) != wanted or len(marks) != len(labels["labels"]):
+        raise ValueError("the labels are not exactly the answers the hand check labels")
+    corrected = {row: hand_cs(answerable, rows[row]) for row in HAND_ROWS}
+    judge_cs = {row: dict(values) for row, values in corrected.items()}
+    for (q, row), m in marks.items():
+        corrected[row][q] = float(m["correct"] and m["supported"])
+    change = paired_bootstrap(corrected["row1"], corrected["row10"])
+    totals = {row: int(sum(corrected[row].values())) for row in HAND_ROWS}
+    rule1 = hand_rule_holds(totals["row1"], totals["row10"], change.low)
+    measured = row10_run["diagnostics"]["row10"]["rule"]["checks"]
+    others = {name: bool(measured[name]) for name in measured if name != "cs"}
+    agree = {
+        row: sum(
+            (m["correct"] and m["supported"]) == bool(judge_cs[row][q])
+            for (q, r), m in marks.items()
+            if r == row
+        )
+        for row in HAND_ROWS
+    }
+    earlier = None
+    if calibration_labels is not None:
+        old = {m["id"]: m for m in calibration_labels["labels"]}
+        both = [(q, m) for (q, row), m in marks.items() if row == "row1" and q in old]
+        earlier = {
+            "answers": len(both),
+            "correct_same": sum(m["correct"] == old[q]["correct"] for q, m in both),
+            "supported_same": sum(m["supported"] == old[q]["supported"] for q, m in both),
+        }
+    return {
+        "answerable": len(answerable),
+        "questions": len(differing),
+        "labelled": len(marks),
+        "judge_cs": {row: int(sum(judge_cs[row].values())) for row in HAND_ROWS},
+        "corrected_cs": totals,
+        "fall": totals["row1"] - totals["row10"],
+        "change": {
+            "mean": change.mean_difference,
+            "low": change.low,
+            "high": change.high,
+            "resamples": BOOTSTRAP_RESAMPLES,
+            "seed": BOOTSTRAP_SEED,
+        },
+        "rule1": rule1,
+        "rules_2_to_5": others,
+        "kept": all(rule1.values()) and all(others.values()),
+        "info_row10_cs_against_78": totals["row10"] >= HAND_INFO_LINE,
+        "marks_agree_with_judge": agree,
+        "earlier_calibration_marks": earlier,
+    }
+
+
+def _hand_files(args: argparse.Namespace) -> tuple[Any, Any, Any]:
+    return _read_json(args.row1_file), _read_json(args.rejudged), _read_json(args.row10_file)
+
+
+def run_hand_check(args: argparse.Namespace) -> int:
+    """The three hand-check steps. Prints counts and question ids only, never text."""
+    out_dir = args.out_dir
+    if args.step == "prepare":
+        from eval.datasets import load_datasets
+
+        questions = {q.id: (q.question, q.expected_answer or "") for q in load_datasets(DATASETS)}
+        counts = hand_prepare(
+            *_hand_files(args),
+            questions=questions,
+            fetch_texts=fetch_chunk_texts,
+            cache=JudgeCache(args.judge_cache),
+            out_dir=out_dir,
+        )
+        print(
+            f"{counts['questions']} questions differ; {counts['items']} answers to label; "
+            f"{counts['matched']} of {counts['items']} items match the judge cache "
+            f"({counts['passages']} passages read)."
+        )
+        print("found on the page outside the shown texts:", counts["leaks"])
+        print(f"Wrote {HAND_PAGE_NAME} and {HAND_KEY_NAME} to {out_dir}")
+    elif args.step == "import-marks":
+        if args.marks is None:
+            raise ValueError("give the marks file downloaded from the page")
+        out = args.labels
+        if out.exists():
+            raise ValueError(f"{out} already exists; it is not overwritten")
+        key = _read_json(out_dir / HAND_KEY_NAME)
+        sample = [k["id"] for k in key["items"]]
+        marks = parse_marks(_read_json(args.marks), sample, marks_format=HAND_MARKS_FORMAT)
+        _write_json(out, hand_labels_document(marks, key))
+        print(f"Wrote {len(marks)} labels to {out}")
+    else:
+        result = hand_score(
+            _read_json(args.labels),
+            *_hand_files(args),
+            calibration_labels=_read_json(LABELS_FILE) if LABELS_FILE.exists() else None,
+        )
+        c, ch = result["corrected_cs"], result["change"]
+        print(f"{result['labelled']} labels on {result['questions']} questions")
+        n = result["answerable"]
+        print(f"corrected CS: row 1 {c['row1']} of {n}, row 10 {c['row10']} of {n}")
+        print(f"fall: {result['fall']} (at most {HAND_MAX_FALL}): {result['rule1']['fall']}")
+        print(
+            f"paired change {ch['mean']:+.4f}, 95% interval {ch['low']:+.4f} to {ch['high']:+.4f}; "
+            f"lower end above {HAND_MIN_INTERVAL_LOW}: {result['rule1']['interval']}"
+        )
+        print("rules 2 to 5 as measured:", result["rules_2_to_5"])
+        print("decision:", "KEPT" if result["kept"] else "DROPPED")
+        print(
+            f"for information: row 10 corrected CS at least {HAND_INFO_LINE}:",
+            result["info_row10_cs_against_78"],
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(out_dir / HAND_REPORT_NAME, result)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m eval.calibrate", description=__doc__.split("\n")[0]
@@ -1282,6 +1688,16 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--verdicts", type=Path, default=CALIBRATION_DIR / VERDICTS_NAME)
     f.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
     f.add_argument("--out-dir", type=Path, default=CALIBRATION_DIR)
+
+    h = sub.add_parser("hand-check", help="row 10's hand check: prepare, import-marks, score")
+    h.add_argument("step", choices=["prepare", "import-marks", "score"])
+    h.add_argument("marks", type=Path, nargs="?", help="import-marks: the downloaded marks file")
+    h.add_argument("--row1-file", type=Path, default=ROW1_RUN_FILE)
+    h.add_argument("--rejudged", type=Path, default=CALIBRATION_DIR / ROW1_REJUDGED_NAME)
+    h.add_argument("--row10-file", type=Path, default=ROW10_FULL_FILE)
+    h.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
+    h.add_argument("--labels", type=Path, default=HAND_LABELS_FILE)
+    h.add_argument("--out-dir", type=Path, default=HAND_DIR)
     return parser
 
 
@@ -1352,6 +1768,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("Calibration:", "PASS" if result["passed"] else "FAIL")
             out.parent.mkdir(parents=True, exist_ok=True)
             _write_json(out, result)
+        elif args.command == "hand-check":
+            return run_hand_check(args)
         elif args.command == "fix":
             return run_fix_stage(
                 load_fix_context(args),
