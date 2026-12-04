@@ -1621,9 +1621,14 @@ committed before any label was made.
   same 5 passages in both rows.
 - **How.** One labelling page, built like the calibration page: question, reference, the 5 passages
   that answer was given and the answer text, as the judge saw them. No row names, no question ids,
-  no judge verdicts or reasons, no claims list. The two answers to a question are in opposite
-  halves of the page, each half shuffled (seed 20261201). The page is checked to contain none of
-  those things, and each item's text is checked against the judge's own cache keys.
+  no judge verdicts or reasons, no claims list. The page is checked to contain none of those
+  things, and each item's text is checked against the judge's own cache keys.
+- **Order.** Each half of the page holds exactly 6 answers from each row, and each question has one
+  answer in each half. A draw with seed 20261205 chooses which 6 questions show their row 1 answer
+  in the first half (the other 6 show their row 10 answer there), and each half is then shuffled
+  with the same seed. A first page built with seed 20261201 was discarded before any label was
+  made, because its first half held an uneven share of one row's answers; the order rule was then
+  changed to an exact 6 and 6 split.
 - **Marks.** Correct (yes/no) and supported (yes/no), as in calibration. An answer counts as correct
   and supported only if both are yes. All 24 are labelled fresh; earlier calibration marks on 7 of
   the row 1 answers are reported for information only. The marks are committed in
