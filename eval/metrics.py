@@ -1,5 +1,6 @@
 """Retrieval, abstention and correctness metrics, grouping of results, and the keep rule."""
 
+import math
 import random
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -355,3 +356,25 @@ def row10_rules(results: list[QuestionResult], baseline_cs: Mapping[str, bool]) 
         "checks": checks,
         "kept": all(checks.values()),
     }
+
+
+# --- row 12, part one: the ceiling of the rewrite step ------------------------------------------
+
+ROW12_CEILING_MIN = 0.030  # below this (compared unrounded), gate A cannot pass: row 12 ends
+
+
+def row12_ceiling(row10_recall: Mapping[str, float], complex_ids: set[str]) -> float:
+    """The most rewriting could add to recall@5: the complex questions' room to rise.
+
+    ``row10_recall`` holds row 10's recall@5 of every answerable question (189); only the
+    questions routed to "complex" are rewritten, so only their recall can change.
+    """
+    if not row10_recall:
+        raise ValueError("the ceiling needs row 10's answerable questions")
+    room = math.fsum(1.0 - r for q, r in row10_recall.items() if q in complex_ids)
+    return room / len(row10_recall)
+
+
+def row12_ceiling_stops(ceiling: float) -> bool:
+    """True if row 12 must end before any paid call."""
+    return ceiling < ROW12_CEILING_MIN

@@ -1809,3 +1809,146 @@ def test_the_free_stage_dry_run_reads_nothing(tmp_path):
 def test_row11_refuses_unknown_steps():
     with pytest.raises(SystemExit):
         calibrate.main(["row11", "retry"])
+
+
+# --- row 12, part one: the router's free checks ---------------------------------------------------
+
+
+def row12_questions():
+    """Six questions: 3 complex (two answerable), 3 simple (one unanswerable)."""
+    from eval.datasets import EvalQuestion
+
+    def q(qid, dataset, text, kind="single_fact", pages=(1,)):
+        unanswerable = kind == "unanswerable"
+        return EvalQuestion(
+            id=qid,
+            dataset=dataset,
+            document=f"DOC-{qid}",
+            question=text,
+            expected_answer=None if unanswerable else "x",
+            pages=[] if unanswerable else list(pages),
+            type=kind,
+        )
+
+    return [
+        q("g1", "golden", "How did revenue change?"),  # complex: a listed word
+        q("g2", "golden", "What was revenue?"),
+        q("f1", "financebench", "Revenue in FY2019 and FY2020?", "multi_section", (2, 3)),
+        q("f2", "financebench", "What was the dividend?", "table_lookup"),
+        q("f3", "financebench", "What is it? And why?", "unanswerable"),  # complex: two "?"
+        q("f4", "financebench", "Who audits it?", "definition"),
+    ]
+
+
+def row12_row10(recall: dict[str, float]) -> dict:
+    return {
+        "results": [{"id": qid, "is_unanswerable": False, "recall": r} for qid, r in recall.items()]
+        + [{"id": "f3", "is_unanswerable": True, "recall": None}]
+    }
+
+
+def row12_search(pages_at: dict[str, dict[int, list[int]]]):
+    """A stand-in for the read-only search: chunk at rank n covers the given pages."""
+    from src.common.types import RetrievedChunk
+
+    asked = []
+
+    def search_top(questions, k):
+        asked.append((tuple(q.id for q in questions), k))
+        found = {}
+        for q in questions:
+            ranks = pages_at.get(q.id, {})
+            found[q.id] = [
+                RetrievedChunk(document=q.document, pages=ranks.get(n, [99]), rank=n)
+                for n in range(1, k + 1)
+            ]
+        return found
+
+    return search_top, asked
+
+
+def test_row12_free_checks_count_route_ceiling_and_control():
+    search_top, asked = row12_search(
+        {
+            "g1": {7: [1]},  # found at rank 7: recall@5 0, @10 1
+            "g2": {1: [1]},
+            "f1": {2: [2], 12: [3]},  # half at rank 2, the rest at rank 12
+            "f2": {3: [1]},
+            "f4": {20: [1]},  # never found in the top 15
+        }
+    )
+    row10 = row12_row10({"g1": 0.0, "g2": 1.0, "f1": 0.5, "f2": 1.0, "f4": 0.0})
+    result = calibrate.row12_free_checks(row12_questions(), row10, search_top=search_top)
+
+    router = result["router"]
+    assert router["all"] == {"complex": 3, "simple": 3}
+    assert router["by_set"] == {
+        "golden": {"complex": 1, "simple": 1},
+        "financebench": {"complex": 2, "simple": 2},
+    }
+    assert router["by_type"]["unanswerable"] == {"complex": 1, "simple": 0}
+    assert router["by_type"]["multi_section"] == {"complex": 1, "simple": 0}
+    assert router["by_rule"] == {"question_marks": 1, "years": 1, "words": 1, "length": 0}
+
+    # Complex answerable: g1 (room 1.0) and f1 (room 0.5), over 5 answerable questions.
+    assert result["ceiling"]["answerable_complex"] == 2
+    assert result["ceiling"]["value"] == pytest.approx(1.5 / 5)
+    assert result["ceiling"]["stops"] is False
+
+    control = result["control"]
+    assert asked == [(("g1", "g2", "f1", "f2", "f4"), 15)]  # answerable only, top 15
+    assert control["recall@5_differs_from_row10"] == 0
+    assert control["all"] == {
+        "n": 5,
+        "row10_recall@5": 0.5,
+        "recall@10": 0.7,
+        "recall@15": 0.8,
+    }
+    assert control["golden"]["recall@10"] == 1.0
+    assert control["financebench"] == {
+        "n": 3,
+        "row10_recall@5": 0.5,
+        "recall@10": 0.5,
+        "recall@15": pytest.approx(0.6667, abs=1e-4),
+    }
+    assert "How did" not in json.dumps(result)  # no question text is kept
+
+
+def test_row12_free_checks_stop_when_the_ceiling_is_below_0_030():
+    search_top, _ = row12_search({q: {1: [1]} for q in ("g1", "g2", "f2", "f4")})
+    # The complex answerable questions already have full recall: nothing to gain.
+    row10 = row12_row10({"g1": 1.0, "g2": 1.0, "f1": 0.99, "f2": 1.0, "f4": 1.0})
+    result = calibrate.row12_free_checks(row12_questions(), row10, search_top=search_top)
+    assert result["ceiling"]["value"] == pytest.approx(0.002)
+    assert result["ceiling"]["stops"] is True
+    assert result["control"]["recall@5_differs_from_row10"] == 1  # f1: 0 found against 0.99
+
+
+def test_row12_free_checks_need_exactly_row_10s_answerable_questions():
+    search_top, _ = row12_search({})
+    row10 = row12_row10({"g1": 0.0, "g2": 1.0, "f1": 0.5, "f2": 1.0})  # f4 is missing
+    with pytest.raises(ValueError, match="exactly the answerable"):
+        calibrate.row12_free_checks(row12_questions(), row10, search_top=search_top)
+
+
+def test_row12_command_writes_counts_and_exits_2_when_the_ceiling_stops(
+    tmp_path, monkeypatch, capsys
+):
+    import eval.datasets
+
+    monkeypatch.setattr(eval.datasets, "load_datasets", lambda names: row12_questions())
+    search_top, _ = row12_search({"g1": {1: [1]}, "f1": {1: [2, 3]}})
+    monkeypatch.setattr(calibrate, "search_top_stored", search_top)
+    for recall, code in (
+        ({"g1": 1.0, "g2": 1.0, "f1": 1.0, "f2": 0.0, "f4": 0.0}, 2),
+        ({"g1": 0.0, "g2": 1.0, "f1": 1.0, "f2": 0.0, "f4": 0.0}, 0),
+    ):
+        row10_file = tmp_path / "row10.json"
+        row10_file.write_text(json.dumps(row12_row10(recall)), encoding="utf-8")
+        argv = ["row12", "free-checks", "--row10-file", str(row10_file)]
+        assert calibrate.main([*argv, "--out-dir", str(tmp_path / "row12")]) == code
+        out = capsys.readouterr().out
+        assert ("STOPS: row 12 ends" in out) is (code == 2)
+        assert "Question" not in out and "revenue" not in out
+    saved = json.loads((tmp_path / "row12" / "free_checks.json").read_text(encoding="utf-8"))
+    assert saved["ceiling"]["stops"] is False

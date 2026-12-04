@@ -16,6 +16,8 @@ calibration", before any label was made. This file carries them out in three com
   row11          row 11, part 1 (rules in eval/ablation.md, "Row 11: settings fixed ..."):
                    free-stage    the checks with no model on row 10's answers ($0, reads only)
                    calibrate     the checking model on the 50 labels; --dry-run, then --yes
+  row12          row 12, part one (rules in eval/ablation.md, "Row 12: settings fixed ..."):
+                   free-checks   router counts, the ceiling and the top-10/15 control ($0)
   fix            the registered judge fix (prompts v2 and f2), in four stages:
                    dry-run    count calls, tokens and dollars; sends nothing
                    design     judge the 30 design answers (decides nothing)
@@ -46,6 +48,7 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import random
 import re
 import subprocess
@@ -2001,6 +2004,160 @@ def run_row11(args: argparse.Namespace) -> int:
     )
 
 
+# --- row 12, part one: the router's free checks ($0, no model, reads only) ------------------------
+
+ROW12_DIR = RESULTS_DIR / "row12"  # ignored by git
+ROW12_FREE_NAME = "free_checks.json"
+CONTROL_KS = (5, 10, 15)  # row 10's top 5, and the control's top 10 and top 15
+
+# The top-15 chunks of each answerable question, by question id (vector search, stored vectors).
+SearchTop = Callable[[Sequence[Any], int], Mapping[str, Sequence[Any]]]
+
+
+def _mean4(values: Sequence[float]) -> float | None:
+    return round(math.fsum(values) / len(values), 4) if values else None
+
+
+def row12_free_checks(
+    questions: Sequence[Any], row10_run: Mapping[str, Any], *, search_top: SearchTop
+) -> dict[str, Any]:
+    """The router counts, the ceiling and its stop rule, and the top-10 and top-15 control.
+
+    Counts and ratios only: no question text is kept or printed.
+    """
+    from eval.metrics import (
+        ROW12_CEILING_MIN,
+        recall_at_k,
+        row12_ceiling,
+        row12_ceiling_stops,
+    )
+    from src.agent.route import COMPLEX, SIMPLE, matched_rules
+
+    router: dict[str, Any] = {
+        "all": {COMPLEX: 0, SIMPLE: 0},
+        "by_set": {},
+        "by_type": {},
+        "by_rule": {"question_marks": 0, "years": 0, "words": 0, "length": 0},
+    }
+    complex_ids = set()
+    for q in questions:
+        rules = matched_rules(q.question)
+        kind = COMPLEX if rules else SIMPLE
+        if rules:
+            complex_ids.add(q.id)
+        for name in rules:
+            router["by_rule"][name] += 1
+        router["all"][kind] += 1
+        for group, key in (("by_set", q.dataset), ("by_type", q.type)):
+            router[group].setdefault(key, {COMPLEX: 0, SIMPLE: 0})[kind] += 1
+
+    answerable = [q for q in questions if not q.is_unanswerable]
+    row10_recall = {r["id"]: r["recall"] for r in row10_run["results"] if not r["is_unanswerable"]}
+    if set(row10_recall) != {q.id for q in answerable}:
+        raise ValueError("row 10's score file does not hold exactly the answerable questions")
+    ceiling = row12_ceiling(row10_recall, complex_ids)
+
+    found = search_top(answerable, max(CONTROL_KS))
+    recall: dict[int, dict[str, float]] = {k: {} for k in CONTROL_KS}
+    for q in answerable:
+        chunks = found[q.id]
+        for k in CONTROL_KS:
+            recall[k][q.id] = recall_at_k(q.document, q.pages, chunks, k)
+    differs = sum(recall[5][q] != r for q, r in row10_recall.items())
+
+    def means(ids: Sequence[str]) -> dict[str, float | None]:
+        out: dict[str, float | None] = {"row10_recall@5": _mean4([row10_recall[q] for q in ids])}
+        for k in CONTROL_KS[1:]:
+            out[f"recall@{k}"] = _mean4([recall[k][q] for q in ids])
+        return out
+
+    sets = sorted({q.dataset for q in answerable})
+    return {
+        "questions": len(questions),
+        "answerable": len(answerable),
+        "router": router,
+        "ceiling": {
+            "answerable_complex": len(complex_ids & set(row10_recall)),
+            "value": ceiling,
+            "minimum": ROW12_CEILING_MIN,
+            "stops": row12_ceiling_stops(ceiling),
+        },
+        "control": {
+            "all": {"n": len(answerable), **means([q.id for q in answerable])},
+            **{
+                d: {
+                    "n": sum(q.dataset == d for q in answerable),
+                    **means([q.id for q in answerable if q.dataset == d]),
+                }
+                for d in sets
+            },
+            "recall@5_differs_from_row10": differs,
+        },
+    }
+
+
+def search_top_stored(questions: Sequence[Any], k: int) -> dict[str, list[Any]]:
+    """Vector search from the stored question vectors, in read-only transactions.
+
+    Nothing is embedded: a question without a stored vector stops the check.
+    """
+    from sqlalchemy import text
+
+    from eval.run import check_workspaces, plan_question_vectors
+    from src.common.db import make_engine, make_session_factory
+    from src.ingestion.cache import EmbeddingCache
+    from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
+    from src.retrieval.vector import as_retrieved, search
+
+    sessions = make_session_factory(make_engine())
+    datasets = list(dict.fromkeys(q.dataset for q in questions))
+    problem = check_workspaces(sessions, datasets)
+    if problem:
+        raise ValueError(problem)
+    plans = plan_question_vectors(list(questions), EmbeddingCache(sessions), TiktokenEncoder())
+    if any(p.missing for p in plans):
+        raise ValueError("a question vector is not stored; nothing is embedded by this check")
+    found: dict[str, list[Any]] = {}
+    for p in plans:
+        with sessions() as session:
+            session.execute(text("SET TRANSACTION READ ONLY"))
+            for q, h in zip(p.questions, p.plan.hashes, strict=True):
+                hits = search(
+                    session,
+                    workspace_id=p.workspace,
+                    query_embedding=p.plan.found[h][0],
+                    embedding_model=EMBEDDING_MODEL,
+                    k=k,
+                )
+                found[q.id] = as_retrieved(hits)
+            session.rollback()
+    return found
+
+
+def run_row12(args: argparse.Namespace) -> int:
+    from eval.datasets import load_datasets
+
+    result = row12_free_checks(
+        load_datasets(DATASETS), _read_json(args.row10_file), search_top=search_top_stored
+    )
+    r = result["router"]
+    print(f"row 12 free checks (no model, $0, reads only): {result['questions']} questions")
+    print("router, all:", r["all"])
+    for group in ("by_set", "by_type", "by_rule"):
+        print(f"router, {group.replace('_', ' ')}:", r[group])
+    c = result["ceiling"]
+    print(
+        f"ceiling: {c['value']:.4f} over {result['answerable']} answerable questions "
+        f"({c['answerable_complex']} complex); stop line 0.030: "
+        f"{'STOPS: row 12 ends' if c['stops'] else 'holds'}"
+    )
+    for name, m in result["control"].items():
+        print(f"control, {name}:", m)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(args.out_dir / ROW12_FREE_NAME, result)
+    return 2 if c["stops"] else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m eval.calibrate", description=__doc__.split("\n")[0]
@@ -2063,6 +2220,11 @@ def build_parser() -> argparse.ArgumentParser:
     r11.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
     r11.add_argument("--out-dir", type=Path, default=ROW11_DIR)
     r11.add_argument("--spend-file", type=Path, default=ROW11_SPEND_FILE)
+
+    r12 = sub.add_parser("row12", help="row 12, part one: the router's free checks")
+    r12.add_argument("step", choices=["free-checks"])
+    r12.add_argument("--row10-file", type=Path, default=ROW10_FULL_FILE)
+    r12.add_argument("--out-dir", type=Path, default=ROW12_DIR)
     return parser
 
 
@@ -2137,6 +2299,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_hand_check(args)
         elif args.command == "row11":
             return run_row11(args)
+        elif args.command == "row12":
+            return run_row12(args)
         elif args.command == "fix":
             return run_fix_stage(
                 load_fix_context(args),

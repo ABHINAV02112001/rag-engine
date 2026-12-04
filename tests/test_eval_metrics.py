@@ -485,3 +485,28 @@ def test_the_number_check_decides_nothing() -> None:
         "parse_failures",
         "valid_citations",
     }
+
+
+# --- row 12, part one: the ceiling --------------------------------------------------------------
+
+
+def test_the_ceiling_counts_only_the_complex_questions_room_to_rise() -> None:
+    from eval.metrics import row12_ceiling
+
+    recall = {"a": 0.0, "b": 0.5, "c": 1.0, "d": 0.25}
+    assert row12_ceiling(recall, {"a", "b", "c"}) == pytest.approx((1.0 + 0.5 + 0.0) / 4)
+    assert row12_ceiling(recall, set()) == 0.0
+    assert row12_ceiling(recall, {"d", "not-answerable"}) == pytest.approx(0.75 / 4)
+    with pytest.raises(ValueError):
+        row12_ceiling({}, {"a"})
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "stops"),
+    [(0.0, True), (0.0299, True), (0.029999999, True), (0.030, False), (0.0301, False)],
+)
+def test_the_ceiling_stop_rule_ends_row_12_below_0_030(ceiling, stops) -> None:
+    from eval.metrics import ROW12_CEILING_MIN, row12_ceiling_stops
+
+    assert ROW12_CEILING_MIN == 0.030
+    assert row12_ceiling_stops(ceiling) is stops
