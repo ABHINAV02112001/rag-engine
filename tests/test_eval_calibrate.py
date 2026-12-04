@@ -1232,7 +1232,7 @@ def hand_files(checks: dict | None = None) -> tuple[dict, dict, dict]:
 def hand_cache(tmp_path: Path, row1: dict, rejudged: dict, row10: dict) -> JudgeCache:
     """The revised judge's cache for both rows, keyed as the judge keys it (v2 and f2)."""
     cache = JudgeCache(tmp_path / "judge_cache.jsonl")
-    questions = fake_questions(row1)
+    questions = fake_questions({"results": row1["results"] + row10["results"]})
     for row, run in (("row1", row1), ("row10", row10)):
         for r in run["results"]:
             if not r["judged"]:
@@ -1562,3 +1562,250 @@ def test_earlier_calibration_marks_are_reported_for_information_only():
         "supported_same": 0,
     }
     assert result["kept"] == calibrate.hand_score(hand_labels(), *hand_files())["kept"]
+
+
+# --- row 11, part 1: the free stage and the checking model's calibration -----------------------
+
+
+class WordCounter:
+    """A tokenizer for tests: one token per word."""
+
+    def encode(self, text: str) -> list[str]:
+        return text.split()
+
+
+def calibration_files(n: int = 50) -> tuple[dict, dict, dict]:
+    """A row 1 run of n judged answers, its v2/f2 verdicts, and labels for all of them."""
+    ids = [f"fb-c{k:02d}" for k in range(n)]
+    row1 = {"results": [_hand_result(q, "CS", "row1") for q in ids]}
+    rejudged = {
+        "verdicts": {
+            q: {"correct": True, "supported": True, "correct_reason": "", "supported_reason": ""}
+            for q in ids
+        }
+    }
+    labels = {
+        "labels": [
+            {"id": q, "correct": True, "supported": k % 2 == 0, "reason": ""}
+            for k, q in enumerate(ids)
+        ]
+    }
+    return labels, row1, rejudged
+
+
+class FakeChecker:
+    """The checking model for tests: agrees with the label on the first ``agree`` questions."""
+
+    def __init__(self, model, labels, *, agree=50, fail_at=None, bad_json_at=()):
+        self.model = model
+        self.supported = {m["id"]: m["supported"] for m in labels["labels"]}
+        self.order = [m["id"] for m in labels["labels"]]
+        self.agree, self.fail_at, self.bad_json_at = agree, fail_at, set(bad_json_at)
+        self.calls = []
+
+    def generate_json(self, system, user, schema, name):
+        from src.generation.llm import LLMError, LLMResult
+
+        qid = re.search(r"Question (fb-c\d+)\?", user).group(1)
+        self.calls.append((qid, name))
+        if self.fail_at is not None and len(self.calls) == self.fail_at:
+            raise LLMError("model call failed: RateLimitError (status 429)")
+        position = self.order.index(qid)
+        verdict = self.supported[qid] if position < self.agree else not self.supported[qid]
+        text = json.dumps({"answer_supported": verdict, "claims": []})
+        if position in self.bad_json_at:
+            text = '{"answer_supported": tr'
+        return LLMResult(text=text, input_tokens=4000, output_tokens=30)
+
+
+def run_calibration(tmp_path, *, model="gpt-5-nano", dry_run=False, yes=True, **fake):
+    labels, row1, rejudged = calibration_files()
+    made = []
+
+    def make_llm(name):
+        made.append(FakeChecker(name, labels, **fake))
+        return made[-1]
+
+    code = calibrate.check_calibration(
+        labels,
+        row1,
+        rejudged,
+        questions=fake_questions(row1),
+        fetch_texts=fake_fetch,
+        cache=hand_cache(tmp_path, row1, rejudged, {"results": []}),
+        model=model,
+        make_llm=make_llm,
+        encoder=WordCounter(),
+        out_dir=tmp_path / "row11",
+        spend_file=tmp_path / "row11_spend.json",
+        dry_run=dry_run,
+        yes=yes,
+    )
+    return code, made
+
+
+def test_the_calibration_dry_run_sends_nothing_and_writes_nothing(tmp_path, capsys):
+    code, made = run_calibration(tmp_path, dry_run=True)
+    out = capsys.readouterr().out
+    assert code == 0 and made == []
+    assert "50 calls" in out and "cap $0.05" in out and "nothing was sent" in out
+    assert not (tmp_path / "row11").exists() and not (tmp_path / "row11_spend.json").exists()
+    assert "Question fb-" not in out and "Answer of" not in out and "Passage text" not in out
+
+
+def test_the_calibration_without_yes_only_shows_the_plan(tmp_path, capsys):
+    code, made = run_calibration(tmp_path, yes=False)
+    assert code == 2 and made == [] and "add --yes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("agree", "passed"), [(50, True), (40, True), (39, False)])
+def test_the_calibration_applies_the_pass_mark(tmp_path, capsys, agree, passed):
+    code, (checker,) = run_calibration(tmp_path, agree=agree)
+    out = capsys.readouterr().out
+    assert code == 0 and len(checker.calls) == 50
+    assert {name for _, name in checker.calls} == {"support_check"}
+    result = json.loads((tmp_path / "row11" / "check_calibration_gpt-5-nano.json").read_text())
+    assert (result["agree"], result["passed"]) == (agree, passed)
+    assert f"agreement on supported: {agree} of 50" in out
+    assert ("PASS" if passed else "FAIL") in out
+    (entry,) = json.loads((tmp_path / "row11_spend.json").read_text())["entries"]
+    assert entry["stage"] == "calibration" and entry["calls"] == 50
+    assert entry["cost_usd"] == pytest.approx(50 * (4000 * 0.05 + 30 * 0.40) / 1e6)
+    assert "Question fb-" not in out and "Answer of" not in out and "Passage text" not in out
+
+
+def test_a_reply_that_does_not_fit_counts_as_a_disagreement(tmp_path):
+    code, _ = run_calibration(tmp_path, bad_json_at={0, 1})
+    result = json.loads((tmp_path / "row11" / "check_calibration_gpt-5-nano.json").read_text())
+    assert code == 0 and result["agree"] == 48 and result["label_check"]["failed"] == 2
+
+
+def test_the_calibration_is_never_run_twice(tmp_path):
+    assert run_calibration(tmp_path)[0] == 0
+    with pytest.raises(ValueError, match="never run twice"):
+        run_calibration(tmp_path)
+
+
+def test_the_scoring_judge_is_refused_as_the_checking_model(tmp_path):
+    with pytest.raises(ValueError, match="scoring judge"):
+        run_calibration(tmp_path, model="gpt-6-luna")
+    assert not (tmp_path / "row11_spend.json").exists()
+
+
+def test_a_substitute_has_its_own_cap_and_a_known_price(tmp_path, monkeypatch, capsys):
+    with pytest.raises(ValueError, match="no known price"):
+        run_calibration(tmp_path, model="some-unpriced-model")
+    monkeypatch.setitem(calibrate.ROW11_CAPS_USD, "substitute", 0.10)
+    run_calibration(tmp_path, model="gpt-6.1-terra", dry_run=True)
+    assert "row 11 substitute" in capsys.readouterr().out
+
+
+def test_the_calibration_stops_before_a_call_that_could_pass_the_cap(tmp_path, monkeypatch, capsys):
+    # A worst case here is about 250 words x $0.05/M + 600 x $0.40/M = $0.00025; each call bills
+    # $0.000212. A cap of $0.0006 leaves room for exactly 2 calls.
+    monkeypatch.setitem(calibrate.ROW11_CAPS_USD, "calibration", 0.0006)
+    code, (checker,) = run_calibration(tmp_path)
+    assert code == 2 and len(checker.calls) == 2
+    assert "stopped" in capsys.readouterr().out
+    assert not (tmp_path / "row11" / "check_calibration_gpt-5-nano.json").exists()
+    (entry,) = json.loads((tmp_path / "row11_spend.json").read_text())["entries"]
+    assert entry["calls"] == 2
+    # A rerun counts what was spent: it stops before paying again.
+    code, (again,) = run_calibration(tmp_path)
+    assert code == 2 and again.calls == []
+
+
+def test_an_api_error_stops_the_calibration_and_is_never_retried(tmp_path, capsys):
+    code, (checker,) = run_calibration(tmp_path, fail_at=3)
+    out = capsys.readouterr().out
+    assert code == 2 and len(checker.calls) == 3  # the failed call was sent once
+    assert "stopped: checking model error: model call failed: RateLimitError (status 429)" in out
+    assert not (tmp_path / "row11" / "check_calibration_gpt-5-nano.json").exists()
+    (entry,) = json.loads((tmp_path / "row11_spend.json").read_text())["entries"]
+    assert entry["calls"] == 2  # the failed call billed nothing
+
+
+def test_the_calibration_checks_the_passages_against_the_judge_cache(tmp_path):
+    labels, row1, rejudged = calibration_files()
+
+    def changed_fetch(chunk_ids, workspaces):
+        texts = fake_fetch(chunk_ids, workspaces)
+        first = sorted(texts)[0]
+        texts[first] = (texts[first][0], "A passage the judge never saw.")
+        return texts
+
+    with pytest.raises(ValueError, match="not the text the judge saw"):
+        calibrate.check_calibration(
+            labels,
+            row1,
+            rejudged,
+            questions=fake_questions(row1),
+            fetch_texts=changed_fetch,
+            cache=hand_cache(tmp_path, row1, rejudged, {"results": []}),
+            model="gpt-5-nano",
+            make_llm=lambda m: pytest.fail("nothing may be sent"),
+            encoder=WordCounter(),
+            out_dir=tmp_path / "row11",
+            spend_file=tmp_path / "row11_spend.json",
+            dry_run=True,
+            yes=False,
+        )
+
+
+def free_stage_run(cs_flagged: int) -> dict:
+    """Row 10 answers: 6 correct and supported, 2 unsupported, 1 "I don't know".
+
+    A claim passes the checks with no model when its number is its cited passage's chunk id.
+    """
+    results = []
+    cases = ["CS"] * 6 + ["CU", "WU", "IDK"]
+    for k, case in enumerate(cases):
+        qid = f"fb-q{k:02d}"
+        r = _hand_result(qid, case, "row10")
+        first_chunk = r["retrieved"][0]["chunk_id"]
+        flagged = (case == "CS" and k < cs_flagged) or case == "WU"
+        number = first_chunk + 1 if flagged else first_chunk
+        r["citations"] = [] if case == "IDK" else [{"claim": f"It is {number}.", "source": 1}]
+        results.append(r)
+    return {"results": results}
+
+
+@pytest.mark.parametrize(("cs_flagged", "stops"), [(3, False), (4, True)])
+def test_the_free_stage_counts_flags_and_applies_stop_rule_1(tmp_path, cs_flagged, stops):
+    row10 = free_stage_run(cs_flagged)
+    result = calibrate.free_stage(
+        row10,
+        questions=fake_questions(row10),
+        fetch_texts=fake_fetch,
+        cache=hand_cache(tmp_path, {"results": []}, {"verdicts": {}}, row10),
+        dry_run=False,
+    )
+    assert result["answers"] == 8  # "I don't know" is not checked
+    assert result["totals"] == {
+        "correct_supported": 6,
+        "correct_unsupported": 1,
+        "wrong_supported": 0,
+        "wrong_unsupported": 1,
+    }
+    assert result["flagged"]["correct_supported"] == cs_flagged
+    assert result["flagged"]["wrong_unsupported"] == 1
+    assert result["flagged"]["correct_unsupported"] == 0
+    assert result["stop_rule_1"]["stops"] is stops
+    assert result["flagged_ids"]["wrong_unsupported"] == ["fb-q07"]
+
+
+def test_the_free_stage_dry_run_reads_nothing(tmp_path):
+    row10 = free_stage_run(0)
+    result = calibrate.free_stage(
+        row10,
+        questions=fake_questions(row10),
+        fetch_texts=lambda *a: pytest.fail("the database may not be read"),
+        cache=JudgeCache(tmp_path / "empty.jsonl"),
+        dry_run=True,
+    )
+    assert result == {"answers": 8, "claims": 8, "passages": 40}
+
+
+def test_row11_refuses_unknown_steps():
+    with pytest.raises(SystemExit):
+        calibrate.main(["row11", "retry"])

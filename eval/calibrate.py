@@ -13,6 +13,9 @@ calibration", before any label was made. This file carries them out in three com
                    prepare       write the page and its key file (reads only; no model call)
                    import-marks  check the downloaded marks; write eval/row10_hand_labels.json
                    score         corrected CS for both rows, the paired change and rule 1
+  row11          row 11, part 1 (rules in eval/ablation.md, "Row 11: settings fixed ..."):
+                   free-stage    the checks with no model on row 10's answers ($0, reads only)
+                   calibrate     the checking model on the 50 labels; --dry-run, then --yes
   fix            the registered judge fix (prompts v2 and f2), in four stages:
                    dry-run    count calls, tokens and dollars; sends nothing
                    design     judge the 30 design answers (decides nothing)
@@ -47,6 +50,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -69,6 +73,29 @@ from eval.judge import (
     make_openai_invoke,
 )
 from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, paired_bootstrap, percentile
+from src.generation.llm import MAX_ANSWER_TOKENS
+from src.generation.verify import (
+    CALIBRATION_PASS_MARK,
+    CALIBRATION_SIZE,
+    CHECK_EFFORT,
+    CHECK_MODEL,
+    CHECK_PROMPT_VERSION,
+    CHECK_SCHEMA,
+    CHECK_SCHEMA_NAME,
+    MAX_MEAN_LATENCY_S,
+    STOP_RULE_1_MAX_CS_FLAGS,
+    CheckResult,
+    Claim,
+    build_check_prompt,
+    calibration_result,
+    flag_counts,
+    free_checks,
+    parse_check_reply,
+    projected_latency,
+    require_checking_model,
+    stop_rule_1,
+    stop_rule_2,
+)
 
 EVAL_DIR = Path(__file__).parent
 RESULTS_DIR = EVAL_DIR / "results"  # ignored by git
@@ -1312,13 +1339,7 @@ def hand_rows(
 
     Row 1's verdicts are the v2/f2 ones from the re-judge, not the v1 ones in its score file.
     """
-    verdicts = rejudged["verdicts"]
-    row1 = {}
-    for a in judged_answers(row1_run):
-        v = verdicts[a.id]
-        row1[a.id] = JudgedAnswer(
-            a.id, a.dataset, a.answer, a.chunk_ids, bool(v["correct"]), bool(v["supported"])
-        )
+    row1 = rejudged_row1(row1_run, rejudged)
     row10 = {a.id: a for a in judged_answers(row10_run)}
     answerable = sorted(r["id"] for r in row10_run["results"] if not r["is_unanswerable"])
     if answerable != sorted(r["id"] for r in row1_run["results"] if not r["is_unanswerable"]):
@@ -1677,6 +1698,309 @@ def run_hand_check(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- row 11, part 1: the free stage and the checking model's calibration ------------------------
+#
+# The settings are in eval/ablation.md, "Row 11: settings fixed before any call". The free stage
+# applies the checks with no model to row 10's saved answers; the calibration asks the checking
+# model about the 50 hand-labelled row 1 answers. Both print counts and question ids only.
+
+ROW11_DIR = RESULTS_DIR / "row11"  # ignored by git
+ROW11_SPEND_FILE = RESULTS_DIR / "row11_spend.json"
+ROW11_CAPS_USD = {"calibration": 0.05, "substitute": 0.10}
+FREE_STAGE_NAME = "free_stage.json"
+CHECK_OUTPUT_TOKENS_LOW = 50  # the low cost estimate: a short JSON verdict
+
+
+def rejudged_row1(
+    row1_run: Mapping[str, Any], rejudged: Mapping[str, Any]
+) -> dict[str, JudgedAnswer]:
+    """Row 1's judged answers with the v2/f2 verdicts of the re-judge, by question id."""
+    verdicts = rejudged["verdicts"]
+    answers = {}
+    for a in judged_answers(row1_run):
+        v = verdicts[a.id]
+        answers[a.id] = JudgedAnswer(
+            a.id, a.dataset, a.answer, a.chunk_ids, bool(v["correct"]), bool(v["supported"])
+        )
+    return answers
+
+
+def _checked_items(
+    ids: Sequence[str],
+    answers: Mapping[str, JudgedAnswer],
+    *,
+    questions: Mapping[str, tuple[str, str]],
+    fetch_texts: FetchTexts,
+    cache: JudgeCache,
+) -> list[PageItem]:
+    """Each answer with its question, reference and passages, read from the database read-only
+    and checked against the revised judge's own cache keys: the exact text the judge saw."""
+    workspaces = {c: WORKSPACES[answers[q].dataset] for q in ids for c in answers[q].chunk_ids}
+    texts = fetch_texts(sorted(workspaces), workspaces)
+    items = page_items(list(ids), answers, questions, texts)
+    check_against_judge_cache(
+        items, answers, cache, HAND_JUDGE_MODEL, HAND_JUDGE_EFFORT, revised=True
+    )
+    return items
+
+
+def row10_claims(row10_run: Mapping[str, Any]) -> dict[str, list[Claim]]:
+    return {
+        r["id"]: [Claim(c["claim"], int(c["source"])) for c in r.get("citations", [])]
+        for r in row10_run["results"]
+    }
+
+
+def free_stage(
+    row10_run: Mapping[str, Any],
+    *,
+    questions: Mapping[str, tuple[str, str]],
+    fetch_texts: FetchTexts,
+    cache: JudgeCache,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Apply the checks with no model to row 10's answers that are not "I don't know"."""
+    answers = {a.id: a for a in judged_answers(row10_run)}
+    claims = row10_claims(row10_run)
+    plan = {
+        "answers": len(answers),
+        "claims": sum(len(claims[q]) for q in answers),
+        "passages": len({c for a in answers.values() for c in a.chunk_ids}),
+    }
+    if dry_run:
+        return plan
+    items = _checked_items(
+        sorted(answers), answers, questions=questions, fetch_texts=fetch_texts, cache=cache
+    )
+    flags = {i.id: not all(free_checks(claims[i.id], i.passages)) for i in items}
+    categories = {q: answers[q].group for q in answers}
+    counts = flag_counts(flags, categories)
+    totals = {c: sum(1 for g in categories.values() if g == c) for c in counts}
+    return {
+        **plan,
+        "totals": totals,
+        "flagged": counts,
+        "flagged_ids": {
+            c: sorted(q for q, f in flags.items() if f and categories[q] == c) for c in counts
+        },
+        "stop_rule_1": {
+            "correct_supported_flagged": counts["correct_supported"],
+            "allowed": STOP_RULE_1_MAX_CS_FLAGS,
+            "stops": stop_rule_1(counts["correct_supported"]),
+        },
+    }
+
+
+def read_row11_spend(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"caps_usd": ROW11_CAPS_USD, "entries": []}
+    return _read_json(path)
+
+
+def row11_spent(path: Path, stage: str) -> float:
+    return sum(e["cost_usd"] for e in read_row11_spend(path)["entries"] if e["stage"] == stage)
+
+
+def record_row11_spend(path: Path, entry: Mapping[str, Any]) -> None:
+    ledger = read_row11_spend(path)
+    ledger["entries"].append(dict(entry))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(path, ledger)
+
+
+def calibration_file(out_dir: Path, model: str) -> Path:
+    return out_dir / f"check_calibration_{model}.json"
+
+
+def check_calibration(
+    labels: Mapping[str, Any],
+    row1_run: Mapping[str, Any],
+    rejudged: Mapping[str, Any],
+    *,
+    questions: Mapping[str, tuple[str, str]],
+    fetch_texts: FetchTexts,
+    cache: JudgeCache,
+    model: str,
+    make_llm: Callable[[str], Any],
+    encoder: Any,
+    out_dir: Path,
+    spend_file: Path,
+    dry_run: bool,
+    yes: bool,
+) -> int:
+    """Ask the checking model about the 50 labelled answers and apply the pass mark.
+
+    Prints the plan first (calls, tokens, cost range, cap). Sends nothing on --dry-run or without
+    --yes. Each call is sent once; the cap is checked before every call; the first API error stops
+    the run; the money spent is recorded even then. A calibration is never run twice.
+    """
+    from eval.answer_cache import BudgetExceeded
+    from eval.run import CappedAnswerLLM
+    from src.generation.llm import LLMError, llm_cost_usd
+
+    require_checking_model(model)
+    if llm_cost_usd(model, 0, 0) is None:
+        raise ValueError(f"no known price for {model}, so the cap cannot be enforced")
+    stage = "calibration" if model == CHECK_MODEL else "substitute"
+    cap = ROW11_CAPS_USD[stage]
+    result_path = calibration_file(out_dir, model)
+    if result_path.exists():
+        raise ValueError(f"{result_path.name} already exists: a calibration is never run twice")
+
+    marks = labels["labels"]
+    if len(marks) != CALIBRATION_SIZE:
+        raise ValueError(f"the labels file has {len(marks)} labels, not {CALIBRATION_SIZE}")
+    answers = rejudged_row1(row1_run, rejudged)
+    ids = [m["id"] for m in marks]
+    items = _checked_items(ids, answers, questions=questions, fetch_texts=fetch_texts, cache=cache)
+    prompts = [build_check_prompt(i.question, i.passages, i.answer, []) for i in items]
+    tokens = sum(len(encoder.encode(s)) + len(encoder.encode(u)) for s, u in prompts)
+    n = len(prompts)
+    low = llm_cost_usd(model, tokens, n * CHECK_OUTPUT_TOKENS_LOW) or 0.0
+    high = llm_cost_usd(model, tokens, n * MAX_ANSWER_TOKENS) or 0.0
+    spent_before = row11_spent(spend_file, stage)
+    print(
+        f"row 11 {stage} ({model}, effort {CHECK_EFFORT}, prompt {CHECK_PROMPT_VERSION}): "
+        f"{n} calls, {tokens:,} input tokens: ${low:.4f} to ${high:.4f}; "
+        f"spent on this stage so far ${spent_before:.4f}; cap ${cap:.2f}"
+    )
+    if dry_run:
+        print("nothing was sent and no file was written")
+        return 0
+    if not yes:
+        print("add --yes to send these calls")
+        return 2
+
+    llm = CappedAnswerLLM(make_llm(model), encoder, cap_usd=cap, spent_before=spent_before)
+    pairs: list[tuple[bool, CheckResult | None]] = []
+    seconds: list[float] = []
+    outcome = 0
+    try:
+        for (system, user), mark in zip(prompts, marks, strict=True):
+            started = time.perf_counter()
+            reply = llm.generate_json(system, user, CHECK_SCHEMA, CHECK_SCHEMA_NAME)
+            seconds.append(time.perf_counter() - started)
+            pairs.append((bool(mark["supported"]), parse_check_reply(reply.text, 0)))
+    except BudgetExceeded as exc:
+        print(f"stopped: {exc}; nothing was retried")
+        outcome = 2
+    except LLMError as exc:
+        print(f"stopped: checking model error: {exc}; nothing was retried")
+        outcome = 2
+    finally:
+        record_row11_spend(
+            spend_file,
+            {
+                "stage": stage,
+                "model": model,
+                "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "calls": llm.calls,
+                "input_tokens": llm.input_tokens,
+                "output_tokens": llm.output_tokens,
+                "cost_usd": round(llm.spent, 6),
+            },
+        )
+    if outcome:
+        return outcome
+
+    result = calibration_result(pairs)
+    mean_seconds = sum(seconds) / len(seconds)
+    result.update(
+        {
+            "model": model,
+            "reasoning_effort": CHECK_EFFORT,
+            "prompt_version": CHECK_PROMPT_VERSION,
+            "mean_seconds_per_call": round(mean_seconds, 3),
+            "projected_mean_latency_s": round(projected_latency(mean_seconds), 3),
+            "stop_rule_2_stops": stop_rule_2(mean_seconds),
+            "spent_usd": round(llm.spent, 6),
+            "checks": [
+                {"id": qid, "check": None if c is None else c.answer_supported}
+                for qid, (_, c) in zip(ids, pairs, strict=True)
+            ],
+        }
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(result_path, result)
+    counts = result["label_check"]
+    print(
+        f"agreement on supported: {result['agree']} of {result['answers']} "
+        f"(pass mark {CALIBRATION_PASS_MARK}): {'PASS' if result['passed'] else 'FAIL'}"
+    )
+    print(
+        "label/check: yes/yes {yes_yes}, yes/no {yes_no}, no/yes {no_yes}, no/no {no_no}, "
+        "failed checks {failed}".format(**counts)
+    )
+    print(
+        f"mean time per call {mean_seconds:.2f} s; projected mean latency "
+        f"{result['projected_mean_latency_s']:.2f} s (stop rule 2 line {MAX_MEAN_LATENCY_S} s): "
+        f"{'STOPS' if result['stop_rule_2_stops'] else 'holds'}"
+    )
+    print(f"spent ${llm.spent:.4f} of ${cap:.2f}; wrote {result_path}")
+    return 0
+
+
+def run_row11(args: argparse.Namespace) -> int:
+    from eval.datasets import load_datasets
+
+    questions = {q.id: (q.question, q.expected_answer or "") for q in load_datasets(DATASETS)}
+    cache = JudgeCache(args.judge_cache)
+    if args.step == "free-stage":
+        result = free_stage(
+            _read_json(args.row10_file),
+            questions=questions,
+            fetch_texts=fetch_chunk_texts,
+            cache=cache,
+            dry_run=args.dry_run,
+        )
+        print(
+            f"row 11 free stage (no model, $0): {result['answers']} answers, "
+            f"{result['claims']} claims, {result['passages']} passages to read (read-only)"
+        )
+        if args.dry_run:
+            print("nothing was read from the database and no file was written")
+            return 0
+        print("answers by row 10's judge category:", result["totals"])
+        print("flagged by the checks with no model:", result["flagged"])
+        for category, ids in result["flagged_ids"].items():
+            if ids:
+                print(f"  {category}: {', '.join(ids)}")
+        rule = result["stop_rule_1"]
+        print(
+            f"stop rule 1: {rule['correct_supported_flagged']} correct-and-supported answers "
+            f"flagged (at most {rule['allowed']}): {'STOPS' if rule['stops'] else 'holds'}"
+        )
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(args.out_dir / FREE_STAGE_NAME, result)
+        return 2 if rule["stops"] else 0
+
+    from src.common.config import get_settings
+    from src.generation.llm import OpenAILLM
+    from src.ingestion.chunking import TiktokenEncoder
+
+    def make_llm(model: str) -> Any:
+        key = get_settings().openai_api_key
+        if key is None:
+            raise ValueError("OPENAI_API_KEY is not set in .env")
+        return OpenAILLM(key, model, CHECK_EFFORT, max_retries=0)
+
+    return check_calibration(
+        _read_json(args.labels),
+        _read_json(args.row1_file),
+        _read_json(args.rejudged),
+        questions=questions,
+        fetch_texts=fetch_chunk_texts,
+        cache=cache,
+        model=args.model,
+        make_llm=make_llm,
+        encoder=TiktokenEncoder(),
+        out_dir=args.out_dir,
+        spend_file=args.spend_file,
+        dry_run=args.dry_run,
+        yes=args.yes,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m eval.calibrate", description=__doc__.split("\n")[0]
@@ -1726,6 +2050,19 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
     h.add_argument("--labels", type=Path, default=HAND_LABELS_FILE)
     h.add_argument("--out-dir", type=Path, default=HAND_DIR)
+
+    r11 = sub.add_parser("row11", help="row 11, part 1: the free stage and the calibration")
+    r11.add_argument("step", choices=["free-stage", "calibrate"])
+    r11.add_argument("--dry-run", action="store_true", help="count and price; send nothing")
+    r11.add_argument("--yes", action="store_true", help="calibrate: confirm the paid calls")
+    r11.add_argument("--model", default=CHECK_MODEL, help="calibrate: the checking model")
+    r11.add_argument("--row1-file", type=Path, default=ROW1_RUN_FILE)
+    r11.add_argument("--rejudged", type=Path, default=CALIBRATION_DIR / ROW1_REJUDGED_NAME)
+    r11.add_argument("--row10-file", type=Path, default=ROW10_FULL_FILE)
+    r11.add_argument("--labels", type=Path, default=LABELS_FILE)
+    r11.add_argument("--judge-cache", type=Path, default=JUDGE_CACHE_FILE)
+    r11.add_argument("--out-dir", type=Path, default=ROW11_DIR)
+    r11.add_argument("--spend-file", type=Path, default=ROW11_SPEND_FILE)
     return parser
 
 
@@ -1798,6 +2135,8 @@ def main(argv: list[str] | None = None) -> int:
             _write_json(out, result)
         elif args.command == "hand-check":
             return run_hand_check(args)
+        elif args.command == "row11":
+            return run_row11(args)
         elif args.command == "fix":
             return run_fix_stage(
                 load_fix_context(args),

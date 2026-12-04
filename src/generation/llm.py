@@ -16,6 +16,7 @@ PRICES_PER_MILLION: dict[str, tuple[float, float]] = {
     "gpt-6.1-terra": (1.00, 5.00),
     "gpt-6.2-sol": (2.00, 10.00),
     "gpt-6-luna": (0.10, 0.50),
+    "gpt-5-nano": (0.05, 0.40),  # the checking model of row 11, as in the judge's price table
 }
 # A cap on the length of one answer, so a single reply can never run up a large bill.
 MAX_ANSWER_TOKENS = 600
