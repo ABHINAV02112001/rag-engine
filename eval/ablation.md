@@ -1950,6 +1950,53 @@ first API error stops the run. Expected cost about $0.36 to $0.60.
    dropped answer is made of its passing claims are fixed here. Two stop points are added before
    the registered ones (after the free stage and after the calibration).
 
+### Row 11: free stage and calibration results
+
+Both ran on 2026-12-04 from commit `8f8a7a3`, after the settings were committed in `408ef86`.
+Results (local, git-ignored): `eval/results/row11/free_stage.json`,
+`eval/results/row11/check_calibration_gpt-5-nano.json` and `eval/results/row11_spend.json`.
+
+**The free stage (no model, $0).** The checks with no model were applied to row 10's 117 answers
+that are not "I don't know": 197 claims, 152 of them with numbers (346 numbers in all), against 397
+passages read from the database in a read-only transaction and matched to the judge's cache keys.
+
+| Row 10 judge category | Answers | Flagged by the checks with no model |
+| --- | --- | --- |
+| Correct but unsupported | 12 | 6 |
+| Wrong and unsupported | 15 | 6 |
+| **Without support, total** | **27** | **12** |
+| Correct and supported | 79 | 9 |
+| Wrong but supported | 11 | 3 |
+| **All** | **117** | **24** |
+
+The 9 correct-and-supported answers flagged: `fb-01351`, `fb-03031`, `fb-03282`, `fb-03471`,
+`fb-04254`, `fb-04854`, `fb-07507`, `fb-08135` and `fed-10`. Stop rule 1 fired (9 against at most
+3). By the decision that followed, the checks with no model are reported only and do not send an
+answer back, and row 11 went on to the calibration.
+
+**The calibration of the checking model: failed.** `gpt-5-nano`, reasoning effort `minimal`,
+prompt `c1`, on the 50 hand-labelled row 1 answers, each call sent once.
+
+| | Checking model: supported | Checking model: not supported |
+| --- | --- | --- |
+| Label: supported | 5 | 38 |
+| Label: not supported | 1 | 6 |
+
+It agreed with the labels on 11 of the 50, against a pass mark of 40. No reply was a failed check.
+It said "not supported" for 38 of the 43 answers labelled supported. The mean time per call was
+1.08 s, which projects a mean latency of 4.61 s per question (stop rule 2 holds against 5.0 s). It
+spent $0.0117 of the $0.05 cap (50 calls; 225,379 input and 1,160 output tokens billed).
+
+**What happens next.** Row 11 is stopped. Under the registered rule, the next step is a decision:
+test at most one substitute checking model on the same 50 labels with the same prompt and pass
+mark, under a cap of $0.10, or end row 11 without a result. No substitute has been tested. The
+other model in the price table that is not the scoring judge, `gpt-5.4-mini`, would cost about
+$0.17 for the input of the 50 calls alone, above that cap.
+
+**Decision: row 11 ends here without a result.** No substitute checking model was tested. For
+comparison, the pass mark of 40 of 50 compares with 35 of 50 for the revised scoring judge (`f2`)
+on the same labels. The 30 extra unanswerable questions and the 10 re-labels are dropped.
+
 ### Row 12: agent loop (fixed settings)
 
 A rule-based router decides whether a question is simple (no rewriting) or complex (rewritten, or
