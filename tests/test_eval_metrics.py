@@ -510,3 +510,177 @@ def test_the_ceiling_stop_rule_ends_row_12_below_0_030(ceiling, stops) -> None:
 
     assert ROW12_CEILING_MIN == 0.030
     assert row12_ceiling_stops(ceiling) is stops
+
+
+# --- row 12 control: the keep rule ----------------------------------------------------------------
+
+
+def control_case(
+    *, cs=85, correct=91, golden_correct=39, refused=8, parse_failures=0, valid=100, cs_ids=None
+):
+    """189 answerable results paired with row 10 (79 CS, 91 correct), and 8 unanswerable ones.
+
+    The first 39 answerable questions are golden. Answers are correct for the first ``correct``
+    (golden ones beyond ``golden_correct`` are made wrong) and supported for the first ``cs`` of
+    those, unless ``cs_ids`` names them. One answer carries 100 citations, ``valid`` of them valid.
+    """
+    from src.common.types import Citation
+
+    ids = [f"q{i:03d}" for i in range(189)]
+    baseline = {q: (i < 79, i < 91) for i, q in enumerate(ids)}
+    supported = set(cs_ids) if cs_ids is not None else set(ids[:cs])
+    results = []
+    for i, q in enumerate(ids):
+        golden = i < 39
+        is_correct = i < correct and not (golden and i >= golden_correct)
+        results.append(
+            result(
+                id=q,
+                dataset="golden" if golden else "financebench",
+                correct=is_correct,
+                faithful=q in supported,
+                judged=True,
+            )
+        )
+    results[-1] = results[-1].model_copy(
+        update={
+            "citations": [
+                Citation(claim="c", source=1, page=1, valid=n < valid) for n in range(100)
+            ]
+        }
+    )
+    for j in range(8):
+        results.append(result(id=f"u{j}", is_unanswerable=True, recall=None, abstained=j < refused))
+    for j in range(parse_failures):
+        results[j] = results[j].model_copy(update={"parse_failed": True})
+    return results, baseline
+
+
+def control_checks(results, baseline, cost=0.009, latency=3.5):
+    from eval.metrics import row12_control_rules
+
+    return row12_control_rules(results, baseline, mean_cost_usd=cost, mean_latency_s=latency)
+
+
+def test_the_control_rule_holds_when_every_line_holds() -> None:
+    rule = control_checks(*control_case())
+    assert rule["kept"] and set(rule["checks"]) == {
+        "cs",
+        "golden_correct",
+        "unanswerable_refused",
+        "parse_failures",
+        "valid_citations",
+        "cost_and_latency",
+        "correct",
+    }
+    assert rule["correct_change"]["mean"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(("cs", "holds"), [(85, True), (84, False)])
+def test_control_cs_needs_6_more_than_row_10(cs, holds) -> None:
+    assert control_checks(*control_case(cs=cs))["checks"]["cs"] is holds
+
+
+def test_control_cs_fails_when_the_interval_reaches_0_even_at_85() -> None:
+    # 85 CS answers, but 26 gained and 20 lost against row 10: the interval is not above 0.
+    ids = [f"q{i:03d}" for i in range(20, 105)]
+    rule = control_checks(*control_case(cs_ids=ids, correct=105))
+    assert rule["scores"]["cs"] == 85
+    assert rule["cs_change"]["low"] <= 0 and rule["checks"]["cs"] is False
+
+
+@pytest.mark.parametrize(("golden", "holds"), [(36, True), (35, False)])
+def test_control_golden_correct_at_least_36(golden, holds) -> None:
+    assert control_checks(*control_case(golden_correct=golden))["checks"]["golden_correct"] is holds
+
+
+@pytest.mark.parametrize(("refused", "holds"), [(7, True), (6, False)])
+def test_control_refuses_at_least_7_of_8(refused, holds) -> None:
+    rule = control_checks(*control_case(refused=refused))
+    assert rule["checks"]["unanswerable_refused"] is holds
+
+
+@pytest.mark.parametrize(("failures", "holds"), [(2, True), (3, False)])
+def test_control_allows_at_most_2_parse_failures(failures, holds) -> None:
+    rule = control_checks(*control_case(parse_failures=failures))
+    assert rule["checks"]["parse_failures"] is holds
+
+
+@pytest.mark.parametrize(("valid", "holds"), [(95, True), (94, False)])
+def test_control_needs_95_percent_valid_citations(valid, holds) -> None:
+    assert control_checks(*control_case(valid=valid))["checks"]["valid_citations"] is holds
+
+
+@pytest.mark.parametrize(
+    ("cost", "latency", "holds"),
+    [
+        (0.012, 6.0, True),
+        (0.0121, 3.0, False),
+        (0.009, 6.01, False),
+        (None, 3.0, False),
+        (0.009, None, False),
+    ],
+)
+def test_control_cost_and_latency_limits(cost, latency, holds) -> None:
+    checks = control_checks(*control_case(), cost=cost, latency=latency)["checks"]
+    assert checks["cost_and_latency"] is holds
+
+
+@pytest.mark.parametrize(("correct", "holds"), [(91, True), (90, False)])
+def test_control_correct_stays_at_least_row_10s_91(correct, holds) -> None:
+    rule = control_checks(*control_case(cs=79, correct=correct))
+    assert rule["checks"]["correct"] is holds
+
+
+def test_a_parse_failure_is_never_counted_correct_by_the_control() -> None:
+    results, baseline = control_case(correct=92)
+    results[50] = results[50].model_copy(update={"parse_failed": True})  # one of the 92
+    assert control_checks(results, baseline)["checks"]["correct"] is True  # 91 left
+    results[51] = results[51].model_copy(update={"parse_failed": True})
+    assert control_checks(results, baseline)["checks"]["correct"] is False
+
+
+@pytest.mark.parametrize(
+    ("scores", "broken"),
+    [
+        ({"golden_correct": 36, "unanswerable_refused": 7, "parse_failures": 2}, []),
+        (
+            {"golden_correct": 35, "unanswerable_refused": 7, "parse_failures": 2},
+            ["golden_correct"],
+        ),
+        (
+            {"golden_correct": 39, "unanswerable_refused": 6, "parse_failures": 0},
+            ["unanswerable_refused"],
+        ),
+        (
+            {"golden_correct": 39, "unanswerable_refused": 8, "parse_failures": 3},
+            ["parse_failures"],
+        ),
+    ],
+)
+def test_the_control_pilot_stops_when_it_already_breaks_a_rule(scores, broken) -> None:
+    from eval.metrics import row12_control_pilot_breaks
+
+    assert row12_control_pilot_breaks(scores) == broken
+
+
+def test_answers_citing_ranks_6_to_10() -> None:
+    from eval.metrics import answers_citing_ranks
+    from src.common.types import Citation
+
+    def cited(qid, *sources, **changes):
+        return result(
+            id=qid,
+            citations=[Citation(claim="c", source=s, page=1, valid=s <= 10) for s in sources],
+            **changes,
+        )
+
+    results = [
+        cited("a", 1, 6),  # counts
+        cited("b", 10),  # counts
+        cited("c", 5),
+        cited("d", 11),  # not shown: an invalid citation does not count
+        cited("e", 7, abstained=True),  # "I don't know" is not an answer given
+        cited("f"),
+    ]
+    assert answers_citing_ranks(results) == {"answers_given": 5, "citing": 2, "share": 0.4}

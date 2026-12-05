@@ -47,7 +47,7 @@ class Citation(BaseModel):
     """One claim of a cited answer (row 10 onward) and the passage it cites."""
 
     claim: str
-    source: int  # the source number the model gave: 1 to 5 for the passages shown
+    source: int  # the source number the model gave: 1 to k for the k passages shown
     page: int  # the page the model gave
     chunk_id: int | None = None  # the cited passage's chunk id; None if the source is not shown
     valid: bool = False  # the source number is one of the passages shown

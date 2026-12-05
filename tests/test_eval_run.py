@@ -1722,6 +1722,7 @@ class FakeCitedAnswerLLM:
     users: list[str] = []
     retries: list[int] = []
     fail_on: str | None = None  # a word in the question that makes the call fail
+    cite_source = 1  # the source number every claim cites
 
     def __init__(self, key, model, effort, max_retries=3) -> None:
         FakeCitedAnswerLLM.instances += 1
@@ -1744,7 +1745,9 @@ class FakeCitedAnswerLLM:
             text = json.dumps(
                 {
                     "answer": "It is 42.",
-                    "claims": [{"claim": "It is 42.", "source": 1, "page": 1}],
+                    "claims": [
+                        {"claim": "It is 42.", "source": FakeCitedAnswerLLM.cite_source, "page": 1}
+                    ],
                 }
             )
         return LLMResult(text=text, input_tokens=4000, output_tokens=60)
@@ -1775,6 +1778,7 @@ def row10(naive, engine, monkeypatch):
     FakeCitedAnswerLLM.instances = FakeCitedAnswerLLM.calls = 0
     FakeCitedAnswerLLM.users, FakeCitedAnswerLLM.retries = [], []
     FakeCitedAnswerLLM.fail_on = None
+    FakeCitedAnswerLLM.cite_source = 1
     JUDGE_SEEN.clear()
     JUDGE_RETRIES.clear()
     JUDGE_FAILS[0] = False
@@ -2034,3 +2038,209 @@ def test_evaluate_can_stop_on_the_first_error():
     assert Failing.calls == 1
     recorded = evaluate(Failing(), questions, 5, None)  # the default records and goes on
     assert [r.error for r in recorded] == ["LLMError", "LLMError"]
+
+
+# --- row 12 control: ten passages ----------------------------------------------------------------
+
+
+def ten_hits(n=10):
+    from src.retrieval.vector import SearchHit
+
+    return [
+        SearchHit(
+            chunk_id=100 + r,
+            document="DOC",
+            pages=(r,),
+            text=f"Passage {r} says 1{r}.",
+            distance=r / 100,
+            rank=r,
+        )
+        for r in range(1, n + 1)
+    ]
+
+
+def test_the_control_prompt_labels_sources_1_to_10_with_the_v2_system_prompt():
+    from src.generation.answer import SYSTEM_PROMPT_V2, build_prompt_v2
+
+    system, user = build_prompt_v2("What?", ten_hits())
+    assert system == SYSTEM_PROMPT_V2  # prompt v2, byte for byte
+    labels = [line for line in user.splitlines() if line.startswith("[Source ")]
+    assert labels == [f"[Source {r}: DOC, page {r}]" for r in range(1, 11)]
+    assert user.endswith("\n\nQuestion: What?")
+
+
+@pytest.mark.parametrize(
+    ("source", "shown", "valid"), [(7, 10, True), (10, 10, True), (11, 10, False), (7, 5, False)]
+)
+def test_a_citation_is_valid_only_if_its_source_was_shown(source, shown, valid):
+    from src.generation.answer import cite
+
+    (c,) = cite([("It is 17.", source, 7)], ten_hits(shown))
+    assert c.valid is valid
+    assert c.chunk_id == (100 + source if valid else None)
+
+
+def test_the_control_cache_key_holds_the_number_of_passages():
+    settings = Settings(_env_file=None)
+    row10 = run_module.graph_key_parts(
+        settings, "eval-golden", GraphSettings(steps=frozenset({"citation"}))
+    )
+    control = run_module.graph_key_parts(
+        settings, "eval-golden", GraphSettings(k=10, steps=frozenset({"citation"}))
+    )
+    assert (row10["pipeline"], row10["k"]) == ("graph+citation", 5)
+    assert (control["pipeline"], control["k"]) == ("graph+citation+k10", 10)
+    assert control["prompt_version"] == row10["prompt_version"] == "v2"
+    assert control["system_prompt_sha256"] == row10["system_prompt_sha256"]
+
+
+@pytest.fixture
+def control(row10, engine, session):
+    """Row 10's test wiring, with 10 more chunks per workspace so that 10 passages exist."""
+    for workspace in ("eval-golden", "eval-financebench"):
+        store_chunks(
+            session,
+            workspace=workspace,
+            document="docX",
+            model=EMBEDDING_MODEL,
+            chunks=[(blend(0, 2, 0.79 - j / 100), [3 + j], f"More text {j}.") for j in range(10)],
+        )
+    return row10
+
+
+def control_args(tmp_path, stage, *extra):
+    return row10_args(tmp_path, stage, "-k", "10", *extra)
+
+
+def control_report(tmp_path, stage):
+    newest = sorted(tmp_path.glob(f"*_graph-citation-k10-{stage}.json"))[-1]
+    return json.loads(newest.read_text(encoding="utf-8"))
+
+
+def control_baseline_file(tmp_path):
+    """Row 10's full run, made up for the test questions: g-1 and f-1 correct and supported."""
+    results = []
+    for q in ROW10_QUESTIONS:
+        ok = q.id in {"g-1", "f-1"}
+        results.append(
+            {
+                "id": q.id,
+                "dataset": q.dataset,
+                "document": q.document,
+                "type": q.type,
+                "is_unanswerable": q.is_unanswerable,
+                "abstained": q.is_unanswerable,
+                "answer_text": "",
+                "retrieved": [],
+                "correct": None if q.is_unanswerable else ok,
+                "faithful": ok if not q.is_unanswerable else None,
+            }
+        )
+    path = tmp_path / "row10_full.json"
+    path.write_text(json.dumps({"results": results}), encoding="utf-8")
+    return path
+
+
+def test_the_control_dry_run_counts_ten_passages_and_sends_nothing(control, tmp_path, capsys):
+    out_dir = tmp_path / "out"
+    assert main(control_args(out_dir, "pilot", "--dry-run")) == 0
+    out = capsys.readouterr().out
+    assert "row 12 control (ten passages), stage pilot: 3 questions, 10 passages each" in out
+    assert "cap $0.60" in out and "nothing was sent" in out
+    assert FakeCitedAnswerLLM.instances == 0 and JUDGE_SEEN == []
+    assert not out_dir.exists()
+    assert main(control_args(out_dir, "full", "--dry-run")) == 0
+    assert "cap $1.90" in capsys.readouterr().out
+
+
+def test_the_control_pilot_then_full_run(control, tmp_path, capsys, monkeypatch):
+    out_dir = tmp_path / "out"
+    # Row 10's answers are in the cache first: none may be served to the control.
+    assert main(row10_args(out_dir, "pilot", "--yes")) == 0
+    assert FakeCitedAnswerLLM.calls == 3
+    FakeCitedAnswerLLM.cite_source = 7
+    capsys.readouterr()
+
+    assert main(control_args(out_dir, "pilot", "--yes")) == 0
+    out = capsys.readouterr().out
+    assert FakeCitedAnswerLLM.calls == 6  # three new answers: nothing came from row 10's cache
+    pilot = control_report(out_dir, "pilot")
+    assert pilot["run"]["pipeline_details"]["cache_label"] == "graph+citation+k10"
+    # The answer model saw 10 sources; the judge's support check saw the same 10 passages.
+    assert FakeCitedAnswerLLM.users[-1].count("[Source ") == 10
+    assert "[Source 10: docX, page 10]" in FakeCitedAnswerLLM.users[-1]
+    faith = [u for u in JUDGE_SEEN[2:] if "<passage number=" in u]
+    assert faith and all(u.count("<passage number=") == 10 for u in faith)
+    results = {r["id"]: r for r in pilot["results"]}
+    assert len(results["g-1"]["retrieved"]) == 10
+    (citation,) = results["g-1"]["citations"]
+    assert citation["source"] == 7 and citation["valid"]
+    diag = pilot["diagnostics"]["row12_control"]
+    assert diag["cites_rank_6_to_10"] == {"answers_given": 1, "citing": 1, "share": 1.0}
+    assert diag["passages"] == {"answer_model": 10, "judge_support": 10, "row10": 5}
+    assert diag["recall"] == {"n": 2, "recall@5": 1.0, "recall@10": 1.0}
+    # The test data are tiny: 1 of 2 golden correct, 1 of 1 unanswerable refused.
+    assert diag["pilot_breaks"] == ["golden_correct", "unanswerable_refused"]
+    assert "rule" not in diag
+    assert "support (faithfulness, U, CS) was judged against the 10 passages" in out
+    assert "the row cannot pass, it already breaks: golden_correct" in out
+
+    baseline = control_baseline_file(tmp_path)
+    assert main(control_args(out_dir, "full", "--yes", "--row10-file", str(baseline))) == 0
+    out = capsys.readouterr().out
+    full = control_report(out_dir, "full")
+    rule = full["diagnostics"]["row12_control"]["rule"]
+    assert set(rule["checks"]) == {
+        "cs",
+        "golden_correct",
+        "unanswerable_refused",
+        "parse_failures",
+        "valid_citations",
+        "cost_and_latency",
+        "correct",
+    }
+    assert "correct_change" in rule and "correct change (reported only)" in out
+    # Its own spend file, its own stages; row 10's ledger holds row 10's pilot only.
+    ledger = json.loads((out_dir / "row12_control_spend.json").read_text(encoding="utf-8"))
+    assert [e["stage"] for e in ledger["entries"]] == ["pilot", "full"]
+    assert ledger["caps_usd"] == {"pilot": 0.60, "full": 1.90}
+    row10_ledger = json.loads((out_dir / "row10_spend.json").read_text(encoding="utf-8"))
+    assert [e["stage"] for e in row10_ledger["entries"]] == ["pilot"]
+    for q in ROW10_QUESTIONS:
+        assert q.question not in out
+
+
+def test_the_control_full_run_reads_row_10_before_any_call(control, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        main(control_args(tmp_path / "out", "full", "--yes", "--row10-file", str(tmp_path / "x")))
+    assert FakeCitedAnswerLLM.calls == 0
+
+
+def test_the_control_stops_before_a_call_that_could_pass_its_cap(
+    control, tmp_path, capsys, monkeypatch
+):
+    # Word-counted worst case about $0.0031; each fake answer bills $0.0043: room for one.
+    monkeypatch.setitem(run_module.ROW12C_CAPS_USD, "pilot", 0.006)
+    out_dir = tmp_path / "out"
+    assert main(control_args(out_dir, "pilot", "--yes")) == 2
+    assert "stopped" in capsys.readouterr().out
+    assert FakeCitedAnswerLLM.calls == 1 and JUDGE_SEEN == []
+    assert list(out_dir.glob("*_graph-citation-k10-pilot.json")) == []
+    (entry,) = json.loads((out_dir / "row12_control_spend.json").read_text("utf-8"))["entries"]
+    assert entry["answer_calls"] == 1
+    assert main(control_args(out_dir, "pilot", "--yes")) == 2  # a rerun counts what was spent
+    assert FakeCitedAnswerLLM.calls == 1
+
+
+def test_an_api_error_stops_the_control(control, tmp_path, capsys):
+    FakeCitedAnswerLLM.fail_on = "BROKEN"
+    out_dir = tmp_path / "out"
+    assert main(control_args(out_dir, "pilot", "--yes")) == 2
+    assert "stopped: answer model error" in capsys.readouterr().out
+    assert FakeCitedAnswerLLM.calls == 2 and FakeCitedAnswerLLM.retries == [0]
+    assert list(out_dir.glob("*_graph-citation-k10-pilot.json")) == []
+
+
+def test_only_5_and_10_passages_have_a_cited_row(control, tmp_path, capsys):
+    assert main(row10_args(tmp_path / "out", "pilot", "-k", "7", "--dry-run")) == 2
+    assert "row 12 control a k of 10" in capsys.readouterr().out

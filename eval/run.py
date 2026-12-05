@@ -57,10 +57,14 @@ from eval.judge import build_prompt_v2 as build_judge_prompt_v2
 from eval.judge_base import Judge
 from eval.metrics import (
     QuestionResult,
+    answers_citing_ranks,
     citation_summary,
+    is_correct_and_supported,
     recall_at_k,
     reciprocal_rank,
     row10_rules,
+    row12_control_pilot_breaks,
+    row12_control_rules,
     row_scores,
     summarize,
     summarize_by,
@@ -96,7 +100,7 @@ from src.generation.llm import (
     StructuredLLM,
     llm_cost_usd,
 )
-from src.generation.naive import NaivePipeline
+from src.generation.naive import TOP_K, NaivePipeline
 from src.ingestion.cache import CachePlan, EmbeddingCache, embed_with_cache, text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.embedder import EMBEDDING_MODELS, EmbeddingResult, OpenAIEmbedder
@@ -802,6 +806,8 @@ GRAPH_CAP_USD = 0.01
 GRAPH_RETRIEVAL_EXCEPTIONS = frozenset({"nist-02", "fb-01488", "fb-00552"})
 ROW1_RUN_FILE = RESULTS_DIR / "20261129T045027Z_golden+financebench_naive.json"
 ROW1_REJUDGED_FILE = RESULTS_DIR / "calibration" / "row1_rejudged_v2_f2.json"
+# Row 10's full run: the baseline of the row 12 control.
+ROW10_SCORE_FILE = RESULTS_DIR / "20261204T173323Z_golden+financebench_graph-citation-full.json"
 JUDGE_KINDS = ("v1", "f1", "v2", "f2")
 
 
@@ -1317,6 +1323,30 @@ ROW10_STAGES: dict[str, tuple[str, ...]] = {
 }
 ROW10_CAPS_USD = {"pilot": 0.35, "full": 1.50}
 ROW10_SPEND_NAME = "row10_spend.json"
+
+# The row 12 control: row 10's pipeline with the top 10 passages instead of 5. Its settings,
+# rule and caps are in eval/ablation.md, "Row 12 control: ten passages, settings fixed before
+# any call". Its stages are row 10's, with their own caps and spend file.
+ROW12C_K = 10
+ROW12C_CAPS_USD = {"pilot": 0.60, "full": 1.90}
+ROW12C_SPEND_NAME = "row12_control_spend.json"
+
+
+@dataclass(frozen=True)
+class CitedRow:
+    """A row run through the graph with citations, in a pilot and a full stage."""
+
+    title: str
+    k: int
+    caps_usd: dict[str, float]
+    spend_name: str
+
+
+ROW10 = CitedRow("row 10 (answers with citations)", TOP_K, ROW10_CAPS_USD, ROW10_SPEND_NAME)
+ROW12_CONTROL = CitedRow(
+    "row 12 control (ten passages)", ROW12C_K, ROW12C_CAPS_USD, ROW12C_SPEND_NAME
+)
+CITED_ROWS = {row.k: row for row in (ROW10, ROW12_CONTROL)}
 ROW10_JUDGE_MODEL = "gpt-6-luna"
 ROW10_JUDGE_EFFORT = "none"
 JUDGE_OUTPUT_TOKENS_LOW = 50  # as in the judge fix's estimates
@@ -1382,23 +1412,36 @@ class DryRunCitedLLM(DryRunLLM):
         return LLMResult(text=reply, input_tokens=result.input_tokens, output_tokens=0)
 
 
-def read_row10_spend(out_dir: Path) -> dict[str, Any]:
-    path = out_dir / ROW10_SPEND_NAME
+def read_row10_spend(out_dir: Path, row: CitedRow = ROW10) -> dict[str, Any]:
+    path = out_dir / row.spend_name
     if not path.exists():
-        return {"caps_usd": ROW10_CAPS_USD, "entries": []}
+        return {"caps_usd": row.caps_usd, "entries": []}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def row10_spent(out_dir: Path, stage: str) -> float:
+def row10_spent(out_dir: Path, stage: str, row: CitedRow = ROW10) -> float:
     """What this stage has already spent, over every earlier run of it."""
-    return sum(e["cost_usd"] for e in read_row10_spend(out_dir)["entries"] if e["stage"] == stage)
+    entries = read_row10_spend(out_dir, row)["entries"]
+    return sum(e["cost_usd"] for e in entries if e["stage"] == stage)
 
 
-def record_row10_spend(out_dir: Path, entry: dict[str, Any]) -> None:
-    ledger = read_row10_spend(out_dir)
+def record_row10_spend(out_dir: Path, entry: dict[str, Any], row: CitedRow = ROW10) -> None:
+    ledger = read_row10_spend(out_dir, row)
     ledger["entries"].append(entry)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ROW10_SPEND_NAME).write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    (out_dir / row.spend_name).write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+
+def row10_baseline(row10_file: Path) -> dict[str, tuple[bool, bool]]:
+    """Row 10's full run, per answerable question: (correct and supported, correct)."""
+    results = json.loads(row10_file.read_text(encoding="utf-8"))["results"]
+    baseline = {}
+    for data in results:
+        r = QuestionResult.model_validate(data)
+        if not r.is_unanswerable:
+            correct = r.correct is True and not r.parse_failed
+            baseline[r.id] = (is_correct_and_supported(r), correct)
+    return baseline
 
 
 def row10_baseline_cs(row1_file: Path, rejudged_file: Path) -> dict[str, bool]:
@@ -1519,8 +1562,9 @@ class _CitedRun:
         llm: Any,
         read_only: bool,
         cap_usd: float,
+        k: int = TOP_K,
     ) -> None:
-        graph_settings = GraphSettings(steps=frozenset({"citation"}))
+        graph_settings = GraphSettings(k=k, steps=frozenset({"citation"}))
         self.graph = GraphPipeline(
             session_factory=sessions,
             workspace_id=workspace,
@@ -1540,9 +1584,11 @@ class _CitedRun:
         )
 
 
-def print_row10_plan(stage: str, plan: Row10Plan, model: str, spent: float, cap: float) -> None:
+def print_row10_plan(
+    stage: str, plan: Row10Plan, model: str, spent: float, cap: float, row: CitedRow = ROW10
+) -> None:
     n = sum(plan.questions.values())
-    print(f"row 10 (answers with citations), stage {stage}: {n} questions")
+    print(f"{row.title}, stage {stage}: {n} questions, {row.k} passages each")
     for dataset in plan.questions:
         print(
             f"  {dataset}: {plan.questions[dataset]} questions, {plan.answers_cached[dataset]} "
@@ -1565,6 +1611,21 @@ def print_row10_plan(stage: str, plan: Row10Plan, model: str, spent: float, cap:
         print(f"question vectors not stored: {plan.vectors_missing} (this run never embeds)")
 
 
+def control_recall(
+    results: list[QuestionResult], questions: Mapping[str, EvalQuestion], k: int
+) -> dict[str, float | None]:
+    """Reported only: recall@5 and recall@k of the passages shown, over the answerable questions."""
+    answerable = [r for r in results if not r.is_unanswerable]
+
+    def mean_at(cut: int) -> float | None:
+        values = [
+            recall_at_k(r.document, questions[r.id].pages, r.retrieved, cut) for r in answerable
+        ]
+        return round(sum(values) / len(values), 4) if values else None
+
+    return {"n": len(answerable), "recall@5": mean_at(TOP_K), f"recall@{k}": mean_at(k)}
+
+
 def run_cited(
     stage: str,
     *,
@@ -1574,11 +1635,18 @@ def run_cited(
     dry_run: bool,
     compare_to: Path,
     rejudged_file: Path,
+    row10_file: Path = ROW10_SCORE_FILE,
 ) -> int:
-    """Row 10, one stage. Returns 0 when the stage finished (or the dry run found no problem)."""
-    if k != 5:
-        print("row 10 uses row 1's k of 5")
+    """Row 10 (k 5) or the row 12 control (k 10), one stage. Returns 0 when the stage finished
+    (or the dry run found no problem)."""
+    row = CITED_ROWS.get(k)
+    if row is None:
+        print("row 10 uses row 1's k of 5, and the row 12 control a k of 10")
         return 2
+    control = row is ROW12_CONTROL
+    baseline: dict[str, tuple[bool, bool]] | None = None
+    if control and stage == "full":  # read before any call: the rule needs it at the end
+        baseline = row10_baseline(row10_file)
     settings = get_settings()
     datasets = list(ROW10_STAGES[stage])
     questions = [q for q in load_datasets(list(DATASET_FILES)) if q.dataset in datasets]
@@ -1588,8 +1656,8 @@ def run_cited(
     if problem:
         print(problem)
         return 2
-    cap = ROW10_CAPS_USD[stage]
-    spent_before = row10_spent(out_dir, stage)
+    cap = row.caps_usd[stage]
+    spent_before = row10_spent(out_dir, stage, row)
     answers = AnswerCache(out_dir / "answer_cache.jsonl")
     verdicts = JudgeCache(out_dir / "judge_cache.jsonl")
     vector_plans = {
@@ -1624,6 +1692,7 @@ def run_cited(
             llm=dry,
             read_only=True,
             cap_usd=float("inf"),
+            k=k,
         )
         for q in (q for q in questions if q.dataset == dataset):
             plan.questions[dataset] += 1
@@ -1642,7 +1711,7 @@ def run_cited(
             plan.judge_cached += cached
             plan.judge_calls += calls
             plan.judge_input_tokens += tokens
-    print_row10_plan(stage, plan, settings.answer_model, spent_before, cap)
+    print_row10_plan(stage, plan, settings.answer_model, spent_before, cap, row)
     if plan.vectors_missing:
         print("stopped: every question vector must be stored first; nothing was sent")
         return 2
@@ -1683,6 +1752,7 @@ def run_cited(
                 llm=llm,
                 read_only=False,
                 cap_usd=cap,
+                k=k,
             )
             group = [q for q in questions if q.dataset == dataset]
             results.extend(evaluate(runs[dataset].cached, group, k, None, stop_on_error=True))
@@ -1725,6 +1795,7 @@ def run_cited(
                 "judge_cost_usd": round(judge_spent, 6),
                 "cost_usd": round(llm.spent + judge_spent, 6),
             },
+            row,
         )
     if outcome:
         print("no score file was written")
@@ -1742,7 +1813,22 @@ def run_cited(
         "scores": scores,
         "citations": citing,
     }
-    if stage == "full":
+    if control:
+        row10["passages"] = {"answer_model": k, "judge_support": k, "row10": TOP_K}
+        row10["cites_rank_6_to_10"] = answers_citing_ranks(results, TOP_K + 1, k)
+        row10["recall"] = control_recall(results, by_id, k)
+        if stage == "full":
+            assert baseline is not None
+            summary = summarize(results)
+            row10["rule"] = row12_control_rules(
+                results,
+                baseline,
+                mean_cost_usd=summary["mean_cost_usd_per_question"],
+                mean_latency_s=summary["mean_latency_seconds"],
+            )
+        else:
+            row10["pilot_breaks"] = row12_control_pilot_breaks(scores)
+    elif stage == "full":
         row10["rule"] = row10_rules(results, row10_baseline_cs(compare_to, rejudged_file))
     judge_info = {
         "model": ROW10_JUDGE_MODEL,
@@ -1758,14 +1844,14 @@ def run_cited(
     pipeline_info = {
         **new_pipeline_info(settings, k),
         "graph_steps": ["citation"],
-        "cache_label": "graph+citation",
+        "cache_label": cache_label(GraphSettings(k=k, steps=frozenset({"citation"}))),
         "prompt_version": ANSWER_PROMPT_VERSION_V2,
         "cache_hits": sum(r.cached.cache_hits for r in runs.values()),
         "cache_misses": sum(r.cached.cache_misses for r in runs.values()),
         "spent_this_run_usd": round(llm.spent, 6),
         "reported_cost_usd": round(sum(r.cached.cost_so_far() or 0.0 for r in runs.values()), 6),
     }
-    name = f"graph-citation-{stage}"
+    name = f"graph-citation-{stage}" if not control else f"graph-citation-k{k}-{stage}"
     report = build_report(
         results,
         pipeline_name=name,
@@ -1774,11 +1860,12 @@ def run_cited(
         judge_info=judge_info,
         started=started,
         pipeline_info=pipeline_info,
-        diagnostics={"row10": row10},
+        diagnostics={"row12_control" if control else "row10": row10},
     )
     write_report(report, out_dir, started, datasets, name)
     print(
-        f"row 10 {stage}: CS {scores['cs']} of {scores['answerable']}, U {scores['u']}, golden "
+        f"{row.title.split(' (')[0]} {stage}: CS {scores['cs']} of {scores['answerable']}, "
+        f"U {scores['u']}, correct {scores['correct']}, golden "
         f"correct {scores['golden_correct']} of {scores['golden_answerable']}, unanswerable "
         f"refused {scores['unanswerable_refused']} of {scores['unanswerable']}, parse failures "
         f"{scores['parse_failures']}, valid citations {citing['valid']} of {citing['citations']}"
@@ -1787,14 +1874,42 @@ def run_cited(
         f"numbers in claims (reported only): {citing['numbers_found_in_cited_passage']} of "
         f"{citing['numbers']} found in the cited passage"
     )
+    if control:
+        print(
+            f"support (faithfulness, U, CS) was judged against the {k} passages shown here, "
+            f"and against {TOP_K} in row 10"
+        )
+        ranks = row10["cites_rank_6_to_10"]
+        rec = row10["recall"]
+        print(
+            f"reported only: {ranks['citing']} of {ranks['answers_given']} answers cite a passage "
+            f"ranked 6 to {k}; recall@5 {rec['recall@5']}, recall@{k} {rec[f'recall@{k}']}"
+        )
+        if "pilot_breaks" in row10:
+            broken = row10["pilot_breaks"]
+            print(
+                "pilot: "
+                + (
+                    "the row cannot pass, it already breaks: " + ", ".join(broken)
+                    if broken
+                    else "no rule of the pilot is broken"
+                )
+            )
     if "rule" in row10:
         rule = row10["rule"]
         failing = [name for name, ok in rule["checks"].items() if not ok]
+        held = f"all {len(rule['checks'])} hold"
         print(
-            f"keep rule: {'all five hold' if rule['kept'] else 'fails: ' + ', '.join(failing)}; "
+            f"keep rule: {held if rule['kept'] else 'fails: ' + ', '.join(failing)}; "
             f"CS change {rule['cs_change']['mean']:+.4f} "
             f"(95% interval {rule['cs_change']['low']:+.4f} to {rule['cs_change']['high']:+.4f})"
         )
+        if "correct_change" in rule:
+            c = rule["correct_change"]
+            print(
+                f"correct change (reported only) {c['mean']:+.4f} "
+                f"(95% interval {c['low']:+.4f} to {c['high']:+.4f})"
+            )
     print(
         f"spent this run ${llm.spent + judge_spent:.4f}; this stage in all "
         f"${spent_before + llm.spent + judge_spent:.4f} of ${cap:.2f}"
@@ -2144,13 +2259,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--stage",
         choices=list(ROW10_STAGES),
         default=None,
-        help="row 10: the pilot (golden questions, cap $0.35) or the full run (cap $1.50)",
+        help="row 10 (k 5): the pilot (golden questions, cap $0.35) or the full run (cap "
+        "$1.50); the row 12 control (-k 10): pilot cap $0.60, full run cap $1.90",
     )
     parser.add_argument(
         "--compare-to",
         type=Path,
         default=ROW1_RUN_FILE,
         help="graph check: the score file to reproduce (default: row 1's)",
+    )
+    parser.add_argument(
+        "--row10-file",
+        type=Path,
+        default=ROW10_SCORE_FILE,
+        help="row 12 control: row 10's full run, the baseline of its keep rule",
     )
     parser.add_argument(
         "--rejudged",
@@ -2209,6 +2331,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             compare_to=args.compare_to,
             rejudged_file=args.rejudged,
+            row10_file=args.row10_file,
         )
     if args.stage is not None:
         parser.error("--stage is for row 10: add --pipeline graph --steps citation")

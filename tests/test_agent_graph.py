@@ -294,3 +294,27 @@ def test_an_empty_workspace_still_abstains_without_a_call_with_citations_on(fact
     graph, llm = cited_graph(factory, v2_reply())
     answer = graph.answer("q?")
     assert answer.abstained and answer.text == ABSTAIN_REPLY and llm.json_calls == []
+
+
+# --- row 12 control: the number of passages is part of the cache label --------------------------
+
+
+@pytest.mark.parametrize(
+    ("k", "steps", "label"),
+    [
+        (5, {"citation"}, "graph+citation"),  # row 10's label: its saved answers stay served
+        (10, {"citation"}, "graph+citation+k10"),
+        (5, set(), "naive"),
+        (10, set(), "naive+k10"),
+    ],
+)
+def test_the_cache_label_names_any_number_of_passages_but_5(k, steps, label):
+    assert cache_label(GraphSettings(k=k, steps=frozenset(steps))) == label
+
+
+@pytest.mark.parametrize("k", [1, 4, 6, 10, 15])
+def test_the_label_never_stays_the_same_when_the_number_of_passages_differs(k):
+    for steps in (frozenset(), frozenset({"citation"})):
+        assert cache_label(GraphSettings(k=k, steps=steps)) != cache_label(
+            GraphSettings(steps=steps)
+        )

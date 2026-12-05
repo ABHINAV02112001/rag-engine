@@ -60,10 +60,15 @@ class GraphSettings:
 
 
 def cache_label(settings: GraphSettings) -> str:
-    """The answer-cache label: "naive" only while every new step is off."""
-    if not settings.steps:
-        return BASELINE_LABEL
-    return "graph+" + "+".join(sorted(settings.steps))
+    """The answer-cache label: "naive" only while every new step is off and k is row 1's 5.
+
+    Any other number of passages is named in the label ("graph+citation+k10"), so answers
+    written from a different number of passages are never served to each other.
+    """
+    label = BASELINE_LABEL if not settings.steps else "graph+" + "+".join(sorted(settings.steps))
+    if settings.k != TOP_K:
+        label += f"+k{settings.k}"
+    return label
 
 
 class GraphState(TypedDict, total=False):

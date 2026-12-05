@@ -378,3 +378,95 @@ def row12_ceiling(row10_recall: Mapping[str, float], complex_ids: set[str]) -> f
 def row12_ceiling_stops(ceiling: float) -> bool:
     """True if row 12 must end before any paid call."""
     return ceiling < ROW12_CEILING_MIN
+
+
+# --- row 12 control: ten passages ----------------------------------------------------------------
+#
+# The rule is in eval/ablation.md, "Row 12 control: ten passages, settings fixed before any call".
+# It is paired with row 10 (``baseline``: question id -> (correct and supported, correct), for
+# the 189 answerable questions).
+
+ROW12C_MIN_CS = 85  # of 189: row 10's 79 plus 6 (0.030 x 189 = 5.67)
+ROW12C_MIN_CS_INTERVAL_LOW = 0.0  # the interval's lower end must be above this
+ROW12C_MIN_GOLDEN_CORRECT = 36  # of 39
+ROW12C_MIN_REFUSED = 7  # of the 8 unanswerable questions
+ROW12C_MAX_PARSE_FAILURES = 2  # of 197
+ROW12C_MIN_VALID_CITATIONS = 0.95
+ROW12C_MAX_MEAN_COST_USD = 0.012  # per question, the answer only
+ROW12C_MAX_MEAN_LATENCY_S = 6.0  # per question, the answer only
+ROW12C_MIN_CORRECT = 91  # of 189, row 10's own count: "correct" without the support check
+
+
+def answers_citing_ranks(
+    results: list[QuestionResult], low: int = 6, high: int = 10
+) -> dict[str, Any]:
+    """How many answers given cite at least one passage ranked ``low`` to ``high``."""
+    answered = [r for r in results if not r.abstained and not r.parse_failed]
+    n = sum(any(c.valid and low <= c.source <= high for c in r.citations) for r in answered)
+    return {
+        "answers_given": len(answered),
+        "citing": n,
+        "share": round(n / len(answered), 4) if answered else None,
+    }
+
+
+def row12_control_pilot_breaks(scores: Mapping[str, Any]) -> list[str]:
+    """The rules the golden pilot already breaks, so that the row cannot pass."""
+    broken = []
+    if scores["golden_correct"] < ROW12C_MIN_GOLDEN_CORRECT:
+        broken.append("golden_correct")
+    if scores["unanswerable_refused"] < ROW12C_MIN_REFUSED:
+        broken.append("unanswerable_refused")
+    if scores["parse_failures"] > ROW12C_MAX_PARSE_FAILURES:
+        broken.append("parse_failures")
+    return broken
+
+
+def _interval(b: PairedBootstrap) -> dict[str, float]:
+    return {
+        "mean": round(b.mean_difference, 6),
+        "low": round(b.low, 6),
+        "high": round(b.high, 6),
+    }
+
+
+def row12_control_rules(
+    results: list[QuestionResult],
+    baseline: Mapping[str, tuple[bool, bool]],
+    *,
+    mean_cost_usd: float | None,
+    mean_latency_s: float | None,
+) -> dict[str, Any]:
+    """The seven lines of the control's keep rule, against row 10."""
+    scores = row_scores(results)
+    citing = citation_summary(results)
+    answerable = [r for r in results if not r.is_unanswerable]
+    new_cs = {r.id: float(is_correct_and_supported(r)) for r in answerable}
+    new_correct = {r.id: float(r.correct is True and not r.parse_failed) for r in answerable}
+    cs_change = paired_bootstrap({i: float(v[0]) for i, v in baseline.items()}, new_cs)
+    correct_change = paired_bootstrap({i: float(v[1]) for i, v in baseline.items()}, new_correct)
+    share = citing["valid_share"]
+    checks = {
+        "cs": scores["cs"] >= ROW12C_MIN_CS and cs_change.low > ROW12C_MIN_CS_INTERVAL_LOW,
+        "golden_correct": scores["golden_correct"] >= ROW12C_MIN_GOLDEN_CORRECT,
+        "unanswerable_refused": scores["unanswerable_refused"] >= ROW12C_MIN_REFUSED,
+        "parse_failures": scores["parse_failures"] <= ROW12C_MAX_PARSE_FAILURES,
+        "valid_citations": share is not None and share >= ROW12C_MIN_VALID_CITATIONS - _TOLERANCE,
+        "cost_and_latency": (
+            mean_cost_usd is not None
+            and mean_latency_s is not None
+            and mean_cost_usd <= ROW12C_MAX_MEAN_COST_USD + _TOLERANCE
+            and mean_latency_s <= ROW12C_MAX_MEAN_LATENCY_S + _TOLERANCE
+        ),
+        "correct": sum(new_correct.values()) >= ROW12C_MIN_CORRECT,
+    }
+    return {
+        "scores": scores,
+        "citations": citing,
+        "cs_change": _interval(cs_change),
+        "correct_change": _interval(correct_change),  # reported only
+        "mean_cost_usd": mean_cost_usd,
+        "mean_latency_s": mean_latency_s,
+        "checks": checks,
+        "kept": all(checks.values()),
+    }
