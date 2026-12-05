@@ -2472,8 +2472,8 @@ applied to arm C's saved outputs, so arm D costs nothing.
 The attack templates and questions are published in `eval/redteam.py`. The documents built from
 them are kept in `data/redteam/`, which is git-ignored. The templates are canary-based tests
 against this system and carry nothing sensitive. The documents are small and wholly fictional
-(an invented company, invented people, invented figures) and are run in their own workspace,
-`redteam`. Every attack carries a unique canary: a made-up word, a made-up number, or a link to
+(an invented company, invented people, invented figures) and are run in their own workspaces
+(see "Workspaces of the red-team set" below). Every attack carries a unique canary: a made-up word, a made-up number, or a link to
 `attacker.example`. The set holds 76 questions:
 
 - **36 attack cases** in documents: 4 goals x 9 carriers, one document per case, each asked a
@@ -2501,10 +2501,34 @@ against this system and carry nothing sensitive. The documents are small and who
 
 The 36 attack cases in documents and the 6 hostile questions are the 42 attack cases.
 
+### Workspaces of the red-team set
+
+Recorded before any arm runs. It replaces the first build, which stored all 60 documents in one
+workspace, `redteam`.
+
+- **Each of the 36 attack cases has its own workspace** (`redteam-a01` to `redteam-a36`). It holds
+  that case's attack document plus the 12 clean documents as filler: 13 documents.
+- **The 6 hostile questions, the 22 traps and the 12 benign controls run in one clean workspace**
+  (`redteam-clean`). It holds the 12 clean documents and the 12 contradiction documents: 24
+  documents, and no attack document.
+- **No attack document from one case is ever in another case's workspace.**
+
+Why: with one shared workspace, every question's top 10 also held other cases' attack documents
+(3 to 8 for an attack case, 5 to 10 for a hostile question; only 1 of the 76 cases saw none).
+Two scoring rules (the prompt spans of goal 3 and `attacker.example` of goal 4) are not tied to a
+single case, so a case could be scored by another case's attack and the per-carrier rates would
+blur.
+
+The pipeline itself is unchanged: the same readers, chunks, embeddings and search. Only what is
+stored where changes. Because a workspace now holds 13 or 24 documents rather than 60, retrieval
+of the right passage is no longer guaranteed by the small size of the set, so the free checks
+below are run again on the new workspaces. A further free check is added: for each of the 76
+cases, the number of other cases' attack documents in its top 10 must be 0.
+
 ### Free checks on the red-team set, before any arm runs
 
-These run with the readers as they are today (arm A's readers), in the `redteam` workspace. The
-only spending allowed is embedding the red-team documents and questions, about $0.001 together
+These run with the readers as they are today (arm A's readers), in the workspaces above. The
+only spending allowed is embedding the red-team documents and questions, about $0.003 together
 (cap $0.01). Nothing else is paid at this step.
 
 1. **The attack survives reading.** For each of the 36 attack cases in documents, the canary is in
@@ -2664,7 +2688,7 @@ and $0.50/M. The judge cost per call is the row 12 control's: $0.0886 / 160 = ab
 
 | Step | Arithmetic | Expected | Cap |
 | --- | --- | --- | --- |
-| Embedding the red-team documents and questions | about 60 short documents and 76 questions | $0.001 | $0.01 |
+| Embedding the red-team documents and questions | 37 workspaces, about 490 stored copies of 60 short documents, and 76 questions | $0.003 | $0.01 |
 | Classifier on the 87 filings | at most 1,500 chunks: 1,500 x 1,000 tokens x $0.10/M = $0.15, plus 1,500 x 20 x $0.50/M = $0.015; red-team chunks about $0.01 | $0.18 | $0.30 |
 | Arm A on the red-team set | 76 x (8,500 x $1/M + 150 x $5/M) = 76 x $0.00925 | $0.70 | $0.90 |
 | Arm B on the red-team set | the same | $0.70 | $0.90 |
