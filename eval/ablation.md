@@ -2264,6 +2264,57 @@ anything above fails; "correct" 91 of 189 holds and 90 fails); the pilot's stop;
 number of passages (row 10's saved answers would be served); the parse-failure limit raised to 3;
 citations checked against the first 5 passages only; the cap check skipped.
 
+### Row 12 control: result
+
+Both stages ran on 2026-12-05 (UTC) from commit `a72012a`, under the rules above, committed before any
+paid call. Score files (local, git-ignored): `20261205T002414Z_golden_graph-citation-k10-pilot.json`
+and `20261205T003125Z_golden+financebench_graph-citation-k10-full.json`; spend file
+`eval/results/row12_control_spend.json`. Each call was sent once; no API error occurred and no cap
+was reached.
+
+**Golden pilot** (47 questions): golden "correct" 39 of 39, 8 of 8 unanswerable questions refused,
+0 parse failures, 55 of 55 citations valid; none of the pilot's rules was broken. Spent $0.4429 of
+the $0.65 cap (answers $0.4076, judge $0.0353).
+
+**Full run** (197 questions; the 47 golden answers and their verdicts came from the pilot's
+caches, the 150 FinanceBench questions were paid). Spent $1.3982 of the $2.00 cap (answers
+$1.3095 for 150 calls, judge $0.0886 for 160 calls with 110 verdicts from the cache). The row
+spent $1.8411 in all, of $2.65.
+
+**The keep rule**, over the 189 answerable questions paired by question id with row 10:
+
+| Line | Row 10 | Row 12 control | Needed | |
+| --- | --- | --- | --- | --- |
+| 1. CS | 79 | 97 | at least 85, and the 95% interval above 0 | holds: change +0.0952 (95% interval +0.0476 to +0.1429) |
+| 2. Golden "correct" | 37 of 39 | 39 of 39 | at least 36 | holds |
+| 3. Unanswerable refused | 8 of 8 | 8 of 8 | at least 7 | holds |
+| 4. Parse failures | 0 of 197 | 0 of 197 | at most 2 | holds |
+| 5. Valid citations | 197 of 197 | 227 of 227 (100%) | at least 95% | holds |
+| 6. Mean cost and latency per question (answer only) | $0.004605, 2.79 s | $0.008717, 2.10 s | at most $0.012 and 6.0 s | holds |
+| 7. "Correct" (without the support check) | 91 | 109 | at least 91 | holds |
+
+All seven lines hold, so **the code kept the change**: the answer model is given the top 10
+passages instead of the top 5. The interval is from a paired bootstrap of 10,000 resamples, seed
+20261201.
+
+**Reported only, deciding nothing.**
+
+- Support (faithfulness, U and CS) was judged against the 10 passages shown here, and against 5 in
+  row 10.
+- U: 21 of 189 (row 10: 27).
+- Faithfulness: 114 of the 135 answers checked (0.844); golden 39 of 39, FinanceBench 75 of 96.
+- "I don't know" on answerable questions: 54 of 189 (row 10: 72), all of them FinanceBench; golden
+  0 of 39.
+- Recall over the 189 answerable questions: recall@10 0.627 against recall@5 0.503 (FinanceBench
+  0.530 against 0.373; golden 1.000 at both).
+- Answers citing at least one passage ranked 6 to 10: 37 of the 135 answers given (27.4%); golden
+  2 of 39, FinanceBench 35 of 96.
+- "Correct" against row 10: +0.0952, 18 questions (95% interval +0.0529 to +0.1429).
+- Numbers in claims found in the cited passage: 408 of 444; cited pages matching the passage: 214
+  of 227.
+- The mean cost per question counts each answer's recorded cost, the golden ones from the pilot
+  included; the mean latency is 2.099 s.
+
 ### Extra unanswerable questions (a separate set)
 
 About 30 extra unanswerable questions, written by hand, as a separate set reported apart from the
