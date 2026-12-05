@@ -1328,7 +1328,7 @@ ROW10_SPEND_NAME = "row10_spend.json"
 # rule and caps are in eval/ablation.md, "Row 12 control: ten passages, settings fixed before
 # any call". Its stages are row 10's, with their own caps and spend file.
 ROW12C_K = 10
-ROW12C_CAPS_USD = {"pilot": 0.60, "full": 1.90}
+ROW12C_CAPS_USD = {"pilot": 0.65, "full": 2.00}
 ROW12C_SPEND_NAME = "row12_control_spend.json"
 
 
@@ -2260,7 +2260,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(ROW10_STAGES),
         default=None,
         help="row 10 (k 5): the pilot (golden questions, cap $0.35) or the full run (cap "
-        "$1.50); the row 12 control (-k 10): pilot cap $0.60, full run cap $1.90",
+        "$1.50); the row 12 control (-k 10): pilot cap $0.65, full run cap $2.00",
     )
     parser.add_argument(
         "--compare-to",

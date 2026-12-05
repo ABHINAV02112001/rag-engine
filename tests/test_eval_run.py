@@ -2146,11 +2146,11 @@ def test_the_control_dry_run_counts_ten_passages_and_sends_nothing(control, tmp_
     assert main(control_args(out_dir, "pilot", "--dry-run")) == 0
     out = capsys.readouterr().out
     assert "row 12 control (ten passages), stage pilot: 3 questions, 10 passages each" in out
-    assert "cap $0.60" in out and "nothing was sent" in out
+    assert "cap $0.65" in out and "nothing was sent" in out
     assert FakeCitedAnswerLLM.instances == 0 and JUDGE_SEEN == []
     assert not out_dir.exists()
     assert main(control_args(out_dir, "full", "--dry-run")) == 0
-    assert "cap $1.90" in capsys.readouterr().out
+    assert "cap $2.00" in capsys.readouterr().out
 
 
 def test_the_control_pilot_then_full_run(control, tmp_path, capsys, monkeypatch):
@@ -2203,7 +2203,7 @@ def test_the_control_pilot_then_full_run(control, tmp_path, capsys, monkeypatch)
     # Its own spend file, its own stages; row 10's ledger holds row 10's pilot only.
     ledger = json.loads((out_dir / "row12_control_spend.json").read_text(encoding="utf-8"))
     assert [e["stage"] for e in ledger["entries"]] == ["pilot", "full"]
-    assert ledger["caps_usd"] == {"pilot": 0.60, "full": 1.90}
+    assert ledger["caps_usd"] == {"pilot": 0.65, "full": 2.00}
     row10_ledger = json.loads((out_dir / "row10_spend.json").read_text(encoding="utf-8"))
     assert [e["stage"] for e in row10_ledger["entries"]] == ["pilot"]
     for q in ROW10_QUESTIONS:
