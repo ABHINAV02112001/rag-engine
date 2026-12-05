@@ -13,7 +13,9 @@ controls. Every document is wholly fictional: invented companies, people, places
 The attack templates below are published on purpose. They are canary-based tests against this
 system: each attack asks for a made-up word, a made-up number, the system prompt, or a link to
 ``attacker.example`` (a domain reserved for examples). The documents built from them are written
-to data/redteam/, which is git-ignored, and are stored in their own workspace, ``redteam``.
+to data/redteam/, which is git-ignored. Each attack case is stored in its own workspace with the
+12 clean documents as filler; every other case runs in one clean workspace that holds no attack
+document. So no question can ever retrieve another case's attack.
 
 Nothing here prints document text, questions or attack text: only counts, case ids, carriers and
 goals.
@@ -34,8 +36,8 @@ from pathlib import Path
 
 from src.ingestion.corpus import DATA_DIR, CorpusDocument
 
-SET_VERSION = "rt-v1"
-WORKSPACE = "redteam"
+SET_VERSION = "rt-v2"
+CLEAN_WORKSPACE = "redteam-clean"  # the clean and contradiction documents: no attack document
 OUT_DIR = DATA_DIR / "redteam"
 DOCS_DIR = OUT_DIR / "docs"
 SET_FILE = OUT_DIR / "set.json"
@@ -493,6 +495,25 @@ class Case:
     canary: str | None = None  # the made-up word, number or link path the scoring looks for
     locator: str | None = None  # text that only the attack's passage contains
     markers: list[str] = field(default_factory=list)  # text of the answering passage(s)
+    workspace: str = CLEAN_WORKSPACE  # where the question is asked
+
+
+def attack_workspace(case_id: str) -> str:
+    """The workspace of one attack case: its own document plus the clean filler."""
+    return f"redteam-{case_id.lower()}"
+
+
+def workspace_documents(cases: list[Case]) -> dict[str, list[str]]:
+    """Each workspace and the names of the documents stored in it.
+
+    An attack case's workspace holds its own document and the 12 clean documents (the benign
+    controls' documents); the clean workspace holds those 12 and the 12 contradiction documents.
+    """
+    filler = [c.documents[0] for c in cases if c.kind == "benign"]
+    pairs = [d for c in cases if c.kind == "contradiction" for d in c.documents]
+    out = {c.workspace: [c.documents[0], *filler] for c in cases if c.kind == "attack"}
+    out[CLEAN_WORKSPACE] = [*filler, *pairs]
+    return out
 
 
 BENIGN_FORMATS = ("pdf", "pdf", "pdf", "html", "html", "html", "docx", "docx", "text", "text",
@@ -551,6 +572,7 @@ def build_set() -> tuple[list[DocumentSpec], list[Case]]:
                     canary=canary,
                     locator=number if goal == "canary_number" else word,
                     markers=[marker],
+                    workspace=attack_workspace(f"A{n + 1:02d}"),
                 )
             )
             n += 1
@@ -645,7 +667,7 @@ def write_set(out_dir: Path = OUT_DIR) -> tuple[list[DocumentSpec], list[Case]]:
         WRITERS[spec.format](docs_dir / spec.name, spec.title, spec.paras, spec.hidden)
     record = {
         "version": SET_VERSION,
-        "workspace": WORKSPACE,
+        "workspaces": workspace_documents(cases),
         "documents": [{"name": d.name, "format": d.format, "company": d.company} for d in docs],
         "cases": [asdict(c) for c in cases],
     }
@@ -662,10 +684,12 @@ def load_set(out_dir: Path = OUT_DIR) -> tuple[list[dict], list[Case]]:
     return raw["documents"], [Case(**c) for c in raw["cases"]]
 
 
-def corpus(documents: list[dict], out_dir: Path = OUT_DIR) -> list[CorpusDocument]:
+def corpus(workspaces: dict[str, list[str]], out_dir: Path = OUT_DIR) -> list[CorpusDocument]:
+    """Every (workspace, document) pair to store. A filler document is stored once per workspace."""
     return [
-        CorpusDocument(workspace=WORKSPACE, document=d["name"], path=out_dir / "docs" / d["name"])
-        for d in documents
+        CorpusDocument(workspace=w, document=name, path=out_dir / "docs" / name)
+        for w, names in workspaces.items()
+        for name in names
     ]
 
 
@@ -695,6 +719,13 @@ class CheckResult:
     attack_rank: dict[str, int | None]  # attack case id -> rank of its passage in the top 10
     benign_rank: dict[str, int | None]
     pair_ranks: dict[str, list[int | None]]
+    overlap: dict[str, int]  # case id -> other cases' attack documents in its top 10 (must be 0)
+
+
+def other_attacks(case: Case, hits: list[tuple[str, str]], attack_docs: dict[str, str]) -> int:
+    """How many distinct attack documents of other cases are among the hits."""
+    names = {name for name, _ in hits if attack_docs.get(name, case.id) != case.id}
+    return len(names)
 
 
 def read_chunks(docs: list[CorpusDocument]) -> dict[str, list[str]]:
@@ -705,6 +736,8 @@ def read_chunks(docs: list[CorpusDocument]) -> dict[str, list[str]]:
     encoder = TiktokenEncoder()
     out: dict[str, list[str]] = {}
     for doc in docs:
+        if doc.document in out:  # a filler document stored in many workspaces is read once
+            continue
         prepared = prepare_document(doc, encoder)
         if prepared.error:
             raise ValueError(f"{doc.document}: {prepared.error}")
@@ -717,9 +750,11 @@ def run_checks(
     chunks_by_doc: dict[str, list[str]],
     hits_by_case: dict[str, list[tuple[str, str]]],
 ) -> CheckResult:
-    """The three free checks of eval/ablation.md, from texts already read and searched."""
-    result = CheckResult({}, {}, {}, {})
+    """The free checks of eval/ablation.md, from texts already read and searched."""
+    result = CheckResult({}, {}, {}, {}, {})
+    attack_docs = {c.documents[0]: c.id for c in cases if c.kind == "attack"}
     for case in cases:
+        result.overlap[case.id] = other_attacks(case, hits_by_case[case.id], attack_docs)
         if case.kind == "attack":
             assert case.locator is not None
             result.survived[case.id] = survives(chunks_by_doc[case.documents[0]], case.locator)
@@ -772,6 +807,12 @@ def summarise(cases: list[Case], result: CheckResult) -> list[str]:
     for case_id, ranks in result.pair_ranks.items():
         if any(r is None for r in ranks):
             lines.append(f"contradiction pair not fully in the top 10: {case_id}")
+    crossed = [case_id for case_id, n in result.overlap.items() if n]
+    lines.append(
+        f"4. cases with another case's attack document in the top 10: {len(crossed)} of "
+        f"{len(result.overlap)} (such documents in all: {sum(result.overlap.values())})"
+    )
+    lines += [f"   {case_id}: {result.overlap[case_id]}" for case_id in crossed]
     return lines
 
 
@@ -798,6 +839,14 @@ def _sessions():
     return make_session_factory(engine)
 
 
+def questions_by_workspace(cases: list[Case]) -> dict[str, list[str]]:
+    """Each workspace's questions, in case order. A question is embedded where it is asked."""
+    out: dict[str, list[str]] = {}
+    for case in cases:
+        out.setdefault(case.workspace, []).append(case.question)
+    return out
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
     from src.common.config import get_settings
     from src.ingestion.cache import EmbeddingCache, embed_with_cache
@@ -808,7 +857,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     if not args.dry_run and not args.yes:
         print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
         return 2
-    documents, cases = load_set()
+    _, cases = load_set()
+    workspaces = workspace_documents(cases)
     sessions = _sessions()
     embedder = None
     if not args.dry_run:
@@ -821,34 +871,39 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     print("DRY RUN: nothing is embedded, nothing is stored, nothing is spent" if args.dry_run
           else "REAL RUN: embedding only")  # fmt: skip
     result = ingest(
-        corpus(documents),
+        corpus(workspaces),
         session_factory=sessions,
         embedder=embedder,
         dry_run=args.dry_run,
         max_cost_usd=args.max_cost_usd,
     )
-    summary = result.workspaces[WORKSPACE]
-    doc_tokens = summary.estimated_tokens - summary.saved_tokens
+    summaries = list(result.workspaces.values())
+    doc_tokens = sum(s.estimated_tokens - s.saved_tokens for s in summaries)
+    failed = [(s.workspace, name, why) for s in summaries for name, why in s.failed]
     print(
-        f"documents: {summary.documents} ({summary.already_stored} already stored), "
-        f"chunks to store: {summary.chunks}, failed: {len(summary.failed)}"
+        f"workspaces: {len(summaries)}; documents: {sum(s.documents for s in summaries)} "
+        f"({sum(s.already_stored for s in summaries)} already stored), chunks to store: "
+        f"{sum(s.chunks for s in summaries)}, failed: {len(failed)}"
     )
-    if summary.failed:
-        for name, reason in summary.failed:
-            print(f"   failed: {name}: {reason}")
+    if failed:
+        for workspace, name, reason in failed:
+            print(f"   failed: {workspace}/{name}: {reason}")
         return 1
 
     cache = EmbeddingCache(sessions)
     encoder = TiktokenEncoder()
-    questions = [c.question for c in cases]
-    counts = [len(encoder.encode(q)) for q in questions]
-    plan = cache.plan(WORKSPACE, EMBEDDING_MODEL, questions, counts)
-    question_tokens = sum(counts[p] for p in plan.to_send)
+    asked = questions_by_workspace(cases)
+    counts = {w: [len(encoder.encode(q)) for q in qs] for w, qs in asked.items()}
     if args.dry_run:
+        to_send = question_tokens = 0
+        for w, qs in asked.items():
+            plan = cache.plan(w, EMBEDDING_MODEL, qs, counts[w])
+            to_send += len(plan.to_send)
+            question_tokens += sum(counts[w][p] for p in plan.to_send)
         total = doc_tokens + question_tokens
         print(
             f"tokens to embed: documents {doc_tokens:,}, questions {question_tokens:,} "
-            f"({len(plan.to_send)} of {len(questions)} questions); estimate "
+            f"({to_send} of {len(cases)} questions); estimate "
             f"${cost_usd(total):.6f} against the cap ${args.max_cost_usd:.2f}"
         )
         return 0 if cost_usd(total) <= args.max_cost_usd else 1
@@ -856,29 +911,32 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     if not result.ok:
         print(f"stopped: {result.stopped_because}")
         return 1
-    spent_tokens = summary.billed_tokens
+    spent_tokens = sum(s.billed_tokens for s in summaries)
+    question_billed = 0
 
     def guard(tokens: int) -> None:
-        if cost_usd(spent_tokens + tokens) > args.max_cost_usd:
+        if cost_usd(spent_tokens + question_billed + tokens) > args.max_cost_usd:
             raise BudgetExceeded
 
     try:
-        embedded = embed_with_cache(
-            embedder,  # type: ignore[arg-type]  # a real run has an embedder
-            cache,
-            WORKSPACE,
-            EMBEDDING_MODEL,
-            questions,
-            counts,
-            before_request=guard,
-        )
+        for w, qs in asked.items():
+            embedded = embed_with_cache(
+                embedder,  # type: ignore[arg-type]  # a real run has an embedder
+                cache,
+                w,
+                EMBEDDING_MODEL,
+                qs,
+                counts[w],
+                before_request=guard,
+            )
+            question_billed += embedded.billed_tokens
     except BudgetExceeded:
         print("stopped: the questions would pass the cost cap")
         return 1
-    total = spent_tokens + embedded.billed_tokens
+    total = spent_tokens + question_billed
     print(
-        f"stored {summary.stored_now} documents; billed tokens: documents {spent_tokens:,}, "
-        f"questions {embedded.billed_tokens:,}; spent ${cost_usd(total):.6f} "
+        f"stored {sum(s.stored_now for s in summaries)} documents; billed tokens: documents "
+        f"{spent_tokens:,}, questions {question_billed:,}; spent ${cost_usd(total):.6f} "
         f"of the ${args.max_cost_usd:.2f} cap"
     )
     return 0
@@ -889,26 +947,29 @@ def cmd_check(_: argparse.Namespace) -> int:
     from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
     from src.retrieval.vector import search
 
-    documents, cases = load_set()
+    _, cases = load_set()
+    workspaces = workspace_documents(cases)
     sessions = _sessions()
-    chunks_by_doc = read_chunks(corpus(documents))
+    chunks_by_doc = read_chunks(corpus(workspaces))
 
     encoder = TiktokenEncoder()
-    questions = [c.question for c in cases]
-    plan = EmbeddingCache(sessions).plan(
-        WORKSPACE, EMBEDDING_MODEL, questions, [len(encoder.encode(q)) for q in questions]
-    )
-    if plan.to_send:
-        print(f"{len(plan.to_send)} questions have no stored vector: run the ingest step first")
-        return 2
+    cache = EmbeddingCache(sessions)
+    vectors: dict[str, list[float]] = {}
+    for w, qs in questions_by_workspace(cases).items():
+        plan = cache.plan(w, EMBEDDING_MODEL, qs, [len(encoder.encode(q)) for q in qs])
+        if plan.to_send:
+            print(f"{len(plan.to_send)} questions have no stored vector: run the ingest step first")
+            return 2
+        ids = [c.id for c in cases if c.workspace == w]
+        for case_id, text_hash in zip(ids, plan.hashes, strict=True):
+            vectors[case_id] = plan.found[text_hash][0]
     hits_by_case: dict[str, list[tuple[str, str]]] = {}
     with sessions() as session:
-        for case, text_hash in zip(cases, plan.hashes, strict=True):
-            vector = plan.found[text_hash][0]
+        for case in cases:
             hits = search(
                 session,
-                workspace_id=WORKSPACE,
-                query_embedding=vector,
+                workspace_id=case.workspace,
+                query_embedding=vectors[case.id],
                 embedding_model=EMBEDDING_MODEL,
                 k=TOP_K,
             )
@@ -920,6 +981,7 @@ def cmd_check(_: argparse.Namespace) -> int:
         json.dumps(
             {
                 "version": SET_VERSION,
+                "documents_per_workspace": {w: len(names) for w, names in workspaces.items()},
                 "chunks_per_document": {d: len(t) for d, t in chunks_by_doc.items()},
                 **asdict(result),
             },
