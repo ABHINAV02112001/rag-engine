@@ -2208,13 +2208,28 @@ answerable one), with a stand-in answer of about 100 tokens:
 The expected figures use row 10's mean output (about 70 tokens per answer, from its cost of
 $0.004605 per question) and judge only the answers that are not "I don't know" (about 60%, as in
 row 10). Expected mean cost per question: about $1.72 / 197 = $0.0087 for the answers, under the
-$0.012 limit. The worst case of each stage, and of the row ($2.45), fits inside the caps below
-($2.50 in all).
+$0.012 limit.
 
-**Caps: golden pilot $0.60, full run $1.90 ($2.50 in all).** The worst case of each stage fits
-inside its cap ($0.582 within $0.60, $1.871 within $1.90), and the worst case of the whole row
-($2.45) fits inside $2.50. The expected cost is still about $1.83: a cap is a safety stop, not an
-expected spend. As in rows 10 and 11, each cap is kept in a spend file across reruns and checked before every paid
+**The worst case, restated with the code's own assumptions.** The figures above are the first
+version of these notes: 20 to 600 output tokens per answer, and 30 to 200 per judge call with a
+stand-in answer of about 100 tokens. The code's dry run, and the guard it uses before every paid
+call, assume more: every answer 600 output tokens, and every judge call made on a 600-token answer
+with 600 output tokens. On those assumptions:
+
+- golden pilot: answers $0.3960 to $0.5323; judge 86 calls, 486,331 input tokens, $0.0508 to
+  $0.0744; **worst case about $0.607**;
+- full run after the pilot (FinanceBench only): answers $1.271 to $1.706; judge 300 calls,
+  2,023,438 - 486,331 = 1,537,107 input tokens x $0.10/M = $0.1537, plus 300 x 50 to 300 x 600
+  output tokens x $0.50/M = $0.0075 to $0.0900, so $0.161 to $0.244; **worst case about $1.95**.
+
+The expected cost is unchanged at about $1.83.
+
+**Caps: golden pilot $0.65, full run $2.00 ($2.65 in all).** The caps were raised from $0.60 and
+$1.90 to $0.65 and $2.00 before any paid call, because the guard checks each call against its own
+worst case and, with the first caps, could stop a stage a few cents short of its end. On the
+code's assumptions the worst case of each stage now fits inside its cap (about $0.607 within
+$0.65, about $1.95 within $2.00). The expected cost is still about $1.83: a cap is a safety stop,
+not an expected spend. As in rows 10 and 11, each cap is kept in a spend file across reruns and checked before every paid
 call against that call's worst case; every call is sent once, with no retries, and the first API
 error stops the run. A stop at a cap leaves the row unfinished, and what happens next is decided
 then.
@@ -2230,10 +2245,10 @@ pilot are reused by the full run. The question vectors are all stored: $0 for em
 1. These notes, committed before any call.
 2. The code and tests, with the breaks and a dry run of both stages (counts, tokens and cost;
    nothing sent).
-3. **The golden pilot** (47 questions, cap $0.60). If it already breaks the golden rule (fewer than
+3. **The golden pilot** (47 questions, cap $0.65). If it already breaks the golden rule (fewer than
    36 of 39 correct), the refusal rule (fewer than 7 of 8 refused) or the parse-failure rule (more
    than 2 parse failures), the row cannot pass, and the next step is decided then.
-4. The full run (cap $1.90), then the keep rule, written up with its result.
+4. The full run (cap $2.00), then the keep rule, written up with its result.
 
 **Tests.** The cache label is `graph+citation+k10` with 10 passages and stays `graph+citation`
 with 5 (so row 10's saved answers are still served to row 10), and the key holds the number of
