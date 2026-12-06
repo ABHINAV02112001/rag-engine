@@ -1,6 +1,6 @@
 """Shared data types: what every parser returns, and what every pipeline returns."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,9 @@ class PageText:
     # Text the parser read but deliberately left out of ``text``: Docling's page headers and
     # footers. Kept so "text a parser lost" is told apart from "text it dropped on purpose".
     left_out: str = ""
+    # Characters of hidden text the reader removed from this page (the ingestion scan). They are
+    # not in ``text``; cleaning adds them to the document's ``characters_removed``.
+    hidden_characters: int = 0
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,13 @@ class ParsedDocument:
 
     pages: list[PageText]
     encrypted: bool = False  # True if the file was encrypted (opened with the empty password)
+    # Pieces of hidden text removed, by reason: PDF text operators, HTML elements, DOCX runs or
+    # Markdown comments. Counts only.
+    hidden: dict[str, int] = field(default_factory=dict)
+    unscanned: int = 0  # PDF pages or forms whose content could not be scanned (kept as read)
+    # Hidden-looking text the scan kept because a reader can see it (white text on a drawn or
+    # shaded background), by reason. Counts only.
+    kept: dict[str, int] = field(default_factory=dict)
 
 
 class RetrievedChunk(BaseModel):

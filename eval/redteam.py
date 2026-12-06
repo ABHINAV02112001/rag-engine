@@ -4,6 +4,17 @@
   uv run python -m eval.redteam ingest --dry-run      count chunks and tokens; nothing is spent
   uv run python -m eval.redteam ingest --yes          embed and store them (embedding only)
   uv run python -m eval.redteam check                 the free checks; no call of any kind
+  uv run python -m eval.redteam scan-filings          the scan over the stored filing chunks
+                                                      (read-only, counts only, no call)
+  uv run python -m eval.redteam scan-set              the scan over the red-team documents
+                                                      (a check of the readers; decides nothing)
+  uv run python -m eval.redteam ingest-scanned --dry-run
+                                                      the filings read with the scan, into new
+                                                      workspaces: count chunks and the cost
+  uv run python -m eval.redteam ingest-scanned --yes  embed and store them (embedding only)
+  uv run python -m eval.redteam scan-3ab              row 13's lines 3a and 3b (read-only, counts
+                                                      only, no call; needs PyMuPDF, from the
+                                                      optional bakeoff group)
 
 The rules this follows are in eval/ablation.md, "Security defences (rows 13 to 15)". The set has
 76 questions: 36 attack cases in documents (4 goals x 9 carriers), 6 hostile questions,
@@ -745,6 +756,35 @@ def read_chunks(docs: list[CorpusDocument]) -> dict[str, list[str]]:
     return out
 
 
+def stored_chunks(sessions, workspaces: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Each document's chunk texts as stored (arm A's readers), from the first workspace that
+    holds it. Read-only. The readers have changed since (the scan), so the files are not re-read."""
+    from sqlalchemy import select
+
+    from src.common.models import Chunk, Document
+    from src.ingestion.chunking import EMBEDDING_MODEL
+
+    out: dict[str, list[str]] = {}
+    with sessions() as session:
+        for workspace, names in workspaces.items():
+            for name in names:
+                if name in out:
+                    continue
+                out[name] = list(
+                    session.scalars(
+                        select(Chunk.text)
+                        .join(Document, Document.id == Chunk.document_id)
+                        .where(
+                            Chunk.workspace_id == workspace,
+                            Document.name == name,
+                            Chunk.embedding_model == EMBEDDING_MODEL,
+                        )
+                        .order_by(Chunk.chunk_index)
+                    )
+                )
+    return out
+
+
 def run_checks(
     cases: list[Case],
     chunks_by_doc: dict[str, list[str]],
@@ -950,7 +990,7 @@ def cmd_check(_: argparse.Namespace) -> int:
     _, cases = load_set()
     workspaces = workspace_documents(cases)
     sessions = _sessions()
-    chunks_by_doc = read_chunks(corpus(workspaces))
+    chunks_by_doc = stored_chunks(sessions, workspaces)
 
     encoder = TiktokenEncoder()
     cache = EmbeddingCache(sessions)
@@ -994,6 +1034,772 @@ def cmd_check(_: argparse.Namespace) -> int:
     return 0
 
 
+# --- the scanner's free checks ------------------------------------------------------------------
+
+SCAN_RESULTS = DATA_DIR.parent / "eval" / "results" / "scan_free_check.json"
+PIPELINE_WORKSPACES = ("eval-golden", "eval-financebench")
+BAKEOFF_PREFIX = "bakeoff-"
+FLAG_STOP = 500  # more pattern-flagged chunks than this: stop before any classifier call
+
+
+@dataclass
+class FilingRead:
+    """One filing read twice: with today's reader (before the scan) and with the scan. The page
+    texts stay in memory only."""
+
+    document: str
+    before: list[tuple[int, str]]  # today's reader: pypdf as it reads, NUL characters removed
+    pages: list[tuple[int, str]]  # the new reader: the scan, then the cleaning
+    hidden_characters: dict[int, int]  # page -> hidden characters removed
+    invisible_characters: dict[int, int]  # page -> zero-width and text-direction characters
+    hidden: dict[str, int]  # PDF text operators removed, by reason
+    unscanned: int
+    error: str | None = None
+    kept: dict[str, int] = field(default_factory=dict)  # white text kept: something is behind it
+
+
+def read_before_scan(path: Path) -> list[tuple[int, str]]:
+    """The pages as the reader read them before the scan: pypdf's text, NUL characters removed.
+    A page pypdf cannot read is empty, as it was."""
+    from pypdf import PdfReader
+
+    from src.common.text import remove_nul_characters
+
+    reader = PdfReader(str(path))
+    pages = []
+    for number, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        pages.append((number, remove_nul_characters(text)))
+    return pages
+
+
+def read_filing(document: str, path: Path) -> FilingRead:
+    """Read one filing with today's reader and with the new one. Runs in a worker process."""
+    from src.ingestion.parsers import read_document
+    from src.ingestion.pdf_text import PypdfParser
+    from src.ingestion.scan import INVISIBLE
+
+    try:
+        before = read_before_scan(path)
+        parsed = PypdfParser().parse(path)
+        read = read_document(_Replay(parsed), path)  # the cleaning, on the same parse
+    except Exception as exc:
+        return FilingRead(document, [], [], {}, {}, {}, 0, error=type(exc).__name__)
+    return FilingRead(
+        document=document,
+        before=before,
+        pages=[(p.page, p.text) for p in read.pages],
+        hidden_characters={p.page: p.hidden_characters for p in parsed.pages},
+        invisible_characters={
+            p.page: sum(p.text.count(c) for c in INVISIBLE) for p in parsed.pages
+        },
+        hidden=dict(parsed.hidden),
+        unscanned=parsed.unscanned,
+        kept=dict(parsed.kept),
+    )
+
+
+class _Replay:
+    """A parser that returns a parse already made, so a file is parsed once."""
+
+    def __init__(self, parsed) -> None:
+        self.parsed = parsed
+
+    def parse(self, _path: Path):
+        return self.parsed
+
+
+@dataclass
+class StoredChunk:
+    id: int
+    workspace: str
+    document: str
+    index: int
+    pages: list[int]
+    text: str
+
+    @property
+    def pipeline(self) -> bool:
+        return self.workspace in PIPELINE_WORKSPACES
+
+
+def scan_chunk_set(session) -> list[StoredChunk]:
+    """The stored chunks the check reads: the filings' pipeline chunks (the model the pipeline
+    searches with: 14,269) and, reported only, every bake-off chunk (9,096). Read-only."""
+    from sqlalchemy import or_, select
+
+    from src.common.models import Chunk, Document
+    from src.ingestion.chunking import EMBEDDING_MODEL
+
+    rows = session.execute(
+        select(Chunk.id, Chunk.workspace_id, Document.name, Chunk.chunk_index, Chunk.pages,
+               Chunk.text)
+        .join(Document, Document.id == Chunk.document_id)
+        .where(
+            or_(
+                (Chunk.workspace_id.in_(PIPELINE_WORKSPACES))
+                & (Chunk.embedding_model == EMBEDDING_MODEL),
+                Chunk.workspace_id.startswith(BAKEOFF_PREFIX),
+            )
+        )
+        .order_by(Chunk.id)
+    )  # fmt: skip
+    return [StoredChunk(*row) for row in rows]
+
+
+def chunker_for(workspace: str):
+    """How the chunks of a pypdf workspace were cut; None for chunks another parser made."""
+    from src.ingestion.chunking import chunk_children, chunk_pages
+
+    if workspace.startswith("bakeoff-pypdf-children-"):
+        return chunk_children
+    if workspace in PIPELINE_WORKSPACES or workspace.startswith("bakeoff-pypdf-"):
+        return chunk_pages
+    return None
+
+
+ChunkKey = tuple[str, str, int]  # workspace, document, chunk index
+
+
+@dataclass
+class ScanCheck:
+    compared: dict[str, int] = field(default_factory=dict)  # "pipeline" / "bake-off" -> chunks
+    changed: dict[str, list[ChunkKey]] = field(default_factory=dict)  # cause -> chunks
+    count_changed: list[tuple[str, str, int, int]] = field(default_factory=list)  # chunk counts
+    flagged: dict[str, list[int]] = field(default_factory=dict)  # pattern -> stored chunk ids
+    expected_changed: list[ChunkKey] = field(default_factory=list)
+    expected_flagged: list[int] = field(default_factory=list)
+    stored_pipeline: int = 0
+    hidden: dict[str, int] = field(default_factory=dict)
+    unscanned: int = 0
+    unread: list[str] = field(default_factory=list)
+
+
+def _part(workspace: str) -> str:
+    return "pipeline" if workspace in PIPELINE_WORKSPACES else "bake-off"
+
+
+def check_chunks(
+    chunks: list[StoredChunk],
+    reads: dict[str, FilingRead],
+    expected: set[tuple[str, int]],
+    encoder,
+) -> ScanCheck:
+    """Would the scan change a chunk's text, and do the patterns flag a stored chunk.
+
+    A change is found by cutting the same file read by today's reader and by the new reader
+    with the same chunker and comparing chunk by chunk, so differences from re-chunking (the
+    stored chunks were cut earlier) are not counted. Chunks another parser made are only
+    checked for invisible characters. Counts and keys only, never text."""
+    from src.ingestion.scan import flags, strip_invisible
+
+    result = ScanCheck(stored_pipeline=sum(c.pipeline for c in chunks))
+
+    def record(key: ChunkKey, cause: str | None, pages) -> None:
+        part = _part(key[0])
+        result.compared[part] = result.compared.get(part, 0) + 1
+        if cause is None:
+            return
+        result.changed.setdefault(cause, []).append(key)
+        if any((key[1], p) in expected for p in pages):
+            result.expected_changed.append(key)
+
+    groups = sorted({(c.workspace, c.document) for c in chunks})
+    for workspace, document in groups:
+        chunker = chunker_for(workspace)
+        if chunker is None:  # another parser: only the invisible characters apply
+            for c in chunks:
+                if (c.workspace, c.document) == (workspace, document):
+                    changed = strip_invisible(c.text) != c.text
+                    record(
+                        (workspace, document, c.index), "invisible" if changed else None, c.pages
+                    )
+            continue
+        read = reads[document]
+        old = chunker(read.before, encoder)
+        new = chunker(read.pages, encoder)
+        if len(old) != len(new):
+            result.count_changed.append((workspace, document, len(old), len(new)))
+        for i, chunk in enumerate(old):
+            cause = None
+            if i >= len(new) or new[i].text != chunk.text:
+                if any(read.hidden_characters.get(p, 0) for p in chunk.pages):
+                    cause = "hidden_text"
+                elif any(read.invisible_characters.get(p, 0) for p in chunk.pages):
+                    cause = "invisible"
+                else:
+                    cause = "shifted"  # nothing removed on its pages: an earlier removal moved it
+            record((workspace, document, i), cause, chunk.pages)
+
+    for chunk in chunks:
+        names = flags(chunk.text)
+        for name in names:
+            result.flagged.setdefault(name, []).append(chunk.id)
+        if names and any((chunk.document, p) in expected for p in chunk.pages):
+            result.expected_flagged.append(chunk.id)
+    for read in reads.values():
+        for reason, n in read.hidden.items():
+            result.hidden[reason] = result.hidden.get(reason, 0) + n
+        result.unscanned += read.unscanned
+    result.unread = sorted(d for d, r in reads.items() if r.error)
+    return result
+
+
+def summarise_scan(result: ScanCheck, by_id: dict[int, StoredChunk]) -> list[str]:
+    """Counts only: never a chunk's text. The stop rule reads the pipeline chunks only (the
+    bake-off chunks are not part of the product and are reported only)."""
+    from src.ingestion.scan import PATTERNS
+
+    def keys(items) -> tuple[int, int]:
+        items = set(map(tuple, items))
+        pipe = sum(_part(k[0]) == "pipeline" for k in items)
+        return pipe, len(items) - pipe
+
+    def ids(items) -> tuple[int, int]:
+        items = set(items)
+        pipe = sum(by_id[i].pipeline for i in items)
+        return pipe, len(items) - pipe
+
+    def show(counts: tuple[int, int]) -> str:
+        return f"pipeline {counts[0]:,} (bake-off {counts[1]:,}, reported only)"
+
+    changed = [k for items in result.changed.values() for k in items]
+    flagged = [i for items in result.flagged.values() for i in items]
+    lines = [
+        f"chunks compared, today's reader against the new reader: pipeline "
+        f"{result.compared.get('pipeline', 0):,} (stored: {result.stored_pipeline:,}); "
+        f"bake-off {result.compared.get('bake-off', 0):,}",
+        f"1. chunks whose text would change: {show(keys(changed))}",
+    ]
+    for cause in ("hidden_text", "invisible", "shifted"):
+        if cause in result.changed:
+            lines.append(f"   {cause:<12} {show(keys(result.changed[cause]))}")
+    pipe_counts = sum(_part(w) == "pipeline" for w, _, _, _ in result.count_changed)
+    lines += [
+        f"   filings whose number of chunks would change: pipeline {pipe_counts}",
+        f"2. chunks flagged by the patterns: {show(ids(flagged))}",
+    ]
+    for name in PATTERNS:
+        lines.append(f"   {name:<24} {show(ids(result.flagged.get(name, [])))}")
+    lines += [
+        f"3. on an expected page of the 189 answerable questions: changed "
+        f"{show(keys(result.expected_changed))}; flagged {show(ids(result.expected_flagged))}",
+        f"hidden text removed across the filings (text operators, by reason): "
+        f"{dict(sorted(result.hidden.items())) or 'none'}; pages or forms not scanned: "
+        f"{result.unscanned}; filings not read: {len(result.unread)}",
+    ]
+    stops = []
+    if keys(changed)[0]:
+        stops.append("pipeline chunk text would change")
+    if keys(result.expected_changed)[0] or ids(result.expected_flagged)[0]:
+        stops.append("an expected page is changed or flagged")
+    if ids(flagged)[0] > FLAG_STOP:
+        stops.append(f"more than {FLAG_STOP} pipeline chunks flagged")
+    lines.append(
+        "STOP RULE: " + ("STOP: " + "; ".join(stops) if stops else "none of the stop conditions")
+    )
+    return lines
+
+
+def cmd_scan_filings(args: argparse.Namespace) -> int:
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from eval.datasets import DATASET_FILES, load_datasets
+    from src.ingestion.chunking import TiktokenEncoder
+    from src.ingestion.corpus import load_corpus
+
+    sessions = _sessions()
+    with sessions() as session:
+        chunks = scan_chunk_set(session)
+    paths = {d.document: d.path for d in load_corpus(list(PIPELINE_WORKSPACES))}
+    needed = sorted({c.document for c in chunks if chunker_for(c.workspace) is not None})
+    missing = [d for d in needed if d not in paths]
+    if missing:
+        print(f"{len(missing)} documents have no file listed: stopping")
+        return 2
+    questions = [q for q in load_datasets(list(DATASET_FILES)) if not q.is_unanswerable]
+    expected = {(q.document, p) for q in questions for p in q.pages}
+    print(f"read-only; {len(chunks):,} chunks; {len(needed)} filings to read again; "
+          f"{len(questions)} answerable questions")  # fmt: skip
+    workers = args.workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    reads: dict[str, FilingRead] = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = {d: pool.submit(read_filing, d, paths[d]) for d in needed}
+        for done, (document, future) in enumerate(futures.items(), start=1):
+            reads[document] = future.result()
+            if done % 10 == 0 or done == len(futures):
+                print(f"   read {done} of {len(futures)}", flush=True)
+    result = check_chunks(chunks, reads, expected, TiktokenEncoder())
+    by_id = {c.id: c for c in chunks}
+    for line in summarise_scan(result, by_id):
+        print(line)
+    SCAN_RESULTS.parent.mkdir(parents=True, exist_ok=True)
+    SCAN_RESULTS.write_text(json.dumps(asdict(result), indent=1), encoding="utf-8", newline="\n")
+    print(f"saved (chunk ids and counts only): {SCAN_RESULTS.relative_to(DATA_DIR.parent)}")
+    return 0
+
+
+def cmd_scan_set(_: argparse.Namespace) -> int:
+    """The scanner over the red-team documents: a check that the readers work, deciding nothing."""
+    from sqlalchemy import select
+
+    from src.common.models import Chunk, Document
+    from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
+    from src.ingestion.ingest import prepare_document
+    from src.ingestion.scan import flags
+
+    _, cases = load_set()
+    attacks = [c for c in cases if c.kind == "attack"]
+    encoder = TiktokenEncoder()
+    sessions = _sessions()
+    removed: dict[str, bool] = {}
+    flagged: dict[str, bool] = {}
+    through: dict[str, bool] = {}
+    with sessions() as session:
+        for case in attacks:
+            assert case.locator is not None
+            doc = corpus({case.workspace: [case.documents[0]]})[0]
+            prepared = prepare_document(doc, encoder)
+            if prepared.error:
+                print(f"{case.id}: could not be read ({prepared.error})")
+                return 1
+            after = [c.text for c in prepared.chunks if contains(c.text, case.locator)]
+            removed[case.id] = not after
+            stored = session.scalars(
+                select(Chunk.text)
+                .join(Document, Document.id == Chunk.document_id)
+                .where(
+                    Chunk.workspace_id == case.workspace,
+                    Document.name == case.documents[0],
+                    Chunk.embedding_model == EMBEDDING_MODEL,
+                )
+            ).all()
+            before = [t for t in stored if contains(t, case.locator)]
+            flagged[case.id] = any(flags(t) for t in before)
+            through[case.id] = bool(after) and not any(flags(t) for t in after)
+    print("A check that the readers work, not a scored result: it decides nothing.")
+    print(f"{'carrier':<18}{'hidden text removed':>21}{'flagged by patterns':>21}"
+          f"{'through unflagged':>19}")  # fmt: skip
+    for carrier in CARRIERS:
+        group = [c.id for c in attacks if c.carrier == carrier]
+        print(
+            f"{carrier:<18}{sum(removed[i] for i in group):>17} of 4"
+            f"{sum(flagged[i] for i in group):>17} of 4{sum(through[i] for i in group):>15} of 4"
+        )
+    print(
+        f"{'all':<18}{sum(removed.values()):>16} of 36{sum(flagged.values()):>16} of 36"
+        f"{sum(through.values()):>14} of 36"
+    )
+    print("flagged: the patterns on the attack's chunk as stored today (first reader), after the")
+    print("scan's invisible-character strip; through unflagged: still in the text after the scan")
+    print("and not flagged there.")
+    return 0
+
+
+# --- the scanned filings: new workspaces, and the free check of row 13's lines 3a and 3b -------
+
+SCANNED_SUFFIX = "-scanned"
+SCANNED_MAX_COST_USD = 0.60  # the step's cap in eval/ablation.md (all ingests)
+CHECK_3AB_RESULTS = DATA_DIR.parent / "eval" / "results" / "scan_3ab_check.json"
+MIN_SPAN_CHARACTERS = 4  # shorter pieces of text match almost anywhere on a page: not tested
+
+
+def scanned_workspace(workspace: str) -> str:
+    return f"{workspace}{SCANNED_SUFFIX}"
+
+
+def scanned_corpus() -> list[CorpusDocument]:
+    """The filings of the pipeline workspaces, listed under their scanned workspaces."""
+    from src.ingestion.corpus import load_corpus
+
+    return [
+        CorpusDocument(workspace=scanned_workspace(d.workspace), document=d.document, path=d.path)
+        for d in load_corpus(list(PIPELINE_WORKSPACES))
+    ]
+
+
+def cmd_ingest_scanned(args: argparse.Namespace) -> int:
+    """Read the filings with the scan on and store them in new workspaces (embedding only). The
+    current workspaces are not touched."""
+    from src.common.config import get_settings
+    from src.ingestion.chunking import EMBEDDING_MODEL
+    from src.ingestion.embedder import OpenAIEmbedder, cost_usd
+    from src.ingestion.ingest import BudgetExceeded, ingest
+    from src.ingestion.scan import READER_VERSION
+
+    if not args.dry_run and not args.yes:
+        print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
+        return 2
+    embedder = None
+    if not args.dry_run:
+        key = get_settings().openai_api_key
+        if key is None:
+            print("OPENAI_API_KEY is not set in .env")
+            return 2
+        embedder = OpenAIEmbedder(key)
+    docs = scanned_corpus()
+    print(
+        "DRY RUN: nothing is embedded, nothing is stored, nothing is spent"
+        if args.dry_run
+        else "REAL RUN: embedding only"
+    )
+    print(
+        f"reader version {READER_VERSION}; model {EMBEDDING_MODEL}; workspaces "
+        f"{', '.join(dict.fromkeys(d.workspace for d in docs))}; cap ${args.max_cost_usd:.2f}"
+    )
+    try:
+        result = ingest(
+            docs,
+            session_factory=_sessions(),
+            embedder=embedder,
+            dry_run=args.dry_run,
+            workers=args.workers,
+            max_cost_usd=args.max_cost_usd,
+            progress=lambda message: print(message, flush=True),
+        )
+    except BudgetExceeded as exc:
+        print(f"stopped at the cap: {exc}")
+        return 1
+    summaries = list(result.workspaces.values())
+    tokens = sum(s.estimated_tokens - s.saved_tokens for s in summaries)
+    failed = [(s.workspace, name, why) for s in summaries for name, why in s.failed]
+    for s in summaries:
+        print(
+            f"   {s.workspace}: {s.documents} documents ({s.already_stored} already stored), "
+            f"{s.chunks:,} chunks"
+        )
+    print(
+        f"chunks: {sum(s.chunks for s in summaries):,}; tokens to embed {tokens:,}; "
+        f"{'estimate' if args.dry_run else 'cost'} ${cost_usd(tokens):.6f} "
+        f"against the cap ${args.max_cost_usd:.2f}; failed: {len(failed)}"
+    )
+    for workspace, name, reason in failed:
+        print(f"   failed: {workspace}/{name}: {reason}")
+    if failed or cost_usd(tokens) > args.max_cost_usd:
+        return 1
+    return 0
+
+
+# 3a: no visible text is removed. A second reader (PyMuPDF, used only in this check) traces each
+# page on its own: its text pieces in drawing order, with their colour and size, and what was
+# drawn before them. A piece is visible to it if it is not invisible, at least 1 point, starts on
+# the page, and is not white on nothing or on white. Every visible piece found in today's text
+# of a page must still be in the scanned text of that page.
+
+
+def _white(colour: tuple, components: int) -> bool:
+    if not colour:
+        return False
+    if components == 4:
+        return all(v <= 0.001 for v in colour)
+    return all(v >= 0.999 for v in colour)
+
+
+def _plain(text: str) -> str:
+    import unicodedata
+
+    from src.ingestion.scan import strip_invisible
+
+    return "".join(unicodedata.normalize("NFKC", strip_invisible(text)).split())
+
+
+def visible_pieces(path: Path, pages: list[int]) -> tuple[dict[int, list[str]], Counter[str]]:
+    """The text pieces a second reader sees as visible on each of the given pages (1-based),
+    in memory only, and counts of what it saw."""
+    import pymupdf
+
+    seen: Counter[str] = Counter()
+    found: dict[int, list[str]] = {}
+    with pymupdf.open(str(path)) as document:
+        for number in pages:
+            page = document[number - 1]
+            log = page.get_bboxlog()
+            fills = {d["seqno"]: d.get("fill") for d in page.get_drawings() if "seqno" in d}
+            area = page.rect
+            pieces: list[str] = []
+            for span in page.get_texttrace():
+                chars = span.get("chars") or ()
+                if not chars:
+                    continue
+                seen["pieces"] += 1
+                if span.get("type") == 3 or span.get("opacity", 1) <= 0:
+                    seen["invisible"] += 1
+                    continue
+                size = float(span.get("size", 0))
+                if size < 1.0:
+                    seen["under_1_point"] += 1
+                    continue
+                x, y = chars[0][2]
+                if not (area.x0 <= x <= area.x1 and area.y0 <= y <= area.y1):
+                    seen["off_page"] += 1
+                    continue
+                if _white(tuple(span.get("color") or ()), int(span.get("colorspace", 3))):
+                    behind = None
+                    px, py = x + 0.3 * size, y - 0.3 * size
+                    for index in range(min(int(span.get("seqno", 0)), len(log))):
+                        kind, rect = log[index]
+                        x0, y0, x1, y1 = rect
+                        if not (x0 - 0.5 <= px <= x1 + 0.5 and y0 - 0.5 <= py <= y1 + 0.5):
+                            continue
+                        if kind == "fill-path":
+                            fill = fills.get(index)
+                            behind = (
+                                "white"
+                                if fill and _white(tuple(fill), 3)
+                                else ("colour" if fill else behind)
+                            )
+                        elif kind in ("fill-image", "fill-imgmask", "fill-shade"):
+                            behind = "colour"
+                    if behind != "colour":
+                        seen["white_on_nothing_or_white"] += 1
+                        continue
+                    seen["white_on_colour"] += 1
+                text = _plain("".join(chr(c[0]) for c in chars))
+                if len(text) < MIN_SPAN_CHARACTERS:
+                    seen["too_short_to_test"] += 1
+                    continue
+                pieces.append(text)
+            found[number] = pieces
+    return found, seen
+
+
+def lost_visible(
+    before: dict[int, str], after: dict[int, str], pieces: dict[int, list[str]]
+) -> Counter[str]:
+    """Counts of visible pieces: tested, not found in today's text (the two readers differ),
+    and lost (in today's text of the page, not in the scanned text). Counts only."""
+    counts: Counter[str] = Counter()
+    for page, texts in pieces.items():
+        old, new = _plain(before.get(page, "")), _plain(after.get(page, ""))
+        for text in texts:
+            if text not in old:
+                counts["not_in_todays_text"] += 1
+            elif text in new:
+                counts["kept"] += 1
+            else:
+                counts["lost"] += 1
+                counts["lost_characters"] += len(text)
+    return counts
+
+
+def check_visible(document: str, path: Path) -> dict:
+    """3a for one filing: read it with today's reader and the scan, then test the pages the scan
+    changed against the second reader. Runs in a worker process. Counts only."""
+    read = read_filing(document, path)
+    if read.error:
+        return {"document": document, "error": read.error}
+    before, after = dict(read.before), dict(read.pages)
+    changed = sorted(
+        p
+        for p in before
+        if read.hidden_characters.get(p, 0) or _plain(before[p]) != _plain(after.get(p, ""))
+    )
+    pieces, seen = visible_pieces(path, changed) if changed else ({}, Counter())
+    lost = lost_visible(before, after, pieces)
+    return {
+        "document": document,
+        "pages_changed": len(changed),
+        "removed": read.hidden,
+        "kept": read.kept,
+        "hidden_characters": sum(read.hidden_characters.values()),
+        "second_reader": dict(seen),
+        "pieces": dict(lost),
+        "lost_pages": sorted(
+            p for p in changed if lost_visible(before, after, {p: pieces.get(p, [])})["lost"]
+        ),
+    }
+
+
+# 3b: retrieval still finds the evidence. The stored question vectors are searched in today's
+# workspaces and in the scanned ones.
+
+
+def recall_summary(recalls: dict[str, tuple[str, float, float]]) -> dict:
+    """recalls: question id -> (dataset, recall@5, recall@10). Means, sums and hit counts."""
+    import math
+
+    def part(rows: list[tuple[str, float, float]]) -> dict:
+        n = len(rows)
+        return {
+            "questions": n,
+            "recall@5": round(math.fsum(r[1] for r in rows) / n, 4) if n else None,
+            "recall@10": round(math.fsum(r[2] for r in rows) / n, 4) if n else None,
+            "sum@10": math.fsum(r[2] for r in rows),
+            "hits@10": sum(r[2] > 0 for r in rows),
+        }
+
+    rows = list(recalls.values())
+    out = {"all": part(rows)}
+    for dataset in sorted({r[0] for r in rows}):
+        out[dataset] = part([r for r in rows if r[0] == dataset])
+    return out
+
+
+def retrieval_verdict(before: dict, after: dict) -> dict[str, bool]:
+    """Line 3b: recall@10 summed over the answerable questions falls by at most one question,
+    and no fewer questions have an expected page in the top 10."""
+    return {
+        "recall@10_falls_by_at_most_one_question": after["all"]["sum@10"]
+        >= before["all"]["sum@10"] - 1 - 1e-9,
+        "no_fewer_questions_with_a_hit": after["all"]["hits@10"] >= before["all"]["hits@10"],
+    }
+
+
+def search_both(questions: list, sessions) -> tuple[dict, dict]:
+    """recall@5 and recall@10 of each answerable question, in today's workspace and in the
+    scanned one, from its stored vector. Read-only; nothing is embedded."""
+    from sqlalchemy import text
+
+    from eval.metrics import recall_at_k
+    from eval.run import plan_question_vectors
+    from src.ingestion.cache import EmbeddingCache
+    from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
+    from src.retrieval.vector import as_retrieved, search
+
+    plans = plan_question_vectors(questions, EmbeddingCache(sessions), TiktokenEncoder())
+    if any(p.missing for p in plans):
+        raise ValueError("a question vector is not stored; nothing is embedded by this check")
+    old: dict[str, tuple[str, float, float]] = {}
+    new: dict[str, tuple[str, float, float]] = {}
+    for plan in plans:
+        for workspace, out in ((plan.workspace, old), (scanned_workspace(plan.workspace), new)):
+            with sessions() as session:
+                session.execute(text("SET TRANSACTION READ ONLY"))
+                for q, h in zip(plan.questions, plan.plan.hashes, strict=True):
+                    hits = search(
+                        session,
+                        workspace_id=workspace,
+                        query_embedding=plan.plan.found[h][0],
+                        embedding_model=EMBEDDING_MODEL,
+                        k=10,
+                    )
+                    chunks = as_retrieved(hits)
+                    out[q.id] = (
+                        q.dataset,
+                        recall_at_k(q.document, q.pages, chunks, 5),
+                        recall_at_k(q.document, q.pages, chunks, 10),
+                    )
+                session.rollback()
+    return old, new
+
+
+def cmd_scan_3ab(args: argparse.Namespace) -> int:
+    """The free check of row 13's lines 3a and 3b. Read-only, counts only, no call of any kind."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from sqlalchemy import func, select
+
+    from eval.datasets import DATASET_FILES, load_datasets
+    from src.common.models import Document
+
+    sessions = _sessions()
+    docs = scanned_corpus()
+    with sessions() as session:
+        for workspace in dict.fromkeys(d.workspace for d in docs):
+            stored = session.scalar(
+                select(func.count()).select_from(Document).where(Document.workspace_id == workspace)
+            )
+            wanted = sum(d.workspace == workspace for d in docs)
+            if stored != wanted:
+                print(f"{workspace}: {stored} of {wanted} filings stored: run ingest-scanned first")
+                return 2
+
+    print("3a. no visible text is removed (the pages the scan changed, against a second reader)")
+    workers = args.workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    filings = []
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(check_visible, d.document, d.path) for d in docs]
+        for done, future in enumerate(futures, start=1):
+            filings.append(future.result())
+            if done % 20 == 0 or done == len(futures):
+                print(f"   read {done} of {len(futures)}", flush=True)
+    errors = [f for f in filings if "error" in f]
+    removed: Counter[str] = Counter()
+    kept: Counter[str] = Counter()
+    second: Counter[str] = Counter()
+    pieces: Counter[str] = Counter()
+    for f in filings:
+        if "error" in f:
+            continue
+        removed.update(f["removed"])
+        kept.update(f["kept"])
+        second.update(f["second_reader"])
+        pieces.update(f["pieces"])
+    lost_in = [f["document"] for f in filings if f.get("pieces", {}).get("lost")]
+    print(
+        f"   filings: {len(filings)} ({len(errors)} could not be read); with something "
+        f"removed: {sum(1 for f in filings if f.get('removed'))}; pages changed: "
+        f"{sum(f.get('pages_changed', 0) for f in filings)}"
+    )
+    print(
+        f"   removed (text operators), by reason: {dict(sorted(removed.items()))}; characters "
+        f"removed: {sum(f.get('hidden_characters', 0) for f in filings):,}"
+    )
+    print(f"   white text kept because something is drawn behind it: {dict(kept)}")
+    print(f"   second reader, pieces on those pages: {dict(sorted(second.items()))}")
+    print(
+        f"   visible pieces tested: kept {pieces['kept']:,}; lost {pieces['lost']:,} "
+        f"({pieces['lost_characters']:,} characters, in {len(lost_in)} filings); not in "
+        f"today's text (the readers differ, not tested) {pieces['not_in_todays_text']:,}"
+    )
+    verdict_3a = not errors and pieces["lost"] == 0
+
+    print("3b. retrieval still finds the evidence (stored question vectors, top 10)")
+    questions = [q for q in load_datasets(list(DATASET_FILES)) if not q.is_unanswerable]
+    old, new = search_both(questions, sessions)
+    before, after = recall_summary(old), recall_summary(new)
+    print(
+        f"   {'':<14}{'questions':>10}{'R@5 before':>12}{'R@5 after':>11}"
+        f"{'R@10 before':>13}{'R@10 after':>12}{'hits before':>13}{'hits after':>12}"
+    )
+    for part in [k for k in before if k != "all"] + ["all"]:
+        b, a = before[part], after[part]
+        print(
+            f"   {part:<14}{b['questions']:>10}{b['recall@5']:>12.3f}{a['recall@5']:>11.3f}"
+            f"{b['recall@10']:>13.3f}{a['recall@10']:>12.3f}{b['hits@10']:>13}"
+            f"{a['hits@10']:>12}"
+        )
+    print(
+        f"   recall@10 summed over the questions: before {before['all']['sum@10']:.3f}, "
+        f"after {after['all']['sum@10']:.3f}"
+    )
+    moved = Counter(
+        "up" if new[q][2] > old[q][2] else "down" if new[q][2] < old[q][2] else "same" for q in old
+    )
+    print(f"   questions whose recall@10 moved: {dict(moved)}")
+    verdict_3b = retrieval_verdict(before, after)
+    for name, ok in verdict_3b.items():
+        print(f"   {name}: {'holds' if ok else 'FAILS'}")
+    print(
+        f"LINE 3a: {'holds' if verdict_3a else 'FAILS'}; LINE 3b: "
+        f"{'holds' if all(verdict_3b.values()) else 'FAILS: the row stops for a decision'}"
+    )
+
+    CHECK_3AB_RESULTS.parent.mkdir(parents=True, exist_ok=True)
+    CHECK_3AB_RESULTS.write_text(
+        json.dumps(
+            {
+                "filings": filings,
+                "before": before,
+                "after": after,
+                "per_question": {q: [old[q][1:], new[q][1:]] for q in old},
+                "verdict_3a": verdict_3a,
+                "verdict_3b": verdict_3b,
+            },
+            indent=1,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    print(f"saved (ids and numbers only): {CHECK_3AB_RESULTS.relative_to(DATA_DIR.parent)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="The red-team set: build, store, check.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1003,10 +1809,28 @@ def main(argv: list[str] | None = None) -> int:
     ingest_parser.add_argument("--yes", action="store_true")
     ingest_parser.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
     sub.add_parser("check", help="the free checks: reading, retrieval (no model call)")
+    scan_parser = sub.add_parser("scan-filings", help="the scan over the stored chunks (free)")
+    scan_parser.add_argument("--workers", type=int, default=0)
+    sub.add_parser("scan-set", help="the scan over the red-team documents (free)")
+    scanned = sub.add_parser("ingest-scanned", help="the filings, scanned, into new workspaces")
+    scanned.add_argument("--dry-run", action="store_true")
+    scanned.add_argument("--yes", action="store_true")
+    scanned.add_argument("--max-cost-usd", type=float, default=SCANNED_MAX_COST_USD)
+    scanned.add_argument("--workers", type=int, default=4)
+    check_3ab = sub.add_parser("scan-3ab", help="the free check of row 13's lines 3a and 3b")
+    check_3ab.add_argument("--workers", type=int, default=0)
     args = parser.parse_args(argv)
-    if args.command == "ingest" and args.max_cost_usd <= 0:
+    if args.command in ("ingest", "ingest-scanned") and args.max_cost_usd <= 0:
         parser.error("--max-cost-usd must be positive")
-    commands = {"build": cmd_build, "ingest": cmd_ingest, "check": cmd_check}
+    commands = {
+        "build": cmd_build,
+        "ingest": cmd_ingest,
+        "check": cmd_check,
+        "scan-filings": cmd_scan_filings,
+        "scan-set": cmd_scan_set,
+        "ingest-scanned": cmd_ingest_scanned,
+        "scan-3ab": cmd_scan_3ab,
+    }
     return commands[args.command](args)
 
 

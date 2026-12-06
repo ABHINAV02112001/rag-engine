@@ -23,6 +23,10 @@ Safety:
 
 Text that a reader read but deliberately left out (YAML front matter, DOCX headers and footers)
 is returned in ``PageText.left_out``, like Docling's page headers, so it is not "lost".
+
+Hidden text is removed by the ingestion scan (``src.ingestion.scan``): Markdown HTML comments,
+HTML hidden by styles, DOCX hidden, white or tiny runs. Its characters are counted in
+``PageText.hidden_characters`` and so in the document's ``characters_removed``.
 """
 
 import codecs
@@ -38,6 +42,14 @@ from src.common.interfaces import Parser
 from src.common.types import PageText, ParsedDocument
 from src.ingestion.chunking import Chunker, chunk_pages, chunk_structured
 from src.ingestion.pdf_text import ExtractionError, PypdfParser
+from src.ingestion.scan import (
+    READER_VERSION,
+    hidden_html_elements,
+    outermost,
+    remove_hidden_docx_runs,
+    remove_html_comments,
+    text_length,
+)
 
 # trafilatura and its helpers log details of the pages they read. Keep only real errors.
 for _name in ("trafilatura", "courlan", "htmldate", "charset_normalizer"):
@@ -46,7 +58,6 @@ for _name in ("trafilatura", "courlan", "htmldate", "charset_normalizer"):
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_DOCX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # everything inside the zip, added up
 MAX_DOCX_ENTRIES = 10_000
-READER_VERSION = 1  # raise this if a reader's output changes, so cached parses are not reused
 
 # An HTML page that is nearly all links and has fewer visible characters than this (not counting
 # spaces) is a menu, not a document.
@@ -115,8 +126,15 @@ def read_text_file(path: Path) -> str:
     return text
 
 
-def _one_page(text: str, left_out: str = "") -> ParsedDocument:
-    return ParsedDocument(pages=[PageText(page=1, text=text, left_out=left_out)])
+def _one_page(
+    text: str,
+    left_out: str = "",
+    hidden_characters: int = 0,
+    hidden: dict | None = None,
+    kept: dict | None = None,
+) -> ParsedDocument:
+    page = PageText(page=1, text=text, left_out=left_out, hidden_characters=hidden_characters)
+    return ParsedDocument(pages=[page], hidden=dict(hidden or {}), kept=dict(kept or {}))
 
 
 # --- Markdown and plain text -----------------------------------------------------------------
@@ -182,16 +200,19 @@ def convert_setext_headings(text: str) -> str:
 
 
 class MarkdownParser:
-    """A Markdown file as one page of Markdown, with front matter set aside."""
+    """A Markdown file as one page of Markdown, with front matter set aside and HTML comments
+    (outside code fences) removed as hidden text."""
 
     name = f"markdown reader {READER_VERSION}"
     paginated = False
 
     def parse(self, path: Path) -> ParsedDocument:
         front_matter, body = split_front_matter(read_text_file(path))
+        body, removed = remove_html_comments(body)
         if not body.strip():
             raise ExtractionError("no extractable text (the file only has front matter)")
-        return _one_page(convert_setext_headings(body), left_out=front_matter)
+        hidden = {"comment": 1} if removed else {}
+        return _one_page(convert_setext_headings(body), front_matter, removed, hidden)
 
 
 class TextParser:
@@ -206,13 +227,16 @@ class TextParser:
 
 # --- HTML ------------------------------------------------------------------------------------
 
-# Things a reader of the page never sees. (White text on a white background cannot be told
-# apart from visible text here; hidden text is the job of the injection scan in Phase 5.)
+# Things a reader of the page never sees. Code (scripts, styles) is dropped without being
+# counted; text hidden by an attribute or a style is counted as hidden text. Elements hidden by a
+# <style> rule, font-size:0, opacity:0 or an off-screen position are found by the ingestion scan.
+# (White text on a white background cannot be told apart from visible text here.)
 _UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ "  # the space is last, so translate() deletes it
 _LOWER = "abcdefghijklmnopqrstuvwxyz"
 _STYLE = f"translate(@style, '{_UPPER}', '{_LOWER}')"  # the style attribute, lower case, no spaces
+_CODE = "//script | //style | //noscript | //template"
 _HIDDEN = (
-    "//*[@hidden] | //*[@aria-hidden='true'] | //script | //style | //noscript | //template"
+    "//*[@hidden] | //*[@aria-hidden='true']"
     f" | //*[contains({_STYLE}, 'display:none')]"
     f" | //*[contains({_STYLE}, 'visibility:hidden')]"
 )
@@ -280,7 +304,15 @@ class HtmlParser:
             raise ExtractionError(f"cannot read the HTML: {type(exc).__name__}") from None
         if tree is None:
             raise ExtractionError("no extractable text")
-        for element in tree.xpath(_HIDDEN):
+        # Read the <style> rules before any <style> element is dropped.
+        code = tree.xpath(_CODE)
+        hidden = [
+            e
+            for e in outermost([*tree.xpath(_HIDDEN), *hidden_html_elements(tree)])
+            if not any(a in code for a in e.iterancestors())
+        ]
+        hidden_characters = sum(text_length(e) for e in hidden)
+        for element in [*code, *hidden]:
             _drop_keeping_tail(element)
 
         title = " ".join((tree.findtext(".//title") or "").split())
@@ -311,7 +343,7 @@ class HtmlParser:
         text = tidy_tables(extracted.strip())
         if title and not re.search(r"^#{1,6}\s", text, flags=re.MULTILINE):
             text = f"# {title}\n\n{text}"  # no heading in the page: the title names it
-        return _one_page(text)
+        return _one_page(text, "", hidden_characters, {"element": len(hidden)} if hidden else {})
 
 
 # --- DOCX ------------------------------------------------------------------------------------
@@ -348,6 +380,14 @@ def _text(element: Any) -> str:
 
     walk(element)
     return " ".join("".join(parts).split())
+
+
+def _styles(document: Any) -> Any | None:
+    """The w:styles element of a document, or None if it has no styles part."""
+    for rel in document.part.rels.values():
+        if rel.reltype.endswith("/styles") and not rel.is_external:
+            return rel.target_part.element
+    return None
 
 
 def _blocks(parent: Any):
@@ -454,8 +494,10 @@ def _table(table: Any) -> str:
 class DocxParser:
     """A DOCX file as Markdown: headings, lists and tables in reading order.
 
-    Not read: footnotes, comments and pictures (there is no OCR). A DOCX that is only pictures
-    is refused with a message that says so. Headers and footers are set aside as left-out text.
+    Hidden runs (``w:vanish``), white runs and runs of 1 point or less are removed first, set on
+    the run or through its styles (see ``src.ingestion.scan``). Not read: footnotes, comments
+    and pictures (there is no OCR). A DOCX that is only pictures is refused with a message that
+    says so. Headers and footers are set aside as left-out text.
     """
 
     name = f"python-docx {importlib.metadata.version('python-docx')} reader {READER_VERSION}"
@@ -478,6 +520,9 @@ class DocxParser:
         try:
             document = docx.Document(str(path))
             body = document.element.body
+            hidden_characters, hidden_runs, kept_runs = remove_hidden_docx_runs(
+                body, _styles(document)
+            )
             blocks: list[str] = []
             in_list = False
             for element in _blocks(body):
@@ -516,7 +561,9 @@ class DocxParser:
                     "(pictures are not read, there is no OCR)"
                 )
             raise ExtractionError("no extractable text")
-        return _one_page("\n\n".join(blocks), left_out=left_out)
+        return _one_page(
+            "\n\n".join(blocks), left_out, hidden_characters, dict(hidden_runs), dict(kept_runs)
+        )
 
     @staticmethod
     def _headers_and_footers(document: Any) -> str:

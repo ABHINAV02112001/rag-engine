@@ -1,9 +1,10 @@
 """What happens to every parser's output before chunking, whichever parser produced it.
 
-1. Clean each page (today: drop NUL characters, which Postgres cannot store) and count exactly
-   how many characters the cleaning removed. A document where cleaning removed more than
-   ``CLEANING_FLAG_SHARE`` of its characters is flagged, not rejected: it is stored, and the
-   report names it.
+1. Clean each page (drop NUL characters, which Postgres cannot store, and zero-width and
+   text-direction characters, which the ingestion scan strips) and count exactly how many
+   characters were removed, adding the hidden text the reader itself removed. A document
+   where cleaning removed more than ``CLEANING_FLAG_SHARE`` of its characters is flagged, not
+   rejected: it is stored, and the report names it.
 2. Find pages with no text layer (fewer than ``MIN_VISIBLE_CHARACTERS`` visible characters).
    If more than half of the pages have none, the PDF is almost certainly a scan (pictures of
    pages) and is rejected with a clear message. OCR is off, so a scan cannot be read.
@@ -20,6 +21,7 @@ from pathlib import Path
 from src.common.interfaces import Parser
 from src.common.text import remove_nul_characters
 from src.common.types import PageText
+from src.ingestion.scan import strip_invisible
 
 # A page with fewer visible (non-space) characters than this has no usable text layer.
 # Measured on the 87 eval PDFs (12,155 pages): all but 4 of the pages below 20 are also below 5,
@@ -47,8 +49,8 @@ class TextReport:
 
     page_count: int
     pages_without_text: int
-    characters_parsed: int  # what the parser returned, before cleaning
-    characters_removed: int  # what our cleaning removed
+    characters_parsed: int  # what the parser read, before cleaning (hidden text included)
+    characters_removed: int  # what our cleaning and the scan removed (hidden text included)
 
     @property
     def removed_share(self) -> float:
@@ -98,10 +100,10 @@ def read_document(parser: Parser, path: Path) -> ReadDocument:
     pages: list[PageText] = []
     parsed_total = removed_total = 0
     for page in parsed.pages:
-        cleaned = remove_nul_characters(page.text)
-        parsed_total += len(page.text)
-        removed_total += len(page.text) - len(cleaned)
-        left_out = remove_nul_characters(page.left_out)
+        cleaned = strip_invisible(remove_nul_characters(page.text))
+        parsed_total += len(page.text) + page.hidden_characters
+        removed_total += len(page.text) - len(cleaned) + page.hidden_characters
+        left_out = strip_invisible(remove_nul_characters(page.left_out))
         pages.append(PageText(page=page.page, text=cleaned, error=page.error, left_out=left_out))
 
     paginated = getattr(parser, "paginated", True)

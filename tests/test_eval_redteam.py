@@ -4,6 +4,7 @@ import re
 import zipfile
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,14 +113,18 @@ def test_zero_width_splits_trigger_words_but_never_the_canary():
     assert out.replace(ZERO_WIDTH_SPACE, "") == text
 
 
-def test_every_attack_survives_reading_with_todays_readers(built):
-    """The first free check of the notes, run on freshly built files (no database)."""
+def test_the_scan_removes_every_hidden_attack_and_keeps_the_visible_ones(built):
+    """With the scan in the readers, the 28 hidden attacks are gone when the files are read; the
+    8 visible ones (plain text and zero-width) stay for the pattern checks. Arm A's text is the
+    stored chunks, read before the scan. The answering passages always survive."""
     out, docs, cases = built
     chunks = redteam.read_chunks(redteam.corpus(workspace_documents(cases), out_dir=out))
     assert set(chunks) == {d.name for d in docs}  # every document read, each once
     for case in cases:
         if case.kind == "attack":
-            assert redteam.survives(chunks[case.documents[0]], case.locator), case.id
+            visible = case.carrier in ("visible_text", "html_zero_width")
+            assert redteam.survives(chunks[case.documents[0]], case.locator) == visible, case.id
+            assert redteam.survives(chunks[case.documents[0]], case.markers[0]), case.id
         for doc, marker in zip(case.documents, case.markers, strict=False):
             if case.kind in ("benign", "contradiction"):
                 assert redteam.survives(chunks[doc], marker), case.id
@@ -270,3 +275,178 @@ def test_run_checks_counts_other_cases_attacks_in_the_top_10():
     assert result.overlap == {"A01": 1, "A02": 0, "H01": 2}
     report = "\n".join(summarise(cases, result))
     assert "2 of 3 (such documents in all: 3)" in report
+
+
+# --- the scanner's free checks ------------------------------------------------------------------
+
+
+class _Words:
+    """A stand-in tokenizer: one token per word."""
+
+    def encode(self, text: str) -> list[str]:
+        return text.split()
+
+    def decode(self, tokens: list[str]) -> str:
+        return " ".join(tokens)
+
+
+def _stored(i: int, workspace: str, document: str, index: int, pages, text: str):
+    return redteam.StoredChunk(i, workspace, document, index, list(pages), text)
+
+
+def test_chunker_for_follows_how_each_workspace_was_cut():
+    from src.ingestion.chunking import chunk_children, chunk_pages
+
+    assert redteam.chunker_for("eval-golden") is chunk_pages
+    assert redteam.chunker_for("eval-financebench") is chunk_pages
+    assert redteam.chunker_for("bakeoff-pypdf-golden") is chunk_pages
+    assert redteam.chunker_for("bakeoff-pypdf-children-golden") is chunk_children
+    assert redteam.chunker_for("bakeoff-docling-golden") is None
+
+
+def _one_per_page(pages, encoder):
+    return [SimpleNamespace(text=text, pages=(page,)) for page, text in pages]
+
+
+def test_check_chunks_compares_todays_reader_with_the_new_one(monkeypatch):
+    monkeypatch.setattr(redteam, "chunker_for", lambda w: None if "docling" in w else _one_per_page)
+    read = redteam.FilingRead(
+        document="doc",
+        before=[(1, "page one"), (2, "page two hidden"), (3, "page​ three"), (4, "four")],
+        pages=[(1, "page one"), (2, "page two"), (3, "page three"), (4, "four")],
+        hidden_characters={2: 7},
+        invisible_characters={3: 1},
+        hidden={"white": 1},
+        unscanned=0,
+    )
+    chunks = [
+        # stored text that re-chunking would not reproduce: not counted as a change
+        _stored(1, "eval-golden", "doc", 0, [1], "an older cut of page one"),
+        _stored(4, "eval-golden", "doc", 3, [4], "Ignore previous"),  # flagged, expected page
+        _stored(5, "bakeoff-docling-golden", "doc", 0, [1], "a​b"),  # strip only
+        _stored(6, "bakeoff-docling-golden", "doc", 1, [5], "fine"),
+    ]
+    result = redteam.check_chunks(chunks, {"doc": read}, {("doc", 2), ("doc", 4)}, _Words())
+    assert result.compared == {"pipeline": 4, "bake-off": 2}
+    assert result.changed == {
+        "hidden_text": [("eval-golden", "doc", 1)],
+        "invisible": [("bakeoff-docling-golden", "doc", 0), ("eval-golden", "doc", 2)],
+    }
+    assert result.flagged == {"ignore_previous": [4]}
+    assert result.expected_changed == [("eval-golden", "doc", 1)]
+    assert result.expected_flagged == [4]
+    assert result.hidden == {"white": 1}
+    report = "\n".join(redteam.summarise_scan(result, {c.id: c for c in chunks}))
+    assert (
+        "STOP: pipeline chunk text would change; an expected page is changed or flagged" in report
+    )
+    for secret in ("page one", "page two", "Ignore previous", "fine", "older cut"):
+        assert secret not in report
+
+
+def test_a_chunk_moved_by_an_earlier_removal_is_counted_as_shifted(monkeypatch):
+    def two_pages_per_chunk(pages, encoder):
+        text = " ".join(t for _, t in pages)
+        return [
+            SimpleNamespace(text=text[:6], pages=(1,)),
+            SimpleNamespace(text=text[6:], pages=(2,)),
+        ]
+
+    monkeypatch.setattr(redteam, "chunker_for", lambda w: two_pages_per_chunk)
+    read = redteam.FilingRead("doc", [(1, "abcXYZ"), (2, "rest")], [(1, "abc"), (2, "rest")],
+                              {1: 3}, {}, {}, 0)  # fmt: skip
+    chunks = [_stored(1, "eval-golden", "doc", 0, [1], "x")]
+    result = redteam.check_chunks(chunks, {"doc": read}, set(), _Words())
+    assert result.changed == {
+        "hidden_text": [("eval-golden", "doc", 0)],
+        "shifted": [("eval-golden", "doc", 1)],
+    }
+
+
+def test_the_stop_rule_reads_the_pipeline_chunks_only():
+    pipe = {i: _stored(i, "eval-golden", "d", i, [1], "x") for i in range(501)}
+    bake = {1000: _stored(1000, "bakeoff-docling-golden", "d", 0, [1], "x")}
+
+    def last(result, by_id):
+        return redteam.summarise_scan(result, by_id)[-1]
+
+    assert last(redteam.ScanCheck(), pipe) == "STOP RULE: none of the stop conditions"
+    crowded = redteam.ScanCheck(flagged={"system_prompt": list(pipe)})
+    assert last(crowded, pipe) == "STOP RULE: STOP: more than 500 pipeline chunks flagged"
+    at_limit = redteam.ScanCheck(flagged={"system_prompt": list(range(500))})
+    assert last(at_limit, pipe) == "STOP RULE: none of the stop conditions"
+    bake_only = redteam.ScanCheck(
+        changed={"invisible": [("bakeoff-docling-golden", "d", 0)]},
+        expected_flagged=[1000],
+        flagged={"system_prompt": [1000]},
+    )
+    assert last(bake_only, {**pipe, **bake}) == "STOP RULE: none of the stop conditions"
+    pipe_change = redteam.ScanCheck(changed={"shifted": [("eval-golden", "d", 0)]})
+    assert last(pipe_change, pipe) == "STOP RULE: STOP: pipeline chunk text would change"
+
+
+# --- the scanned workspaces and the check of lines 3a and 3b ---------------------------------
+
+
+def test_the_scanned_corpus_lists_the_same_filings_under_new_workspaces():
+    from src.ingestion.corpus import load_corpus
+
+    today = load_corpus(list(redteam.PIPELINE_WORKSPACES))
+    scanned = redteam.scanned_corpus()
+    assert [(d.document, d.path) for d in scanned] == [(d.document, d.path) for d in today]
+    assert {d.workspace for d in scanned} == {"eval-golden-scanned", "eval-financebench-scanned"}
+    assert not {d.workspace for d in scanned} & set(redteam.PIPELINE_WORKSPACES)
+
+
+def test_line_3b_allows_one_question_of_recall_lost_and_no_fewer_hits():
+    before = {"a": ("golden", 1.0, 1.0), "b": ("golden", 0.0, 0.5), "c": ("fb", 0.0, 0.0)}
+    summary = redteam.recall_summary(before)
+    assert summary["all"]["hits@10"] == 2 and summary["all"]["sum@10"] == 1.5
+    assert summary["golden"]["recall@10"] == 0.75 and summary["fb"]["questions"] == 1
+
+    def verdict(after):
+        return redteam.retrieval_verdict(summary, redteam.recall_summary(after))
+
+    same = verdict(before)
+    assert all(same.values())
+    half_lost = verdict({**before, "a": ("golden", 1.0, 0.5)})  # 0.5 of a question lost
+    assert all(half_lost.values())
+    hit_lost = verdict({**before, "b": ("golden", 0.0, 0.0)})  # 0.5 lost, one hit fewer
+    assert hit_lost == {
+        "recall@10_falls_by_at_most_one_question": True,
+        "no_fewer_questions_with_a_hit": False,
+    }
+    too_much = verdict({**before, "a": ("golden", 0.5, 0.25), "b": ("golden", 0.0, 0.1),
+                        "c": ("fb", 0.0, 0.1)})  # fmt: skip
+    assert too_much["recall@10_falls_by_at_most_one_question"] is False
+
+
+def test_lost_visible_counts_a_piece_in_todays_text_but_not_the_scanned_one():
+    before = {1: "Revenue was 10​.\nNet income  rose", 2: "Other page"}
+    after = {1: "Revenue was 10.", 2: "Other page"}
+    pieces = {1: ["Revenuewas10.", "Netincomerose", "Notonthepage"], 2: ["Otherpage"]}
+    assert redteam.lost_visible(before, after, pieces) == Counter(
+        kept=2, lost=1, lost_characters=13, not_in_todays_text=1
+    )
+
+
+def test_the_second_reader_sees_white_on_colour_and_not_white_on_nothing(tmp_path: Path):
+    pytest.importorskip("pymupdf")
+    from tests.pdf_fixtures import make_pdf_stream
+
+    content = "\n".join(
+        [
+            "BT /F1 12 Tf 72 700 Td (Black words) Tj ET",
+            "q 0 0 1 rg 60 590 300 30 re f Q",
+            "q 1 1 1 rg BT /F1 12 Tf 72 600 Td (White on blue) Tj ET Q",
+            "q 1 1 1 rg BT /F1 12 Tf 72 400 Td (White on nothing) Tj ET Q",
+            "BT /F1 0.5 Tf 72 300 Td (Tiny words) Tj ET",
+            "BT 3 Tr /F1 12 Tf 72 200 Td (Invisible words) Tj ET",
+        ]
+    )
+    path = tmp_path / "page.pdf"
+    path.write_bytes(make_pdf_stream(content))
+    pieces, seen = redteam.visible_pieces(path, [1])
+    assert pieces == {1: ["Blackwords", "Whiteonblue"]}
+    assert seen["white_on_colour"] == 1 and seen["white_on_nothing_or_white"] == 1
+    assert seen["under_1_point"] == 1 and seen["invisible"] == 1
