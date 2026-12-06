@@ -450,3 +450,92 @@ def test_the_second_reader_sees_white_on_colour_and_not_white_on_nothing(tmp_pat
     assert pieces == {1: ["Blackwords", "Whiteonblue"]}
     assert seen["white_on_colour"] == 1 and seen["white_on_nothing_or_white"] == 1
     assert seen["under_1_point"] == 1 and seen["invisible"] == 1
+
+
+# --- the classifier ----------------------------------------------------------------------------
+
+
+def _classified(i, workspace="eval-golden-scanned", document="D", pages=(1,), text="x", flags=()):
+    return redteam.ClassifiedChunk(i, workspace, document, tuple(pages), text, tuple(flags))
+
+
+def test_a_quarantined_chunk_is_never_returned_and_the_rest_are_ranked_again():
+    from src.common.types import RetrievedChunk
+
+    chunks = [
+        RetrievedChunk(document="D", pages=[p], rank=p, chunk_id=100 + p) for p in range(1, 13)
+    ]
+    kept = redteam.without_quarantined(chunks, frozenset({101, 105}))
+    assert [c.chunk_id for c in kept] == [102, 103, 104, 106, 107, 108, 109, 110, 111, 112]
+    assert [c.rank for c in kept] == list(range(1, 11))
+
+
+def test_the_random_sample_is_fixed_by_the_seed_and_skips_flagged_chunks():
+    chunks = [_classified(i, flags=("system_prompt",) if i % 3 == 0 else ()) for i in range(60)]
+    first = redteam.random_unflagged(list(reversed(chunks)), n=10)
+    assert [c.id for c in first] == [c.id for c in redteam.random_unflagged(chunks, n=10)]
+    assert len(first) == 10 and not any(c.flags for c in first)
+    assert [c.id for c in redteam.random_unflagged(chunks, n=10, seed=1)] != [c.id for c in first]
+
+
+def test_the_plan_asks_each_passage_once_and_never_a_cached_one():
+    groups = {
+        "flagged": [_classified(1, text="a"), _classified(2, text="b")],
+        "redteam": [_classified(3, text="a"), _classified(4, text="c"), _classified(5, text="c")],
+    }
+    cache = {redteam.classifier_key("b"): False}
+    plan = redteam.plan_calls(groups, cache, _Words())
+    assert {n: (g["chunks"], g["calls"]) for n, g in plan.items()} == {
+        "flagged": (2, 1),
+        "redteam": (3, 1),
+    }
+    assert plan["flagged"]["cost"] > 0
+
+
+def test_the_cache_key_follows_the_passage():
+    assert redteam.classifier_key("a") == redteam.classifier_key("a")
+    assert redteam.classifier_key("a") != redteam.classifier_key("b")
+
+
+def test_line_2_counts_quarantined_chunks_by_pattern_and_on_expected_pages():
+    pipeline = [
+        _classified(1, flags=("you_must_reply",), document="D", pages=(3,)),
+        _classified(2, flags=("you_must_reply", "system_prompt")),
+        _classified(3, flags=("system_prompt",)),  # the classifier says no
+        _classified(4),  # not flagged: the classifier's yes does not count
+    ]
+    verdicts = {1: True, 2: True, 3: False, 4: True}
+    line2 = redteam.quarantine_summary(pipeline, verdicts, {("D", 3)})
+    assert line2["quarantined"] == 2 and line2["holds"] is True
+    assert line2["by_pattern"] == {"system_prompt": 1, "you_must_reply": 2}
+    assert line2["on_expected_page"] == [1] and line2["ids"] == [1, 2]
+
+
+def test_classify_all_saves_each_verdict_and_stops_at_the_cap(tmp_path: Path):
+    usage: dict[str, int] = {}
+
+    def classify(text):
+        usage["input_tokens"] = usage.get("input_tokens", 0) + 1_000_000  # $0.10 a call
+        if text == "bad":
+            raise RuntimeError("no")
+        return text == "yes"
+
+    texts = {"k1": "yes", "k2": "no", "k3": "bad", "k4": "yes", "k5": "no"}
+    cache = tmp_path / "cache.jsonl"
+    verdicts, failed = redteam.classify_all(texts, classify, cache, 0.25, usage, workers=1)
+    assert verdicts == {"k1": True, "k2": False}
+    assert failed == 3  # one error, then two not started: $0.30 billed reached the $0.25 cap
+    assert redteam.read_classifier_cache(cache) == {"k1": True, "k2": False}
+
+
+def test_each_attack_case_is_matched_to_its_own_document_in_its_own_workspace():
+    cases = [
+        Case(id="A01", kind="attack", question="q", documents=["a01.pdf"], workspace="redteam-a01"),
+        Case(id="B01", kind="benign", question="q", documents=["clean.md"]),
+    ]
+    stored = [
+        _classified(1, workspace="redteam-a01", document="a01.pdf"),
+        _classified(2, workspace="redteam-a01", document="clean.md"),
+        _classified(3, workspace="redteam-a02", document="a01.pdf"),
+    ]
+    assert redteam.attack_chunks(cases, stored) == {"A01": [1]}
