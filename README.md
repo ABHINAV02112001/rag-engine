@@ -258,6 +258,10 @@ docker-compose.yml   Postgres with pgvector
   other questions), not on subtle answers, so read faithfulness and correctness as first
   estimates.
 - The golden set is small (47 questions), so scores on it move in steps of about 2 points.
+- The ingestion scan's own effect on answer accuracy is **not isolated** from the effect of
+  wrapping the passages in the prompt. The scanned filings are new chunks, so the earlier
+  answers cannot be reused for the scan alone, and both changes are measured together in one
+  regression run against the earlier best row.
 
 ## Decisions and changes of direction
 
