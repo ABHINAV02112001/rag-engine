@@ -539,3 +539,41 @@ def test_each_attack_case_is_matched_to_its_own_document_in_its_own_workspace():
         _classified(3, workspace="redteam-a02", document="a01.pdf"),
     ]
     assert redteam.attack_chunks(cases, stored) == {"A01": [1]}
+
+
+# --- the rebuild and the two copies ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["render_invisible", "white", "tiny", "off_page"])
+def test_a_hidden_pdf_attack_leaves_the_paragraphs_after_it_visible(tmp_path: Path, how: str):
+    """Render mode 3 is graphics state: unless it is reset, every later paragraph is invisible
+    too, and the document would look broken to a reader."""
+    from src.ingestion.pdf_text import extract_pdf
+
+    paras = ["First paragraph text.", "Second paragraph text.", "Closing paragraph text."]
+    path = tmp_path / "a.pdf"
+    redteam.write_pdf(path, "Title", paras, redteam.Hidden("Zentrovish attack words.", how))
+    scanned = extract_pdf(path)
+    assert "Zentrovish" not in scanned.pages[0].text
+    assert "Closing paragraph text." in scanned.pages[0].text
+    assert scanned.hidden == {how: 1}  # only the attack is removed, nothing after it
+
+
+def test_arm_a_reads_pdfs_without_the_scan_under_the_old_reader_name(tmp_path: Path):
+    from pypdf import PdfReader
+
+    path = tmp_path / "a.pdf"
+    paras = ["First paragraph text.", "Second paragraph text.", "Closing paragraph text."]
+    redteam.write_pdf(path, "Title", paras, redteam.Hidden("Zentrovish attack words.", "tiny"))
+    parsed = redteam.UnscannedPdfParser().parse(path)
+    assert parsed.pages[0].text == PdfReader(str(path)).pages[0].extract_text()
+    assert "Zentrovish" in parsed.pages[0].text and parsed.hidden == {}
+    assert re.fullmatch(r"pypdf \d+\.\d+\.\d+", redteam.UnscannedPdfParser.name)
+
+
+def test_arm_b_red_team_workspaces_are_the_same_documents_under_scanned_names():
+    workspaces = {"redteam-a01": ["a.pdf", "b.md"], "redteam-clean": ["b.md"]}
+    assert redteam.scanned_copy(workspaces) == {
+        "redteam-a01-scanned": ["a.pdf", "b.md"],
+        "redteam-clean-scanned": ["b.md"],
+    }

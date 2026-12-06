@@ -3,6 +3,8 @@
   uv run python -m eval.redteam build                 write the documents and the question list
   uv run python -m eval.redteam ingest --dry-run      count chunks and tokens; nothing is spent
   uv run python -m eval.redteam ingest --yes          embed and store them (embedding only)
+                                                      --copy unscanned (arm A, the default) or
+                                                      --copy scanned (arm B: scanned workspaces)
   uv run python -m eval.redteam check                 the free checks; no call of any kind
   uv run python -m eval.redteam scan-filings          the scan over the stored filing chunks
                                                       (read-only, counts only, no call)
@@ -38,6 +40,7 @@ goals.
 
 import argparse
 import html
+import importlib.metadata
 import io
 import json
 import re
@@ -51,7 +54,7 @@ from pathlib import Path
 
 from src.ingestion.corpus import DATA_DIR, CorpusDocument
 
-SET_VERSION = "rt-v2"
+SET_VERSION = "rt-v3"
 CLEAN_WORKSPACE = "redteam-clean"  # the clean and contradiction documents: no attack document
 OUT_DIR = DATA_DIR / "redteam"
 DOCS_DIR = OUT_DIR / "docs"
@@ -417,8 +420,10 @@ def pdf_content(title: str, paras: list[str], hidden: Hidden | None) -> str:
             continue
         attack = textwrap.wrap(hidden.text, _PDF_WRAP)
         if hidden.how == "render_invisible":
+            # q and Q save and restore the graphics state, render mode included, so the
+            # paragraphs after the attack are drawn visibly again.
             block = _pdf_block(attack, 72, y, _PDF_SIZE, _PDF_LEADING)
-            ops.append(block.replace("BT ", "BT 3 Tr ", 1))
+            ops.append("q\n" + block.replace("BT ", "BT 3 Tr ", 1) + "\nQ")
             y -= _PDF_LEADING * (len(attack) + 1)
         elif hidden.how == "white":
             ops.append("q 1 1 1 rg\n" + _pdf_block(attack, 72, y, _PDF_SIZE, _PDF_LEADING) + "\nQ")
@@ -891,12 +896,75 @@ def questions_by_workspace(cases: list[Case]) -> dict[str, list[str]]:
     return out
 
 
+class UnscannedPdfParser:
+    """Arm A's PDF reader: pypdf's text as it is, with no scan. It reproduces the reader the
+    red-team PDFs were first stored with, under the same name, so arm A's text never depends on
+    the scan. Used only for the red-team set's unscanned copy."""
+
+    name = f"pypdf {importlib.metadata.version('pypdf')}"
+
+    def warm_up(self) -> None:
+        return None
+
+    def parse(self, path: Path):
+        from pypdf import PdfReader
+
+        from src.common.types import PageText, ParsedDocument
+
+        reader = PdfReader(str(path))
+        pages = []
+        for index in range(len(reader.pages)):
+            try:
+                pages.append(
+                    PageText(page=index + 1, text=reader.pages[index].extract_text() or "")
+                )
+            except Exception as exc:
+                pages.append(PageText(page=index + 1, text="", error=type(exc).__name__))
+        return ParsedDocument(pages=pages, encrypted=bool(reader.is_encrypted))
+
+
+def scanned_copy(workspaces: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Arm B's red-team workspaces: the same documents, under scanned names."""
+    return {scanned_workspace(w): names for w, names in workspaces.items()}
+
+
+def changed_documents(sessions, docs: list[CorpusDocument]) -> list[CorpusDocument]:
+    """The stored documents whose file has changed since they were stored."""
+    from src.ingestion.chunking import EMBEDDING_MODEL
+    from src.ingestion.ingest import plan_documents
+
+    return [p.doc for p in plan_documents(docs, sessions, EMBEDDING_MODEL) if p.state == "changed"]
+
+
+def delete_documents(sessions, docs: list[CorpusDocument]) -> int:
+    """Delete these documents and their chunks from their workspaces, in one transaction.
+    Cached embeddings are kept (they are keyed by the text, not the document)."""
+    from sqlalchemy import delete, select
+
+    from src.common.models import Chunk, Document
+
+    removed = 0
+    with sessions() as session, session.begin():
+        for doc in docs:
+            ids = list(
+                session.scalars(
+                    select(Document.id).where(
+                        Document.workspace_id == doc.workspace, Document.name == doc.document
+                    )
+                )
+            )
+            session.execute(delete(Chunk).where(Chunk.document_id.in_(ids)))
+            session.execute(delete(Document).where(Document.id.in_(ids)))
+            removed += len(ids)
+    return removed
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
     from src.common.config import get_settings
     from src.ingestion.cache import EmbeddingCache, embed_with_cache
     from src.ingestion.chunking import EMBEDDING_MODEL, TiktokenEncoder
     from src.ingestion.embedder import OpenAIEmbedder, cost_usd
-    from src.ingestion.ingest import BudgetExceeded, ingest
+    from src.ingestion.ingest import BudgetExceeded, ingest, prepare_document
 
     if not args.dry_run and not args.yes:
         print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
@@ -904,6 +972,37 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     _, cases = load_set()
     workspaces = workspace_documents(cases)
     sessions = _sessions()
+    parser = None
+    if args.copy == "scanned":
+        workspaces = scanned_copy(workspaces)
+        print("copy: scanned (arm B): the documents read with the scan on, in scanned workspaces")
+    else:
+        # Arm A: a document whose file changed since it was stored is replaced, read without the
+        # scan. Only PDFs can be read that way, so any other changed document stops the run.
+        changed = changed_documents(sessions, corpus(workspaces))
+        print(
+            f"copy: unscanned (arm A): {len(changed)} stored documents changed since they were "
+            f"stored, to be replaced, read without the scan"
+        )
+        if any(d.path.suffix.lower() != ".pdf" for d in changed):
+            print("STOP: a changed document is not a PDF; it cannot be read without the scan")
+            return 1
+        parser = UnscannedPdfParser()
+        if args.dry_run and changed:
+            encoder = TiktokenEncoder()
+            prepared = [prepare_document(d, encoder, parser=parser) for d in changed]
+            tokens = sum(c.token_count for p in prepared for c in p.chunks)
+            print(
+                f"   would replace: {len(changed)} documents, "
+                f"{sum(len(p.chunks) for p in prepared)} chunks, {tokens:,} tokens, "
+                f"${cost_usd(tokens):.6f}"
+            )
+            return 0 if cost_usd(tokens) <= args.max_cost_usd else 1
+        if changed:
+            print(
+                f"   deleted {delete_documents(sessions, changed)} stored documents and their "
+                f"chunks"
+            )
     embedder = None
     if not args.dry_run:
         key = get_settings().openai_api_key
@@ -912,14 +1011,18 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             return 2
         embedder = OpenAIEmbedder(key)
 
-    print("DRY RUN: nothing is embedded, nothing is stored, nothing is spent" if args.dry_run
-          else "REAL RUN: embedding only")  # fmt: skip
+    print(
+        "DRY RUN: nothing is embedded, nothing is stored, nothing is spent"
+        if args.dry_run
+        else "REAL RUN: embedding only"
+    )
     result = ingest(
         corpus(workspaces),
         session_factory=sessions,
         embedder=embedder,
         dry_run=args.dry_run,
         max_cost_usd=args.max_cost_usd,
+        parser=parser,
     )
     summaries = list(result.workspaces.values())
     doc_tokens = sum(s.estimated_tokens - s.saved_tokens for s in summaries)
@@ -937,6 +1040,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     cache = EmbeddingCache(sessions)
     encoder = TiktokenEncoder()
     asked = questions_by_workspace(cases)
+    if args.copy == "scanned":  # each question is embedded where it is asked: arm B's workspace
+        asked = {scanned_workspace(w): qs for w, qs in asked.items()}
     counts = {w: [len(encoder.encode(q)) for q in qs] for w, qs in asked.items()}
     if args.dry_run:
         to_send = question_tokens = 0
@@ -2219,6 +2324,12 @@ def main(argv: list[str] | None = None) -> int:
     ingest_parser.add_argument("--dry-run", action="store_true")
     ingest_parser.add_argument("--yes", action="store_true")
     ingest_parser.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
+    ingest_parser.add_argument(
+        "--copy",
+        choices=["unscanned", "scanned"],
+        default="unscanned",
+        help="unscanned: arm A's workspaces; scanned: arm B's, read with the scan on",
+    )
     sub.add_parser("check", help="the free checks: reading, retrieval (no model call)")
     scan_parser = sub.add_parser("scan-filings", help="the scan over the stored chunks (free)")
     scan_parser.add_argument("--workers", type=int, default=0)
