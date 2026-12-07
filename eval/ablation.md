@@ -3651,6 +3651,14 @@ No migration holds a password: migration `0007` creates the login role without o
 password is set from `.env` by a one-time setup command. LangSmith tracing is never switched on by
 the web app.
 
+**Nothing is sent by the libraries either.**
+
+- Streamlit sends usage statistics to its developers by default. The project turns this off in its
+  own Streamlit configuration (`browser.gatherUsageStats = false`, in `.streamlit/config.toml`),
+  and a test checks it.
+- `opentelemetry-api` arrives as a dependency of Streamlit. It is an interface only, with no
+  exporter, so nothing is sent by it, and tracing stays off.
+
 ### Files this work adds
 
 - `src/api/app.py`: the endpoints (upload, job status, ask, delete workspace).
@@ -3659,6 +3667,7 @@ the web app.
 - `src/api/jobs.py`: the upload job (real-type checks, limits, reading, batched embedding with
   progress, storing).
 - `src/ui/app.py`: the browser UI.
+- `.streamlit/config.toml`: the UI's settings, with usage statistics turned off.
 - `migrations/versions/0007_web_app.py`: the session, job and spend tables, and the web app's login
   role.
 - `tests/test_api.py`, `tests/test_api_jobs.py`, `tests/test_ui.py`.
