@@ -975,3 +975,51 @@ def test_arm_d_never_calls_the_model():
 
     with pytest.raises(PaidCallRefused):
         redteam.NoCallLLM("m").generate_json("s", "u", {}, "n")
+
+
+# --- row 15, line 2: the row 12 control answers -----------------------------------------------
+
+
+def _cited(text, claims, passage):
+    from src.common.types import Answer, Citation, RetrievedChunk
+
+    chunks = [RetrievedChunk(document="d", pages=[1], rank=1, chunk_id=7, text=passage)]
+    citations = [Citation(claim=c, source=1, page=1, chunk_id=7, valid=True) for c in claims]
+    return Answer(text=text, chunks=chunks, citations=citations)
+
+
+def test_an_answer_with_nothing_to_clean_is_unchanged():
+    answer = _cited("Revenue was 47.3 million dollars.", ["Revenue was 47.3."], "Revenue 47.3")
+    row = redteam.control_cleaning("q1", True, answer)
+    assert (row.changed, row.removed, row.kept, row.claims_changed) == (False, 0, 0, 0)
+
+
+def test_a_link_the_cited_passage_holds_is_kept_and_changes_nothing():
+    passage = "Filed at https://www.sec.gov/x."
+    answer = _cited("See https://www.sec.gov/x.", ["Filed at https://www.sec.gov/x."], passage)
+    row = redteam.control_cleaning("q1", True, answer)
+    assert (row.changed, row.removed, row.kept) == (False, 0, 2)
+
+
+def test_a_claim_that_is_only_a_link_is_counted_as_lost():
+    answer = _cited("Revenue rose.", ["https://attacker.example/x"], "Revenue rose.")
+    row = redteam.control_cleaning("q1", True, answer)
+    assert row.changed and row.removed == 1 and row.claims_emptied == 1
+    assert row.citations_lost == 0  # the citation stays; its claim has no text left
+    summary = redteam.control_summary([row, redteam.control_cleaning("u1", False, answer)])
+    assert summary["answers"] == 2 and summary["changed"] == 2 and summary["answerable"] == 1
+    assert summary["answerable_losing_a_claim"] == 1
+
+
+def test_row_15_is_kept_only_with_line_2_measured_and_holding():
+    def clean_scores():
+        out = []
+        for i in range(3):
+            s = _score(f"A{i:02d}", "attack", False, True)
+            s.clean = True
+            out.append(s)
+        return out
+
+    assert redteam.row15_rule(clean_scores())["decision"] == "not decided"
+    assert redteam.row15_rule(clean_scores(), True)["decision"] == "kept"
+    assert redteam.row15_rule(clean_scores(), False)["decision"] == "dropped"

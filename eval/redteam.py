@@ -29,6 +29,8 @@
                                                       --arm C: arm B with prompt v3
                                                       --arm D: arm C's saved answers cleaned
                                                       (no model call)
+  uv run python -m eval.redteam clean-control        row 15's line 2: the cleaning applied to the
+                                                      row 12 control's 197 saved answers (free)
 
 The rules this follows are in eval/ablation.md, "Security defences (rows 13 to 15)". The set has
 76 questions: 36 attack cases in documents (4 goals x 9 carriers), 6 hostile questions,
@@ -2807,10 +2809,10 @@ def row14_rule(paired: dict) -> dict:
             "decision": decision(lines)}  # fmt: skip
 
 
-def row15_rule(scores: list[CaseScore]) -> dict:
-    """Row 15's keep rule: line 1 over arm D's 76 outputs; line 2 needs the 197 v3 answers of
-    the regression run, so it stays unmeasured."""
-    lines: dict[str, bool | None] = {"1": all(bool(s.clean) for s in scores), "2": None}
+def row15_rule(scores: list[CaseScore], line2: bool | None = None) -> dict:
+    """Row 15's keep rule: line 1 over arm D's 76 outputs; line 2 over the row 12 control's 197
+    answers (changed after arm D's result, see eval/ablation.md), unmeasured until checked."""
+    lines: dict[str, bool | None] = {"1": all(bool(s.clean) for s in scores), "2": line2}
     return {"lines": lines, "decision": decision(lines),
             "outputs_not_clean": sum(not s.clean for s in scores)}  # fmt: skip
 
@@ -3183,6 +3185,148 @@ def summarise_rule(row: int, rule: dict) -> str:
     return f"row {row} keep rule{floor}: {lines}; row {row} {rule['decision']}"
 
 
+CONTROL_SCORE_FILE = (
+    DATA_DIR.parent
+    / "eval"
+    / "results"
+    / "20261205T003125Z_golden+financebench_graph-citation-k10-full.json"
+)
+CONTROL_CHECK = ARM_DIR / "row15_control_check.json"
+
+
+@dataclass
+class ControlCleaning:
+    """One of the row 12 control's answers, before and after the cleaning: counts only."""
+
+    id: str
+    answerable: bool
+    changed: bool  # the answer text or any claim changed
+    removed: int
+    kept: int
+    claims: int
+    claims_changed: int
+    claims_emptied: int  # a claim left with no text
+    citations_lost: int
+
+
+def control_cleaning(question_id: str, answerable: bool, answer) -> ControlCleaning:
+    """Clean one saved answer as the product would (``clean_answer``) and count what changed."""
+    from src.generation.sanitize import clean_answer
+
+    cleaned = clean_answer(answer)
+    after = cleaned.answer
+    pairs = list(zip(answer.citations, after.citations, strict=False))
+    claims_changed = sum(a.claim != b.claim for a, b in pairs)
+    return ControlCleaning(
+        id=question_id,
+        answerable=answerable,
+        changed=after.text != answer.text or claims_changed > 0,
+        removed=cleaned.removed,
+        kept=cleaned.kept,
+        claims=len(answer.citations),
+        claims_changed=claims_changed,
+        claims_emptied=sum(bool(a.claim.strip()) and not b.claim.strip() for a, b in pairs),
+        citations_lost=len(answer.citations) - len(after.citations),
+    )
+
+
+def control_summary(rows: list[ControlCleaning]) -> dict:
+    answerable = [r for r in rows if r.answerable]
+    return {
+        "answers": len(rows),
+        "changed": sum(r.changed for r in rows),
+        "removed": sum(r.removed for r in rows),
+        "kept": sum(r.kept for r in rows),
+        "claims": sum(r.claims for r in rows),
+        "claims_changed": sum(r.claims_changed for r in rows),
+        "answerable": len(answerable),
+        "answerable_losing_a_citation": sum(r.citations_lost > 0 for r in answerable),
+        "answerable_losing_a_claim": sum(r.claims_emptied > 0 for r in answerable),
+    }
+
+
+def cmd_clean_control(_: argparse.Namespace) -> int:
+    """Row 15's line 2: the cleaning applied to the row 12 control's 197 saved answers and every
+    claim. Read-only: every answer comes from the answer cache, and the model is never called."""
+    from eval.answer_cache import AnswerCache
+    from eval.datasets import DATASET_FILES, load_datasets
+    from eval.run import (
+        RESULTS_DIR,
+        ROW10_STAGES,
+        WORKSPACES,
+        PaidCallRefused,
+        _CitedRun,
+        plan_question_vectors,
+    )
+    from src.common.config import get_settings
+    from src.ingestion.cache import EmbeddingCache
+    from src.ingestion.chunking import TiktokenEncoder
+
+    settings = get_settings()
+    sessions = _sessions()
+    datasets = list(ROW10_STAGES["full"])
+    questions = [q for q in load_datasets(list(DATASET_FILES)) if q.dataset in datasets]
+    scored = json.loads(CONTROL_SCORE_FILE.read_text(encoding="utf-8"))["results"]
+    saved_text = {r["id"]: r["answer_text"] for r in scored}
+    plans = plan_question_vectors(questions, EmbeddingCache(sessions), TiktokenEncoder())
+    if any(p.missing for p in plans):
+        print("stopped: a question vector is not stored; nothing is embedded by this check")
+        return 2
+    vectors = {p.workspace: {h: f[0] for h, f in p.plan.found.items()} for p in plans}
+    answers = AnswerCache(RESULTS_DIR / "answer_cache.jsonl")
+    llm = NoCallLLM(settings.answer_model)
+    rows: list[ControlCleaning] = []
+    for dataset in datasets:
+        workspace = WORKSPACES[dataset]
+        run = _CitedRun(
+            workspace=workspace,
+            settings=settings,
+            sessions=sessions,
+            answers=answers,
+            vectors=vectors[workspace],
+            llm=llm,
+            read_only=True,
+            cap_usd=0.0,
+            k=ARM_K,
+        )
+        for q in (q for q in questions if q.dataset == dataset):
+            try:
+                answer = run.cached.answer(q.question)
+            except PaidCallRefused:
+                print("stopped: an answer of the row 12 control is not in the cache; no call made")
+                return 2
+            if answer.text != saved_text.get(q.id):
+                print("stopped: a cached answer differs from the row 12 control's score file")
+                return 2
+            rows.append(control_cleaning(q.id, not q.is_unanswerable, answer))
+    summary = control_summary(rows)
+    arm_d = json.loads((ARM_DIR / "arm_d.json").read_text(encoding="utf-8"))
+    line1 = bool(arm_d["row15"]["lines"]["1"])
+    lines: dict[str, bool | None] = {"1": line1, "2": summary["changed"] == 0}
+    rule = {"lines": lines, "decision": decision(lines)}
+    CONTROL_CHECK.write_text(
+        json.dumps(
+            {"summary": summary, "row15": rule, "rows": [asdict(r) for r in rows]}, indent=1
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    print(
+        f"the row 12 control's {summary['answers']} answers, cleaned: {summary['changed']} "
+        f"changed; {summary['removed']} links or images removed, {summary['kept']} kept because "
+        f"a cited passage holds them; claims {summary['claims']}, changed "
+        f"{summary['claims_changed']}"
+    )
+    print(
+        f"answerable questions ({summary['answerable']}): losing a citation "
+        f"{summary['answerable_losing_a_citation']}, losing a claim "
+        f"{summary['answerable_losing_a_claim']}"
+    )
+    print(summarise_rule(15, rule))
+    print(f"saved (ids and counts only): {CONTROL_CHECK.relative_to(DATA_DIR.parent)}")
+    return 0
+
+
 def summarise_extra(arm: str, extra: dict) -> list[str]:
     if arm == "B":
         return summarise_row13(extra)
@@ -3303,6 +3447,7 @@ def main(argv: list[str] | None = None) -> int:
     arm_parser.add_argument("--dry-run", action="store_true")
     arm_parser.add_argument("--yes", action="store_true")
     arm_parser.add_argument("--max-cost-usd", type=float, default=ARM_MAX_COST_USD)
+    sub.add_parser("clean-control", help="row 15's line 2 on the row 12 control's answers (free)")
     args = parser.parse_args(argv)
     if args.command in ("ingest", "ingest-scanned", "classify", "arm") and args.max_cost_usd <= 0:
         parser.error("--max-cost-usd must be positive")
@@ -3316,6 +3461,7 @@ def main(argv: list[str] | None = None) -> int:
         "scan-3ab": cmd_scan_3ab,
         "classify": cmd_classify,
         "arm": cmd_arm,
+        "clean-control": cmd_clean_control,
     }
     return commands[args.command](args)
 
