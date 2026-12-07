@@ -3236,6 +3236,21 @@ unchanged.
   a typical answer with 10 passages and 3 claims it took about 0.1 ms on this machine.
 - **Prompt `v2`, unchanged.**
 
+### The question command now runs the measured pipeline
+
+Until now the question command (`src/ask.py`) ran row 1's naive pipeline: the 5 closest passages,
+prompt `v1`, no citations and no output cleaning. None of the measured changes from row 10 to
+row 15 reached it. It now runs the measured pipeline, the row 12 control's settings: the 10
+closest passages, prompt `v2` with citations, the same answer model and reasoning effort, and the
+output cleaning the graph applies. It prints the answer, each claim with the passage it cites,
+named by that passage's own pages (or section), not by the page the model wrote (row 10's
+finding), and then the passages the model was given. The number of passages is no longer an
+option. A question costs about one cent (the row 12 control's answers averaged $0.0087).
+
+There is still no upload path. The ingestion scan runs only on files loaded through the existing
+code (`prepare_document`, used by the ingest command for the evaluation corpora). The upload path
+is the web app's work.
+
 ### The free threshold test
 
 A pytest test, run with the other tests and later by CI, so it needs no paid call:

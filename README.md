@@ -140,7 +140,7 @@ uv run python -m src.ingestion.ingest --workspace eval-golden --dry-run
 # Costs money (eval-golden cost 0.18 cents; all 84 filings are estimated at about 23 cents)
 uv run python -m src.ingestion.ingest --workspace eval-golden --yes
 
-# Ask one question (a fraction of a cent)
+# Ask one question (about one cent: ten passages and a cited answer)
 uv run python -m src.ask --workspace eval-golden "your question"
 ```
 

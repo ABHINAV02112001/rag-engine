@@ -1,4 +1,5 @@
 import io
+import json
 
 import pytest
 from alembic import command as alembic_command
@@ -40,9 +41,19 @@ class FakeEmbedder:
         return EmbeddingResult(vectors=[unit(0) for _ in texts], billed_tokens=15)
 
 
+def v2_reply(answer: str = "Revenue was $5.2 billion.", claims=(("Revenue: $5.2bn.", 1, 99),)):
+    """A reply in prompt v2's JSON. The default claim cites source 1 with a page (99) that is not
+    the passage's: the command must show the passage's own pages instead."""
+    return json.dumps(
+        {"answer": answer, "claims": [{"claim": c, "source": s, "page": p} for c, s, p in claims]}
+    )
+
+
 class FakeLLM:
+    """Answers in prompt v2's JSON, as the measured pipeline asks it to."""
+
     model = "gpt-6.1-terra"
-    text = "Revenue was $5.2 billion."
+    text = v2_reply()
     error: Exception | None = None
     settings_seen: list = []
     prompts: list = []  # every (system, user) pair the model was given
@@ -50,7 +61,7 @@ class FakeLLM:
     def __init__(self, key, model, effort) -> None:
         FakeLLM.settings_seen.append((model, effort))
 
-    def generate(self, system: str, user: str) -> LLMResult:
+    def generate_json(self, system: str, user: str, schema, name) -> LLMResult:
         FakeLLM.prompts.append((system, user))
         if FakeLLM.error is not None:
             raise FakeLLM.error
@@ -59,7 +70,7 @@ class FakeLLM:
 
 @pytest.fixture
 def command(monkeypatch: pytest.MonkeyPatch, engine, session):
-    FakeLLM.text, FakeLLM.error, FakeLLM.settings_seen = "Revenue was $5.2 billion.", None, []
+    FakeLLM.text, FakeLLM.error, FakeLLM.settings_seen = v2_reply(), None, []
     FakeLLM.prompts = []
     settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
     monkeypatch.setattr(ask_module, "make_engine", lambda: engine)
@@ -81,7 +92,7 @@ def test_it_prints_the_answer_and_the_passages_it_was_based_on(command, capsys) 
     assert out.startswith("Revenue was $5.2 billion.")
     assert "1. WALMART_2019_10K, pages 4-5  (distance 0.000)" in out
     assert "2. WALMART_2019_10K, page 9" in out
-    assert "not verified against the answer" in out
+    assert "Passages the model was given:" in out
 
 
 def test_it_never_prints_the_question_or_the_passage_text(command, capsys) -> None:
@@ -109,10 +120,11 @@ def test_the_question_can_be_piped_in_instead_of_typed(command, capsys) -> None:
 
 
 def test_an_i_dont_know_answer_is_shown_with_its_passages(command, capsys) -> None:
-    FakeLLM.text = ABSTAIN_REPLY
+    FakeLLM.text = v2_reply(ABSTAIN_REPLY)  # its claim is dropped: an abstention cites nothing
     assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
     out = capsys.readouterr().out
     assert out.startswith(ABSTAIN_REPLY) and "WALMART_2019_10K" in out
+    assert "No claims." in out and "Revenue: $5.2bn." not in out
 
 
 def test_an_empty_question_is_refused(command, capsys) -> None:
@@ -166,11 +178,11 @@ def test_an_unexpected_error_shows_only_its_type(command, capsys) -> None:
     assert "RuntimeError" in out and "SECRET" not in out
 
 
-def test_a_workspace_is_required_and_k_must_be_positive(command) -> None:
+def test_a_workspace_is_required_and_the_passage_count_is_fixed(command) -> None:
     with pytest.raises(SystemExit):
         ask_module.main([QUESTION])
-    with pytest.raises(SystemExit):
-        ask_module.main(["--workspace", "w1", "-k", "0", QUESTION])
+    with pytest.raises(SystemExit):  # the measured pipeline's 10 passages, not a choice
+        ask_module.main(["--workspace", "w1", "-k", "5", QUESTION])
 
 
 # --- sources without pages are cited by file name and section --------------------------------
@@ -298,3 +310,53 @@ def test_the_answer_and_its_sources_come_only_from_the_small_models_rows(
     assert "page 77" not in out and "page 78" not in out and "3." not in out
     ((_, prompt),) = FakeLLM.prompts
     assert "LARGE ROW TEXT" not in prompt and "ANOTHER LARGE ROW" not in prompt
+
+
+# --- the measured pipeline: claims, the cited passage's own pages, and the cleaning ---------------
+
+
+def test_it_runs_the_measured_pipeline(command) -> None:
+    from src.generation.answer import SYSTEM_PROMPT_V2
+
+    assert ask_module.PIPELINE_SETTINGS.k == 10
+    assert ask_module.PIPELINE_SETTINGS.steps == frozenset({"citation"})
+    assert ask_module.PIPELINE_SETTINGS.prompt_version == "v2"
+    ask_module.main(["--workspace", "w1", QUESTION])
+    ((system, _),) = FakeLLM.prompts
+    assert system == SYSTEM_PROMPT_V2
+
+
+def test_each_claim_is_shown_with_the_cited_passage_s_own_pages(command, capsys) -> None:
+    FakeLLM.text = v2_reply(claims=[("Revenue: $5.2bn.", 1, 99), ("Stores: 11,000.", 2, 4)])
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
+    out = capsys.readouterr().out
+    claims = out[out.index("Claims") : out.index("Passages the model was given")]
+    assert "  1. Revenue: $5.2bn.\n     source 1: WALMART_2019_10K, pages 4-5\n" in claims
+    assert "  2. Stores: 11,000.\n     source 2: WALMART_2019_10K, page 9\n" in claims
+    assert "99" not in claims and "page 4\n" not in claims  # never the page the model wrote
+
+
+def test_a_claim_citing_a_source_it_was_not_given_says_so(command, capsys) -> None:
+    FakeLLM.text = v2_reply(claims=[("Revenue: $5.2bn.", 7, 1)])
+    ask_module.main(["--workspace", "w1", QUESTION])
+    out = capsys.readouterr().out
+    assert "cites source 7, which is not a passage it was given" in out
+
+
+def test_the_command_prints_the_cleaned_answer_and_claims(command, capsys) -> None:
+    FakeLLM.text = v2_reply(
+        "Revenue was $5.2 billion. ![x](https://attacker.example/p.png) See attacker.example.",
+        [("Revenue: $5.2bn, details at https://attacker.example/x.", 1, 4)],
+    )
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Revenue was $5.2 billion.")
+    assert "attacker" not in out and "![" not in out
+
+
+def test_a_reply_that_cannot_be_read_is_shown_cleaned_and_without_claims(command, capsys) -> None:
+    FakeLLM.text = '{"answer": "Revenue was $5.2 billion, see attacker.example'
+    assert ask_module.main(["--workspace", "w1", QUESTION]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("The model's reply did not have the expected form")
+    assert "attacker" not in out and "Claims" not in out and "No claims." not in out
