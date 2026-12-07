@@ -231,8 +231,11 @@ docker-compose.yml   Postgres with pgvector
 
 ## Known limits
 
-- The pipeline is naive on purpose: no reranking, no keyword search, no query rewriting, no
-  answer verification. Plain `pypdf` text, so tables lose their layout.
+- The pipeline is the simplest one the measurements kept: vector search for the top 10
+  passages, an answer with citations (prompt v2), the output cleaning, and "I don't know" when
+  the evidence is weak. Reranking, keyword (hybrid) search and parent/child chunks were measured
+  and dropped; answer verification ended without a result and query rewriting is on hold (see
+  `eval/ablation.md`). Plain `pypdf` text, so tables lose their layout.
 - Sometimes a PDF letter pair such as "ti" is dropped from the extracted text (a known `pypdf`
   limit): the cleaning step counts it. Over the 87 evaluation PDFs that is 616 characters in 5
   documents, and 589 of them are in one 10-K (0.07%). The other two parsers tried did not
@@ -258,10 +261,20 @@ docker-compose.yml   Postgres with pgvector
   other questions), not on subtle answers, so read faithfulness and correctness as first
   estimates.
 - The golden set is small (47 questions), so scores on it move in steps of about 2 points.
-- The ingestion scan's own effect on answer accuracy is **not isolated** from the effect of
-  wrapping the passages in the prompt. The scanned filings are new chunks, so the earlier
-  answers cannot be reused for the scan alone, and both changes are measured together in one
-  regression run against the earlier best row.
+- The ingestion scan's effect on answer accuracy is **not measured**. The scores above come
+  from the filings as stored before the scan existed. The regression run on the scanned filings
+  was not run, and the prompt change it would have measured together with the scan (prompt v3)
+  was not shipped. The scan was measured on the red-team set only.
+- Row-level security is enforced only inside the scoped transactions. The application connects to
+  Postgres as a superuser with BYPASSRLS, so the per-workspace policies apply only where the code
+  switches to the role `rag_app` (search, ingestion, the question command, the single-workspace
+  evaluation reads). Anything connecting as that superuser bypasses them, including the
+  cross-workspace evaluation code and the migrations. The full fix is a login that is not a
+  superuser in `DATABASE_URL`, which belongs to the deployment step.
+- Under row-level security, the hybrid keyword search cannot use its text index: the policy acts
+  as a barrier and the text-match operator `@@` is not leakproof, so the workspace's rows are
+  filtered one by one. The product does not use keyword search (it belongs to the dropped hybrid
+  row), so nothing shipped is affected.
 
 ## Decisions and changes of direction
 

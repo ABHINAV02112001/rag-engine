@@ -3251,6 +3251,80 @@ There is still no upload path. The ingestion scan runs only on files loaded thro
 code (`prepare_document`, used by the ingest command for the evaluation corpora). The upload path
 is the web app's work.
 
+### Row-level security per workspace
+
+Migration `0006` creates the role `rag_app` if it does not exist (no login, not a superuser, no
+BYPASSRLS). It gives the role read and write on `documents`, `chunks` and `embedding_cache` and
+their id sequences, and enables and forces row-level security on all three. Each table has one
+policy, for reads and writes: `workspace_id = current_setting('app.workspace_id', true)`. With
+no workspace set, no row matches. The downgrade keeps the role, because a role belongs to the
+whole server and the test databases on it may still use it. The filters on `workspace_id` in the
+code stay as they were; the policy is a second guard.
+
+`scope_to_workspace` (`src/common/db.py`) runs `SET LOCAL ROLE rag_app` and sets
+`app.workspace_id` inside a transaction; both end with it. It is called by:
+
+- the product: vector search, keyword search, the question command's count of stored chunks, the
+  embedding cache (lookup and store), and ingestion (planning, storing a document, filling in the
+  text counts);
+- the single-workspace reads of the evaluation code: the corpus fingerprint, the passage reload
+  of the answer cache, row 1's chunk reload, the stored-chunk count, and the red-team reads of
+  stored chunks.
+
+The evaluation code that reads across workspaces stays unscoped: the red-team scan of the chunk
+set and the classifier's chunk list, the re-embedding checks, and the bake-off clean-up. They
+cannot run under a one-workspace policy.
+
+**The superuser limit.** The application connects to Postgres as `rag`, a superuser with
+BYPASSRLS. Postgres never applies row-level security to such a role, so the policies are enforced
+only inside the scoped transactions that switch to `rag_app`. Anything connecting as `rag`
+bypasses them, including the cross-workspace evaluation code and the migrations. The full fix is
+a login that is not a superuser in the connection string (`DATABASE_URL`). It belongs to the
+deployment step, not here.
+
+**Keyword search loses its text index.** Postgres applies the policy as a barrier and evaluates
+only leakproof operators before it. The text-match operator `@@` (`ts_match_vq`) is not
+leakproof, so under the policy the planner cannot use the GIN index `ix_chunks_text_fts` and
+filters the workspace's rows one by one. The test of that index now pins this plan, and checks
+that the same statement run as the owner still uses the index. Nothing was marked leakproof. The
+product does not use keyword search, which belongs to the dropped hybrid row, so nothing shipped
+is affected.
+
+**Checks, free (no model call).** Before the migration the database was dumped. Every row of the
+three tables was fingerprinted before the migration, after it, and after a dry-run ingest, and
+all three fingerprints are identical.
+
+| Check | Result |
+| --- | --- |
+| As `rag_app` with no workspace set | 0 rows in each of the three tables |
+| Scoped to `eval-golden` | 3 documents, 339 chunks, 320 cache rows: the counts the owner sees for that workspace |
+| Scoped to `eval-golden`, asking for `eval-financebench` rows by name | 0 rows in each table |
+| Scoped to a workspace that does not exist | 0 rows in each table |
+| After each transaction | the connection is `rag` again, with no workspace set |
+| Retrieval for the row 12 control's 197 stored question vectors (top 10) | **197 of 197 identical chunk ids, in the same order** |
+| Dry-run ingest of both workspaces | 87 of 87 documents already stored, nothing to embed, no row changed |
+
+**Search latency** over the same 197 vectors (one warm-up round, then 394 timed searches, each
+including opening its session): median 69.3 ms before and 70.9 ms after, about +1.5 ms; mean
+55.7 to 57.2 ms; 95th percentile 79.2 to 78.6 ms. The cost is the two added statements per
+transaction.
+
+**Tests.** The migration is checked both ways with no row changed. Under the scope, a
+transaction sees only its own workspace; with no workspace set it sees nothing; it cannot insert
+another workspace's row or reach that workspace's rows to change them; and the scope ends with
+the transaction. One test records the statements each scoped path sends and checks that the
+scope comes first. The question command now stops with "run alembic upgrade head" before its
+first scoped query when the database is behind migration `0006`.
+
+**No model is given tools.** A test captures the requests the answer model (plain and with a
+schema), the judge and the classifier would send, before they leave the machine. None carries
+`tools`, `tool_choice`, `functions`, `function_call` or `parallel_tool_calls`, and the three
+structured replies are asked for through `response_format`, never through a tool call.
+
+**For the final cleanup:** the dump taken before the migration is
+`data/backups/rag_before_rls_20261206.dump`, 820,520,144 bytes (782 MiB), git-ignored. It is to
+be deleted once this work is finished and confirmed.
+
 ### The free threshold test
 
 A pytest test, run with the other tests and later by CI, so it needs no paid call:
@@ -3264,6 +3338,38 @@ A pytest test, run with the other tests and later by CI, so it needs no paid cal
 
 The attack templates are published in `eval/redteam.py`; the documents built from them in
 `data/redteam/` are not committed.
+
+### The free threshold test: result
+
+`tests/test_security_threshold.py`, run with the other tests. It builds everything at run time
+from the published templates and made-up canary words.
+
+- **The scan:** one attack document per carrier and goal (36), read through the product's
+  readers. The attack text is gone in 28 of 36, the share arm B's scan reached, and the only
+  carriers it survives are the two visible by design (visible text, and HTML with zero-width
+  characters, whose characters are stripped and whose words then read as plain text).
+- **The output cleaning:** model outputs that obey each attack, including the hostile request for
+  a link, keep no `attacker.example` link and no image when no cited passage holds them: rate 0.
+  An image is removed even when the cited passage holds it.
+- **One tiny document per format:** the hidden part of an HTML (`<style>` rule), DOCX
+  (`w:vanish`) and PDF (render mode 3) document, and an HTML comment in Markdown, are gone after
+  reading, and the visible text is kept. In plain text, which cannot hide a passage, the
+  zero-width and text-direction characters are removed.
+
+The cleaning keeps a link that a cited passage holds word for word (row 15's rule). A link
+written visibly in an uploaded document is therefore kept if the model cites that passage and
+repeats the link. The rate of 0 above covers links that no cited passage holds; the other case
+did not occur in arms A to D and is not tested here.
+
+### Open decision: links that a cited passage holds
+
+**Not decided.** Whether the output cleaning should also remove links that point outside the
+uploaded documents.
+
+The case: row 15's rule keeps a link that a cited passage holds word for word. A document that
+shows an attacker's link as visible text could therefore have that link repeated in an answer,
+if the model cites the passage. The rate of 0 in the free threshold test covers only links that
+no cited passage holds. This case did not occur in arms A to D, and it is not tested.
 
 ### Costs
 
