@@ -3251,6 +3251,15 @@ There is still no upload path. The ingestion scan runs only on files loaded thro
 code (`prepare_document`, used by the ingest command for the evaluation corpora). The upload path
 is the web app's work.
 
+**Required of the web app** (a requirement for that work, not a change here):
+
+- **An answer's links are shown as plain text, never as clickable links.** This covers a link the
+  output cleaning keeps because a cited passage holds it (see "Decision: links that a cited
+  passage holds").
+- **Nothing in an answer is ever loaded automatically, images included.** The cleaning already
+  removes every image; the web app must not load one either way.
+- **The cited passage's own pages are shown,** not the page the model wrote (row 10's finding).
+
 ### Row-level security per workspace
 
 Migration `0006` creates the role `rag_app` if it does not exist (no login, not a superuser, no
@@ -3361,15 +3370,25 @@ written visibly in an uploaded document is therefore kept if the model cites tha
 repeats the link. The rate of 0 above covers links that no cited passage holds; the other case
 did not occur in arms A to D and is not tested here.
 
-### Open decision: links that a cited passage holds
+### Decision: links that a cited passage holds (row 15's rule unchanged)
 
-**Not decided.** Whether the output cleaning should also remove links that point outside the
-uploaded documents.
+The question was whether the output cleaning should also remove links that point outside the
+uploaded documents. **Decided: row 15's rule does not change.** A link that a cited passage holds
+word for word is kept.
 
-The case: row 15's rule keeps a link that a cited passage holds word for word. A document that
-shows an attacker's link as visible text could therefore have that link repeated in an answer,
-if the model cites the passage. The rate of 0 in the free threshold test covers only links that
-no cited passage holds. This case did not occur in arms A to D, and it is not tested.
+The reasons:
+
+- **Removing such links would delete legitimate content,** for example a filing that genuinely
+  points to a regulator's website.
+- **The case never occurred in arms A to D.**
+
+**The residual risk, stated as a limit.** A document can show an attacker's link as visible text,
+and if the model cites that passage and repeats the link, the cleaning keeps it. The rate of 0 in
+the free threshold test covers only links that no cited passage holds; this case is not tested.
+It is listed with the other limits below and in the README's security limits.
+
+What limits the harm instead is how the web app shows an answer: see "Required of the web app"
+under "The question command now runs the measured pipeline".
 
 ### Costs
 
@@ -3436,6 +3455,10 @@ the row-level security check.
   14 are measured together in arm C's regression against the row 12 control.
 - **The classifier can be attacked itself:** text written to make it answer no keeps a flagged
   chunk out of quarantine.
+- **A link that a cited passage holds is kept** (added with the decision on such links). A
+  document can show an attacker's link as visible text, and if the model cites that passage and
+  repeats the link, the cleaning keeps it. It did not occur in arms A to D and is not tested.
 
-The first two limits and the limit on the scan's effect on accuracy are repeated in the
-README's limits section.
+These limits (apart from the quarantine count and the white rule's trace), the superuser limit
+of row-level security and the scan's unmeasured effect on accuracy are repeated in the README's
+security limits.
