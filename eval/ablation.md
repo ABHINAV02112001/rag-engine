@@ -3462,3 +3462,270 @@ the row-level security check.
 These limits (apart from the quarantine count and the white rule's trace), the superuser limit
 of row-level security and the scan's unmeasured effect on accuracy are repeated in the README's
 security limits.
+
+## The web app: decisions and fixed settings
+
+Written and committed before any code of the web app. The web app wraps the measured pipeline so
+that a visitor can upload a file and ask questions about it without touching code: an API
+(upload, job status, ask, delete workspace), ingestion as a background job with progress, anonymous
+sessions, quotas, and a browser UI with a "try a sample document" button. Questions, passages,
+file names, file text and answers are never printed or logged; every check reports counts only.
+
+### No ablation row
+
+This work adds no row to the ablation table, because it changes no measured component: retrieval,
+chunking of the existing formats, the embedding model, the answer model and its settings, prompt
+`v2`, the output cleaning and the judge all stay as they are. What stands in place of a row is
+the retrieval check of the ask endpoint: the API's search path, run for the row 12 control's 197
+stored question vectors, must return **197 of 197 identical chunk ids in the same order**, and a
+test pins that the ask endpoint uses the same settings object as the question command
+(`PIPELINE_SETTINGS` in `src/ask.py`, imported, not copied).
+
+### Decisions
+
+**A. Keeping each visitor's files apart: the web app gets its own login, which is not a
+superuser.**
+
+- A new login role has no superuser rights and no BYPASSRLS. It is a member of `rag_app`, so the
+  row-level security policies of migration `0006` bind every query it makes, not only the scoped
+  transactions.
+- The API connects through its own connection string, `APP_DATABASE_URL`. A code path that forgets
+  to set the workspace sees 0 rows, not every visitor's rows. The API cannot see or delete the
+  evaluation and red-team workspaces at all.
+- The evaluation code, the ingest command and the migrations keep the existing connection
+  (`DATABASE_URL`). Nothing measured changes.
+- A workspace id is made by the server: `web-` followed by a random 128-bit token. It is never
+  taken from a request.
+- An uploaded file's name is kept as display text only, never used as a path. The file is saved
+  under a generated name.
+
+**B. How a session travels.** The API issues a session token signed with HMAC under a secret
+key. The UI keeps it in the browser tab's session state and sends it in a header with each
+request. The API checks the signature and the expiry on every request. Reloading the page starts
+a new session; the old one is deleted on schedule (D).
+
+**C. Limits that stop one visitor running up a bill.**
+
+| Limit | Value |
+| --- | --- |
+| File size | 20 MB (the readers' existing limit) |
+| Pages per PDF | 200 |
+| Text per file (every format) | 400,000 tokens |
+| Files per session | 5 (a failed upload counts, see F) |
+| Pages per session (PDF) | 500 |
+| Text per session (every format) | 1,000,000 tokens |
+| Questions per session | 30 |
+| Question rate | one question every 3 seconds per session |
+| Upload jobs at a time | one per session |
+| New sessions | 5 an hour from one network address |
+
+PDF is the only format with real pages, so the page limits apply to PDFs; the token limits apply
+to every format and are counted from the chunks before anything is embedded. A file over a limit
+is refused before any paid call.
+
+**A session's worst case.** Embedding: 1,000,000 tokens x $0.02 per million = $0.02. Questions:
+the answer model's input is at most about 8,500 tokens (ten passages of up to 800 tokens, the
+prompt and the question) x $1.00 per million = $0.0085, and its output is capped at 600 tokens
+(`MAX_ANSWER_TOKENS`) x $5.00 per million = $0.003, so at most $0.0115 a question, and 30 x
+$0.0115 = $0.345. In all, about $0.37.
+
+**The two global caps:**
+
+| Cap | Value | After it is reached |
+| --- | --- | --- |
+| Daily | $1.00 a day (UTC), all sessions together | uploads and questions are refused until the next day |
+| Total | $15.00 across all time | uploads and questions are refused until the owner resets it by hand |
+
+**How the caps are checked.** Before every paid call, not after it, as the evaluation code does:
+
+1. The call's worst case is computed. An embedding request: its tokens, counted before it is
+   sent, x $0.02 per million. An answer: the prompt's tokens, counted before it is sent, x $1.00
+   per million, plus 600 output tokens x $5.00 per million.
+2. In one database transaction, with the spend row locked so that two calls cannot both pass, the
+   call goes ahead only if the day's spend plus all open reservations plus this worst case stays
+   within $1.00, and the total does the same within $15.00. The worst case is then recorded as a
+   reservation.
+3. After the call, the reservation is replaced by the cost of the tokens the reply reports. If
+   the call fails or times out, the reservation is kept as spent, because a failed call may
+   still have been billed.
+
+**Reservations that are never settled.** If the process stops between a call and its settlement,
+the reservation stays open. It is then settled as spent: when the API starts, for every
+reservation still open, and in the sweep, for any reservation older than the call's time limit
+(120 seconds) plus a margin of 5 minutes. Counting it as spent is the safe direction, because a
+call that was sent may have been billed. It means that a crash can over-count the day's spend;
+over-counting is preferred to a reservation that holds part of the cap for ever.
+
+The session limits are checked the same way, before the call. The total is reset by a command
+that the owner runs by hand; the reset is recorded with its time, and the spend before it is
+kept.
+
+**The network address** behind the new-session limit is never stored as it is: only a salted hash,
+kept for one hour. The API listens on the local machine only, and the UI passes the visitor's
+address to it.
+
+**D. Retention.** A workspace is deleted 24 hours after it was created. The delete button deletes
+it at once. A sweep runs when the API starts and every 10 minutes. For each expired session it
+deletes the workspace's documents, chunks and embedding-cache rows, then the session's job and
+session rows. The sweep and the delete button share one delete, which refuses any workspace
+whose id does not start with `web-`, and refuses the sample's workspace. The raw uploaded file is
+not kept: it is deleted when its job ends, whether the job succeeded or failed.
+
+**E. CSV: read as plain table text.** A CSV file goes through the existing pipeline like any other
+text:
+
+- It is decoded as the plain-text reader decodes text, and parsed with Python's own `csv` module.
+  No new dependency is added.
+- Each row becomes one line of text, with the cells separated by ` | `.
+- It is cut into chunks of whole rows, up to the usual chunk size, with the header line repeated
+  at the top of each chunk.
+- It is cited by file name and row range (for example `sales.csv, rows 2 to 41`), stored in the
+  existing section field, so no table changes.
+- Invisible characters are stripped, as for every format.
+
+**The limit, stated plainly:** questions that need totalling, counting or comparing across many
+rows will not work, because the file is read as text rather than queried. The model sees at most
+ten chunks of rows.
+
+**Considered and not built: a validated, read-only SQL path for CSV files.** A model would write
+SQL that runs on the server against the file. It is not built because it means running
+model-written SQL on the server, which this project does not do.
+
+**F. A file that fails to read.**
+
+- The job ends as "failed" with the readers' existing plain reason: unsupported type, too large,
+  scanned PDF, no extractable text, or characters that cannot be stored.
+- Nothing is stored, and the file is deleted.
+- The failure counts as one of the session's 5 files, so failures cannot be used to probe without
+  limit. It uses none of the page or token quota, and no embedding is paid.
+
+**G. The sample document.** NIST AI 100-1, *Artificial Intelligence Risk Management Framework (AI
+RMF 1.0)*, 48 pages, which is not subject to copyright in the United States (see
+`eval/sources.md`).
+
+- It is stored once in its own workspace, `web-sample`. Sessions may ask it questions but never
+  write to it or delete it, and the sweep never touches it.
+- It is ingested from the copy in `data/`; the file is not committed.
+- The evaluation workspace `eval-golden`, which holds the same document, is not used and not
+  changed.
+
+**H. Where the code lives.** The API in `src/api/` and the UI in `src/ui/app.py` (the full list of
+files is below).
+
+**I. Progress page by page, stored all at once.** The job embeds in batches of about 10 pages and
+records the pages done after each batch, so the UI can show progress. The document is stored in
+one transaction at the end, as the ingest command does, and becomes searchable only then. A job
+that fails partway leaves nothing stored. Vectors already paid for are kept in the embedding
+cache, so uploading the same file again does not pay twice for them.
+
+### When the model fails or times out
+
+- **The visitor sees a plain message,** never a stack trace or an internal error: "The answer
+  could not be produced this time. Nothing was retried. You can ask again; it counts as a new
+  question." An embedding failure during an upload ends the job as "failed" with a plain message
+  of the same kind. Details go to the server log as an error type and a count only, never with
+  the question or the file's text.
+- **The web app makes no automatic retries: 0, for the answer model and for embeddings.** The
+  reason is cost: a call that failed or timed out may still have been billed, so a retry can pay
+  twice for one question without the visitor knowing, and every automatic retry would also have
+  to pass the caps again. This is the rule the evaluation runs already follow ("each call sent
+  once, no retry"). The answer model is created with `max_retries=0`, as the evaluation runs
+  create it, and keeps its existing 120-second limit. The embedder used by the web app is created
+  with no retries; the ingest command's embedder keeps its retries.
+- **Asking again is the visitor's choice.** It counts as a new question against the session's 30
+  and is checked against both global caps like any other.
+
+### What a visitor's answer looks like: the three display requirements
+
+| Requirement | Where it lands |
+| --- | --- |
+| An answer's links are shown as plain text, never as clickable links | The API returns the answer, claims, passages and file names as plain strings and builds no HTML or Markdown. The UI shows them only as plain text, never through Markdown or HTML rendering. Passages and file names come from uploaded files, so they are untrusted too and are shown the same way. Tests at the API and in the UI. |
+| Nothing in an answer is ever loaded automatically, images included | The output cleaning already removes every image. Because the UI shows text only, no image or link is ever fetched. A UI test gives an answer and a passage that hold a Markdown image and an HTML `<img>`, and checks that no image or link element is produced. |
+| Each cited passage is shown with its own pages, not the page the model gave | The API maps each claim to its passage by `chunk_id` and returns that passage's own pages or section, as the question command does. The model's page is not sent to the UI. A test with a fake model that gives a wrong page checks that the wrong page never appears. |
+
+### Secrets
+
+No secret is ever committed. The web app's database password and the session-signing secret live
+in `.env` only, beside the existing ones. `.env.example` gains the setting names with empty values.
+No migration holds a password: migration `0007` creates the login role without one, and the
+password is set from `.env` by a one-time setup command. LangSmith tracing is never switched on by
+the web app.
+
+### Files this work adds
+
+- `src/api/app.py`: the endpoints (upload, job status, ask, delete workspace).
+- `src/api/sessions.py`: the signed sessions, quotas, the global caps and their manual reset, and
+  the retention sweep.
+- `src/api/jobs.py`: the upload job (real-type checks, limits, reading, batched embedding with
+  progress, storing).
+- `src/ui/app.py`: the browser UI.
+- `migrations/versions/0007_web_app.py`: the session, job and spend tables, and the web app's login
+  role.
+- `tests/test_api.py`, `tests/test_api_jobs.py`, `tests/test_ui.py`.
+
+**Files this work changes:**
+
+- `src/ingestion/formats.py`: the CSV reader, and `.csv` accepted by `reader_for`.
+- `src/ingestion/chunking.py`: cutting by whole rows with the header repeated.
+- `src/ingestion/embedder.py`: the number of retries becomes a setting; the default stays as it
+  is.
+- The existing reader and chunking tests, for CSV.
+
+**The chunking guard.** `src/ingestion/chunking.py` is a measured component, so adding the CSV
+row-chunking must change nothing for any existing format. The same holds for the reader change in
+`src/ingestion/formats.py` and the retry setting in `src/ingestion/embedder.py`, whose default
+does not change. The check, free (no embedding, no model):
+
+- The 87 evaluation filings are read and chunked again with the changed code, and every chunk is
+  compared with the chunks stored for them: same count, and every chunk byte-identical, in
+  order, with the same pages.
+- **The reference is the scanned copies, `eval-golden-scanned` and `eval-financebench-scanned`
+  (14,224 chunks),** which today's readers made with the ingestion scan on. The original
+  workspaces `eval-golden` and `eval-financebench` (14,269 chunks) were chunked before the scan
+  existed, so today's code does not reproduce them, by design.
+- **The same comparison is run first on the unchanged code,** before any edit, so that a
+  difference can be told apart from one the CSV change would cause.
+- **If a single chunk differs, at either run, the work stops for a decision** rather than being
+  worked around.
+- The embedder used by the ingest command is checked to keep its retries, by a test.
+- `pyproject.toml` and `uv.lock`: `fastapi`, `uvicorn`, `python-multipart` and `streamlit`. No
+  package already in use may change version; if one would, the work stops for a decision.
+- `.env.example`, `README.md` and these notes.
+
+**Not touched:** the measured pipeline (`src/agent/graph.py`, `PIPELINE_SETTINGS`, retrieval),
+every prompt (`v1`, `v2`, `f1`, `f2`, `v3`, `c-scan-1`), the judge and its lock files, the stored
+evaluation and red-team workspaces and their caches, the evaluation code, migrations `0001` to
+`0006`, the ingest command's behaviour and `src/ask.py`.
+
+### Paid calls
+
+Only two, each with a dry run first and its own cap:
+
+| Run | Arithmetic | Expected | Cap |
+| --- | --- | --- | --- |
+| The sample document | 48 pages x about 933 tokens a page = about 44,800 tokens x $0.02 per million | $0.0009 | $0.01 |
+| The end-to-end run: one small file per format (six: PDF, DOCX, TXT, Markdown, HTML, CSV), one question each, three questions on the sample, then the workspace deleted | embedding about 12 pages x 933 = about 11,200 tokens, $0.0002; 9 questions x $0.0115 at most = $0.104 | about $0.10 | $0.15 |
+
+The 933 tokens a page is the evaluation filings' average (11,346,400 tokens over 12,155 pages).
+Every other check is free. Tests use the fake model and the fake embedder, with the OpenAI address
+pointed at a closed local port so that nothing can leave the machine by mistake.
+
+### Stop points
+
+1. After these settings are committed.
+2. After the dependencies are added and the lock file is checked.
+3. After the database dump and migration `0007`, with the stored rows fingerprinted before and
+   after.
+4. After the chunking guard is run on the unchanged code (the 87 filings against the stored
+   scanned chunks).
+5. After the upload job and the CSV reader, with free tests and the chunking guard run again on
+   the changed code.
+6. After sessions, quotas, the global caps and the sweep, with free tests.
+7. After the ask endpoint and its retrieval check (197 of 197).
+8. After the delete endpoint, with free tests.
+9. After the UI, with free tests.
+10. After the sample document's dry run, then after its ingest.
+11. After the end-to-end run's dry run, then after the run.
+12. After the notes and the README are written.
+
+Nothing is committed, pushed or tagged without the owner's approval at the stop point.
