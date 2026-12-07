@@ -30,6 +30,7 @@ from src.generation.answer import (
 )
 from src.generation.llm import LLM, LLMResult
 from src.generation.naive import TOP_K, Reply, Usage
+from src.generation.sanitize import clean_answer
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import Embedder
 from src.retrieval.vector import SearchHit, as_retrieved, search
@@ -158,22 +159,27 @@ class GraphPipeline:
         return {"answer": answer}
 
     def _cite(self, state: GraphState) -> dict[str, Any]:
-        """Read the v2 reply: the answer, and each claim mapped to the passage it cites.
+        """Read the v2 reply: the answer, and each claim mapped to the passage it cites, then
+        clean it (``src/generation/sanitize.py``).
 
         A reply that does not fit the schema is kept as a parse failure: its raw text is the
-        answer text, it is not an abstention, and it has no citations.
+        answer text, it is not an abstention, and it has no citations. It is cleaned too, against
+        no passage, since it cites none.
         """
         reply = parse_cited_reply(state["reply"].text)
         chunks = as_retrieved(state["hits"])
         if reply.claims is None:
-            return {"answer": Answer(text=reply.answer, chunks=chunks, parse_failed=True)}
-        abstained = is_abstention(reply.answer)
-        citations = [] if abstained else cite(reply.claims, state["hits"])
-        return {
-            "answer": Answer(
+            answer = Answer(text=reply.answer, chunks=chunks, parse_failed=True)
+        else:
+            abstained = is_abstention(reply.answer)
+            citations = [] if abstained else cite(reply.claims, state["hits"])
+            answer = Answer(
                 text=reply.answer, abstained=abstained, chunks=chunks, citations=citations
             )
-        }
+        # Output cleaning (row 15): every image, and every link, URL or domain that no passage
+        # the answer cites holds word for word, is removed from the answer and from each claim
+        # before the answer leaves the graph.
+        return {"answer": clean_answer(answer).answer}
 
     def _abstain(self, state: GraphState) -> dict[str, Any]:
         # Nothing stored for this workspace: do not ask the model to guess.

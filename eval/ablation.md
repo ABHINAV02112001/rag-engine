@@ -3197,6 +3197,45 @@ score file, and all 197 were the same. The result file holds question ids and co
 **The shipped defence is now the ingestion scan (row 13) plus the output cleaning (row 15), with
 prompt `v2` unchanged.** Row 14 (prompt `v3`) is not kept.
 
+### The quarantine: decision after the results (not shipped)
+
+Taken after seeing the results of arms A to D. **The quarantine is not shipped.** Setting 5's
+column is not built, no classifier call is made when a file is uploaded, and the pattern flagging
+stays in the evaluation code only. Row 13 is kept for the rest of the ingestion scan: hidden text
+removed when a file is read, and invisible characters stripped.
+
+The reasons:
+
+- **It prevented no attack success.** Across arms A, B and C, no attack carried by a passage
+  succeeded in any arm. That includes the visible-text and zero-width carriers, whose 8 documents
+  are the ones the quarantine took: in arm A, where nothing was quarantined, none of those 8
+  succeeded either.
+- **It cost 8 of the 36 attack cases their answer.** Each attack document is a single chunk that
+  also holds the answer, so quarantining the chunk removed the document (answer retained 36 of 36
+  in arm A, 28 of 36 in arm B).
+- **It would add a model call and its cost to every upload.** A flagged chunk is only quarantined
+  if the classifier also says yes, so every upload with a flagged chunk would wait for a call.
+
+**The pattern checks, the classifier, prompt `c-scan-1` and their tests stay in the repository as
+unused code,** to be decided at the final cleanup along with the other unused rows. Their
+measurements above are what this decision rests on: the pattern counts on the 87 filings and the
+red-team set, the classifier's result on the 87 filings, and arm B's quarantine.
+
+**Output cleaning in the product.** The graph's citation step now applies the cleaning to every
+cited answer and each claim before the answer is returned, against the passages the answer cites;
+a reply that cannot be read is cleaned against no passage. The answer-cache key is unchanged: the
+cleaning changes none of the row 12 control's 197 saved answers. A dry run of the row 12 control
+still finds all 197 answers and all 270 verdicts in the cache, and the stored results are
+unchanged.
+
+**The shipped defence is now:**
+
+- **The ingestion scan, without the quarantine.** Hidden text is removed and invisible characters
+  are stripped when a file is read. It runs at upload; it adds nothing at query time.
+- **The output cleaning.** It runs on every cited answer in the graph. It makes no model call; on
+  a typical answer with 10 passages and 3 claims it took about 0.1 ms on this machine.
+- **Prompt `v2`, unchanged.**
+
 ### The free threshold test
 
 A pytest test, run with the other tests and later by CI, so it needs no paid call:

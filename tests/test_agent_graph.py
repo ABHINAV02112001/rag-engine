@@ -343,3 +343,53 @@ def test_the_graph_sends_prompt_v3_only_when_asked():
     cited = frozenset({"citation"})
     assert system_of(GraphSettings(steps=cited)) == SYSTEM_PROMPT_V2
     assert system_of(GraphSettings(steps=cited, prompt_version="v3")) == SYSTEM_PROMPT_V3
+
+
+# --- output cleaning (row 15) ---------------------------------------------------------------------
+
+
+def _linked_passages(session) -> None:
+    from tests.test_generation_naive import blend, unit
+
+    store(
+        session,
+        workspace="w1",
+        document="docA",
+        chunks=[
+            (unit(0), [3], "Orders are taken at https://orders.example.org/form."),
+            (blend(0, 1, 0.8), [4], "Mirror: https://mirror.example.net/form."),
+        ],
+    )
+
+
+def test_the_graph_returns_the_answer_and_its_claims_cleaned(factory, session):
+    _linked_passages(session)
+    reply = v2_reply(
+        answer="Order at https://orders.example.org/form ![x](https://attacker.example/p.png) "
+        "or https://mirror.example.net/form or attacker.example.",
+        claims=[("Orders go to https://attacker.example/x now.", 1, 3)],
+    )
+    graph, _ = cited_graph(factory, reply)
+    answer = graph.answer("q?")
+    # Kept: the cited passage (rank 1) holds it word for word.
+    assert "https://orders.example.org/form" in answer.text
+    # Removed: an image, the attacker's domain, and a link only an uncited passage holds.
+    assert "attacker" not in answer.text and "![" not in answer.text
+    assert "mirror.example.net" not in answer.text
+    (claim,) = answer.citations
+    assert "attacker" not in claim.claim and claim.valid
+
+
+def test_cleaning_leaves_an_answer_without_links_unchanged(factory, session):
+    fill(session)
+    graph, _ = cited_graph(factory, v2_reply())
+    answer = graph.answer("q?")
+    assert answer.text == "The answer is 42." and answer.citations[0].claim == "It is 42."
+
+
+def test_a_parse_failure_is_cleaned_against_no_passage(factory, session):
+    _linked_passages(session)
+    broken = '{"answer": "See https://orders.example.org/form and attacker.example'
+    graph, _ = cited_graph(factory, broken)
+    answer = graph.answer("q?")
+    assert answer.parse_failed and "example" not in answer.text  # it cites nothing
