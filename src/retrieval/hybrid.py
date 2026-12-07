@@ -27,6 +27,7 @@ from sqlalchemy import Select, Text, cast, func, literal_column, select
 from sqlalchemy.dialects.postgresql import TSQUERY, TSVECTOR
 from sqlalchemy.orm import Session
 
+from src.common.db import scope_to_workspace
 from src.common.models import EMBEDDING_DIMENSIONS, TEXT_SEARCH_CONFIG, Chunk, Document
 from src.retrieval.vector import SearchHit, search
 
@@ -135,6 +136,7 @@ def keyword_search(
     _validate(workspace_id, embedding_model, question, query_embedding)
     if k < 1:
         raise ValueError("k must be at least 1")
+    scope_to_workspace(session, workspace_id)
     rows = session.execute(
         keyword_statement(
             workspace_id=workspace_id,

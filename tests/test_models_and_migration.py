@@ -3,10 +3,10 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import event, inspect, text
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from src.common.db import make_engine
+from src.common.db import SCOPED_ROLE, make_engine, scope_to_workspace
 from src.common.models import (
     EMBEDDING_DIMENSIONS,
     SOURCE_FORMAT_RULE,
@@ -734,7 +734,9 @@ def test_migration_0005_adds_only_an_index_and_is_fully_reversible() -> None:
             engine.dispose()
 
 
-def test_the_keyword_search_uses_the_text_index(engine, session: Session) -> None:
+def test_the_keyword_search_loses_the_text_index_under_row_level_security(
+    engine, session: Session
+) -> None:
     # Three chunks match the question and 400 do not, so the index is worth using.
     store_chunks(
         session,
@@ -771,7 +773,198 @@ def test_the_keyword_search_uses_the_text_index(engine, session: Session) -> Non
         event.remove(engine, "before_cursor_execute", capture)
     assert len(hits) == 3  # the 400 filler chunks share no word with the question
     statement, parameters = sent[-1]
-    plan = "\n".join(
-        row[0] for row in session.connection().exec_driver_sql("EXPLAIN " + statement, parameters)
+
+    def plan() -> str:
+        rows = session.connection().exec_driver_sql("EXPLAIN " + statement, parameters)
+        return "\n".join(row[0] for row in rows)
+
+    # Under the workspace scope (still active: same transaction, as rag_app) the policy acts as a
+    # barrier: Postgres applies only leakproof operators before it, and @@ (ts_match_vq) is not
+    # leakproof. So the planner cannot use the GIN index and filters the workspace's rows one by
+    # one. This is the measured cost of row-level security for keyword search; nothing is marked
+    # leakproof to get the index back.
+    scoped = plan()
+    assert TEXT_INDEX not in scoped
+    assert any("Filter" in line and "@@" in line for line in scoped.splitlines())
+    # As the owner, outside the policy, the same statement still uses the index: the query's
+    # expression is still the one the index was built on.
+    session.execute(text("RESET ROLE"))
+    assert TEXT_INDEX in plan()
+
+
+# --- row-level security per workspace (0006) ------------------------------------------------------
+
+SECURED_TABLES = ("documents", "chunks", "embedding_cache")
+
+
+def row_security(engine) -> dict[str, tuple[bool, bool]]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
+                "WHERE relname IN ('documents', 'chunks', 'embedding_cache')"
+            )
+        )
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+
+def policies(engine) -> dict[str, tuple[str, str, str]]:
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT tablename, cmd, qual, with_check FROM pg_policies"))
+        return {r[0]: (r[1], r[2], r[3]) for r in rows}
+
+
+def test_migration_0006_secures_the_three_tables_and_leaves_every_row_untouched() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0005")
+        engine = make_engine(url)
+        try:
+            vector = "[" + ",".join(["0.01"] * EMBEDDING_DIMENSIONS) + "]"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO documents (workspace_id, name, file_sha256, page_count, "
+                        "parser) VALUES ('w1', 'doc', 'abc', 3, 'pypdf 7.2.0')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO chunks (workspace_id, document_id, chunk_index, text, "
+                        "token_count, pages, embedding, embedding_model) VALUES "
+                        "('w1', 1, 0, 'net revenue grew', 3, '{1}', :v, 'model-a')"
+                    ),
+                    {"v": vector},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO embedding_cache (workspace_id, embedding_model, text_sha256, "
+                        "embedding, token_count) VALUES ('w1', 'model-a', :h, :v, 3)"
+                    ),
+                    {"h": "a" * 64, "v": vector},
+                )
+
+            def snapshot():
+                with engine.connect() as conn:  # ctid is the row's place on disk
+                    return [
+                        [tuple(r) for r in conn.execute(text(f"SELECT ctid::text, * FROM {t}"))]
+                        for t in SECURED_TABLES
+                    ]
+
+            before = snapshot()
+            assert row_security(engine) == {t: (False, False) for t in SECURED_TABLES}
+
+            command.upgrade(config, "0006")
+            assert snapshot() == before  # no row was rewritten or changed
+            assert row_security(engine) == {t: (True, True) for t in SECURED_TABLES}
+            rule = "(workspace_id = current_setting('app.workspace_id'::text, true))"
+            assert policies(engine) == {t: ("ALL", rule, rule) for t in SECURED_TABLES}
+            with engine.connect() as conn:
+                role = conn.execute(
+                    text(
+                        "SELECT rolcanlogin, rolsuper, rolbypassrls FROM pg_roles "
+                        "WHERE rolname = :r"
+                    ),
+                    {"r": SCOPED_ROLE},
+                ).one()
+            assert tuple(role) == (False, False, False)
+
+            command.downgrade(config, "0005")
+            assert snapshot() == before
+            assert row_security(engine) == {t: (False, False) for t in SECURED_TABLES}
+            assert policies(engine) == {}
+            with engine.connect() as conn:  # the role stays: it belongs to the whole server
+                assert (
+                    conn.execute(
+                        text("SELECT count(*) FROM pg_roles WHERE rolname = :r"), {"r": SCOPED_ROLE}
+                    ).scalar_one()
+                    == 1
+                )
+
+            command.upgrade(config, "0006")  # and forward again
+            assert snapshot() == before
+            assert row_security(engine) == {t: (True, True) for t in SECURED_TABLES}
+        finally:
+            engine.dispose()
+
+
+def two_workspaces(session: Session) -> None:
+    for workspace in ("w1", "w2"):
+        document = add_document(session, workspace)
+        session.add(make_chunk(document))
+        session.add(cache_entry(workspace_id=workspace))
+    session.commit()
+
+
+def counts(session: Session, where: str = "") -> tuple[int, ...]:
+    return tuple(
+        session.execute(text(f"SELECT count(*) FROM {t} {where}")).scalar_one()
+        for t in SECURED_TABLES
     )
-    assert TEXT_INDEX in plan  # the query's expression is the one the index was built on
+
+
+def test_a_scoped_transaction_sees_only_its_own_workspace(cache_session: Session) -> None:
+    two_workspaces(cache_session)
+    assert counts(cache_session) == (2, 2, 2)  # the owner, unscoped, sees both
+    cache_session.commit()
+    scope_to_workspace(cache_session, "w1")
+    assert counts(cache_session) == (1, 1, 1)
+    assert counts(cache_session, "WHERE workspace_id = 'w2'") == (0, 0, 0)  # asked by name
+    cache_session.rollback()
+
+
+def test_the_role_with_no_workspace_set_sees_no_rows(cache_session: Session) -> None:
+    two_workspaces(cache_session)
+    cache_session.execute(text(f"SET LOCAL ROLE {SCOPED_ROLE}"))
+    assert counts(cache_session) == (0, 0, 0)
+    cache_session.rollback()
+
+
+def test_a_workspace_with_no_rows_sees_none_of_the_others(cache_session: Session) -> None:
+    two_workspaces(cache_session)
+    scope_to_workspace(cache_session, "w3")
+    assert counts(cache_session) == (0, 0, 0)
+    cache_session.rollback()
+
+
+def test_a_scoped_transaction_cannot_write_another_workspace_s_rows(
+    cache_session: Session,
+) -> None:
+    two_workspaces(cache_session)
+    scope_to_workspace(cache_session, "w1")
+    with pytest.raises(ProgrammingError, match="row-level security"):
+        cache_session.execute(
+            text(
+                "INSERT INTO documents (workspace_id, name, file_sha256, page_count, parser) "
+                "VALUES ('w2', 'planted', 'x', 1, 'p')"
+            )
+        )
+    cache_session.rollback()
+    scope_to_workspace(cache_session, "w1")
+    updated = cache_session.execute(text("UPDATE documents SET parser = 'changed'")).rowcount
+    deleted = cache_session.execute(text("DELETE FROM chunks WHERE workspace_id = 'w2'")).rowcount
+    assert (updated, deleted) == (1, 0)  # its own document only; w2's chunk is out of reach
+    cache_session.rollback()
+
+
+def test_the_scope_ends_with_the_transaction(cache_session: Session) -> None:
+    two_workspaces(cache_session)
+    owner = cache_session.execute(text("SELECT current_user")).scalar_one()
+    cache_session.commit()
+    scope_to_workspace(cache_session, "w1")
+    assert cache_session.execute(text("SELECT current_user")).scalar_one() == SCOPED_ROLE
+    cache_session.commit()
+    assert cache_session.execute(text("SELECT current_user")).scalar_one() == owner
+    assert (
+        cache_session.execute(
+            text("SELECT coalesce(current_setting('app.workspace_id', true), '')")
+        ).scalar_one()
+        == ""
+    )
+    assert counts(cache_session) == (2, 2, 2)
+    cache_session.rollback()
+
+
+def test_the_scope_needs_a_workspace(cache_session: Session) -> None:
+    with pytest.raises(ValueError, match="workspace_id is required"):
+        scope_to_workspace(cache_session, "")

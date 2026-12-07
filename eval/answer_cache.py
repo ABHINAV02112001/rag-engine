@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.common.db import scope_to_workspace
 from src.common.interfaces import Pipeline
 from src.common.models import Chunk
 from src.common.types import Answer, Citation, RetrievedChunk
@@ -34,6 +35,7 @@ def corpus_fingerprint(
 ) -> str:
     """A short string that changes whenever the workspace's stored chunks change."""
     with session_factory() as session:
+        scope_to_workspace(session, workspace_id)
         count, last_id, tokens = session.execute(
             select(
                 func.count(),
@@ -238,6 +240,7 @@ class CachedPipeline:
 
     def _passage_texts(self, ids: Sequence[int]) -> dict[int, str]:
         with self._session_factory() as session:
+            scope_to_workspace(session, self._workspace_id)
             rows = session.execute(
                 select(Chunk.id, Chunk.text).where(
                     Chunk.id.in_(set(ids)), Chunk.workspace_id == self._workspace_id

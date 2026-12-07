@@ -78,7 +78,7 @@ from src.agent.graph import (
     cache_label,
 )
 from src.common.config import Settings, get_settings
-from src.common.db import make_engine, make_session_factory
+from src.common.db import make_engine, make_session_factory, scope_to_workspace
 from src.common.interfaces import Pipeline, Reranker
 from src.common.models import TEXT_SEARCH_CONFIG, Chunk, Document
 from src.common.types import Answer
@@ -972,6 +972,7 @@ def _stored_hits(
     """Row 1's stored chunks, read back with their text (this workspace only), in row 1's order."""
     ids = [c["chunk_id"] for c in chunks]
     with sessions() as session:
+        scope_to_workspace(session, workspace)
         rows = session.execute(
             select(
                 Chunk.id,
@@ -2162,6 +2163,7 @@ def check_workspaces(
         with sessions() as session:
             session.execute(text("SELECT 1"))
             for dataset in datasets:
+                scope_to_workspace(session, WORKSPACES[dataset])
                 stored = session.scalar(
                     select(func.count())
                     .select_from(Chunk)

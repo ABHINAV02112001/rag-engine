@@ -360,3 +360,29 @@ def test_a_reply_that_cannot_be_read_is_shown_cleaned_and_without_claims(command
     out = capsys.readouterr().out
     assert out.startswith("The model's reply did not have the expected form")
     assert "attacker" not in out and "Claims" not in out and "No claims." not in out
+
+
+def test_a_database_one_migration_behind_is_stopped_before_the_scoped_query(
+    monkeypatch, capsys
+) -> None:
+    # At 0005 every column exists, but not the row-level security of 0006: the command must say
+    # so before it switches to the role, and never ask the model.
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-not-a-real-key"))
+    FakeLLM.prompts = []
+    with temporary_database(migrate=False) as url:
+        alembic_command.upgrade(alembic_config(url), "0005")
+        old_engine = make_engine(url)
+        try:
+            monkeypatch.setattr(ask_module, "make_engine", lambda: old_engine)
+            monkeypatch.setattr(ask_module, "get_settings", lambda: settings)
+            monkeypatch.setattr(ask_module, "OpenAILLM", FakeLLM)
+            assert ask_module.main(["--workspace", "w1", QUESTION]) == 2
+        finally:
+            old_engine.dispose()
+    out = capsys.readouterr().out
+    assert "alembic upgrade head" in out and "cannot reach" not in out
+    assert FakeLLM.prompts == []
+
+
+def test_the_command_needs_the_row_security_migration() -> None:
+    assert ask_module.REQUIRED_REVISION == "0006"

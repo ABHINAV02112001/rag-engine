@@ -9,7 +9,7 @@ import sys
 from typing import Any
 
 import psycopg
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, func, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -43,6 +43,26 @@ def make_engine(url: str | URL | None = None, **kwargs: Any) -> Engine:
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:
     """Sessions that keep loaded values readable after a commit."""
     return sessionmaker(engine, expire_on_commit=False)
+
+
+# Row-level security (migration 0006): the role the policies bind, and the per-transaction setting
+# they compare each row's workspace_id with.
+SCOPED_ROLE = "rag_app"
+WORKSPACE_SETTING = "app.workspace_id"
+
+
+def scope_to_workspace(session: Session, workspace_id: str) -> None:
+    """Bind the rest of the session's current transaction to one workspace.
+
+    Switches to the role rag_app, which row-level security binds, and sets app.workspace_id, so
+    every later statement in the transaction sees and writes only that workspace's rows in
+    documents, chunks and embedding_cache. Both end when the transaction ends (commit or
+    rollback). The filters on workspace_id in the queries stay as well; this is a second guard.
+    """
+    if not workspace_id:
+        raise ValueError("workspace_id is required")
+    session.execute(text(f"SET LOCAL ROLE {SCOPED_ROLE}"))
+    session.execute(select(func.set_config(WORKSPACE_SETTING, workspace_id, True)))
 
 
 def enable_pgvector() -> str:

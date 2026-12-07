@@ -17,10 +17,11 @@ import argparse
 import sys
 
 from sqlalchemy import func, inspect, select, text
+from sqlalchemy.orm import Session
 
 from src.agent.graph import GraphPipeline, GraphSettings
 from src.common.config import MissingSettingError, get_settings
-from src.common.db import make_engine, make_session_factory
+from src.common.db import make_engine, make_session_factory, scope_to_workspace
 from src.common.models import Chunk
 from src.common.types import Answer
 from src.generation.answer import format_source
@@ -31,6 +32,19 @@ from src.ingestion.embedder import EmbeddingError, OpenAIEmbedder
 
 # The measured pipeline: the row 12 control's settings (see eval/ablation.md).
 PIPELINE_SETTINGS = GraphSettings(k=10, steps=frozenset({"citation"}), prompt_version="v2")
+
+
+# The oldest migration this code works with: 0006 creates the role rag_app and the row-level
+# security policies the workspace scope relies on. The revision ids are zero-padded numbers, so
+# they compare as text in the order they were made.
+REQUIRED_REVISION = "0006"
+
+
+def database_revision(session: Session) -> str | None:
+    """The migration the database is at, or None if it has never been migrated."""
+    if not inspect(session.connection()).has_table("alembic_version"):
+        return None
+    return session.scalar(text("SELECT version_num FROM alembic_version"))
 
 
 def claim_lines(answer: Answer, reply: Reply) -> list[str]:
@@ -74,6 +88,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with sessions() as session:
             session.execute(text("SELECT 1"))
+            revision = database_revision(session)
+    except Exception as exc:
+        print(
+            f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
+        )
+        return 2
+    # Before anything that needs the role rag_app, which migration 0006 creates.
+    if revision is None or revision < REQUIRED_REVISION:
+        print("the database is behind this version of the code: run  uv run alembic upgrade head")
+        return 2
+    try:
+        with sessions() as session:
+            scope_to_workspace(session, args.workspace)
             stored = session.scalar(
                 select(func.count())
                 .select_from(Chunk)
@@ -86,9 +113,6 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"cannot reach the database: {type(exc).__name__} (is it running? docker compose up -d)"
         )
-        return 2
-    if "section" not in {c["name"] for c in inspect(engine).get_columns("chunks")}:
-        print("the database is behind this version of the code: run  uv run alembic upgrade head")
         return 2
     if not stored:
         print(f"No documents are stored in workspace '{args.workspace}'.")

@@ -36,7 +36,7 @@ from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import MissingSettingError, get_settings
-from src.common.db import make_engine, make_session_factory
+from src.common.db import make_engine, make_session_factory, scope_to_workspace
 from src.common.interfaces import Parser
 from src.common.models import Chunk, Document
 from src.ingestion.cache import EmbeddingCache, embed_with_cache, file_sha256
@@ -223,6 +223,7 @@ def plan_documents(
                 planned.append(Planned(doc, "missing"))
                 continue
             sha = file_sha256(doc.path)
+            scope_to_workspace(session, doc.workspace)
             existing = session.scalar(
                 select(Document).where(
                     Document.workspace_id == doc.workspace, Document.name == doc.document
@@ -251,6 +252,7 @@ def store_document(
 ) -> None:
     """Save a document and all its chunks in one transaction: all or nothing."""
     with session_factory() as session, session.begin():
+        scope_to_workspace(session, prepared.workspace)
         document = session.scalar(
             select(Document).where(
                 Document.workspace_id == prepared.workspace, Document.name == prepared.name
@@ -678,6 +680,7 @@ def fill_text_counts(
     to_read: list[tuple[CorpusDocument, int, str]] = []  # (document, row id, stored hash)
     with session_factory() as session:
         for doc in docs:
+            scope_to_workspace(session, doc.workspace)
             row = session.scalar(
                 select(Document).where(
                     Document.workspace_id == doc.workspace, Document.name == doc.document
@@ -713,6 +716,7 @@ def fill_text_counts(
             continue
         if not dry_run:
             with session_factory() as session, session.begin():
+                scope_to_workspace(session, doc.workspace)
                 written = session.execute(
                     update(Document)
                     .where(

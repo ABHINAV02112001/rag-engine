@@ -33,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.common.db import scope_to_workspace
 from src.common.interfaces import Parser
 from src.common.models import EmbeddingCacheEntry
 from src.common.types import PageText, ParsedDocument
@@ -191,6 +192,7 @@ class EmbeddingCache:
         wanted = list(dict.fromkeys(hashes))
         found: dict[str, tuple[list[float], int]] = {}
         with self.session_factory() as session:
+            scope_to_workspace(session, workspace)
             for start in range(0, len(wanted), LOOKUP_BATCH):
                 rows = session.execute(
                     select(
@@ -212,6 +214,7 @@ class EmbeddingCache:
     ) -> None:
         """Save (hash, vector, token count) items. A key that already exists is left as it is."""
         with self.session_factory() as session, session.begin():
+            scope_to_workspace(session, workspace)
             for start in range(0, len(items), STORE_BATCH):
                 rows = [
                     {

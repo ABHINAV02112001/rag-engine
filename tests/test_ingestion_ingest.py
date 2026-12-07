@@ -1766,3 +1766,86 @@ def test_fill_counts_counts_documents_not_rows_and_leaves_every_chunk_row_alone(
     again = fill(docs, factory)
     assert again.filled == [] and again.already_had == 2  # documents, not 4 rows
     assert all_chunk_rows(factory) == chunks_before
+
+
+# --- every query on the three tables runs inside a workspace scope (row-level security) ----------
+
+
+def _scoped_calls(engine, call) -> list[tuple[str, str | None]]:
+    """Run ``call`` and return, in order, what each statement did: ("scope", workspace) for the
+    switch to rag_app and the workspace setting, ("table", None) for a statement on a table."""
+    from sqlalchemy import event
+
+    seen: list[tuple[str, str | None]] = []
+    role_switched = False
+
+    def capture(conn, cursor, statement, parameters, context, executemany) -> None:
+        nonlocal role_switched
+        if statement.startswith("SET LOCAL ROLE rag_app"):
+            role_switched = True
+        elif "set_config" in statement and role_switched:
+            values = parameters.values() if isinstance(parameters, dict) else parameters
+            workspace = next(v for v in values if isinstance(v, str) and v.startswith("w"))
+            seen.append(("scope", workspace))
+            role_switched = False
+        elif any(t in statement for t in ("documents", "chunks", "embedding_cache")):
+            seen.append(("table", None))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        call()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return seen
+
+
+def test_every_ingestion_and_retrieval_query_runs_inside_its_workspace_scope(
+    tmp_path, factory, engine
+) -> None:
+    from eval.answer_cache import corpus_fingerprint
+    from src.retrieval.hybrid import keyword_search
+    from src.retrieval.vector import search
+
+    doc = make_doc(tmp_path, "a", [words(0, 100)], workspace="wscope")
+    prepared = ingest_module.prepare_document(doc, WordEncoder())
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    vector[0] = 1.0
+    cache = EmbeddingCache(factory)
+
+    def in_session(fn):
+        def go():
+            with factory() as session:
+                fn(session)
+
+        return go
+
+    calls = {
+        "store_document": lambda: ingest_module.store_document(
+            factory, prepared, [vector] * len(prepared.chunks), EMBEDDING_MODEL
+        ),
+        "plan_documents": lambda: ingest_module.plan_documents([doc], factory, EMBEDDING_MODEL),
+        "cache store": lambda: cache.store("wscope", EMBEDDING_MODEL, [("a" * 64, vector, 3)]),
+        "cache lookup": lambda: cache.lookup("wscope", EMBEDDING_MODEL, ["a" * 64]),
+        "search": in_session(
+            lambda s: search(
+                s, workspace_id="wscope", query_embedding=vector, embedding_model=EMBEDDING_MODEL
+            )
+        ),
+        "keyword search": in_session(
+            lambda s: keyword_search(
+                s,
+                workspace_id="wscope",
+                question="words",
+                query_embedding=vector,
+                embedding_model=EMBEDDING_MODEL,
+            )
+        ),
+        "corpus fingerprint": lambda: corpus_fingerprint(factory, "wscope", EMBEDDING_MODEL),
+    }
+    for name, call in calls.items():
+        seen = _scoped_calls(engine, call)
+        assert seen, name
+        # The first thing done is the scope, for this workspace; every table statement follows.
+        assert seen[0] == ("scope", "wscope"), (name, seen[:3])
+        assert {kind for kind, _ in seen[1:]} <= {"table", "scope"}, name
+    assert counts(factory) == (1, len(prepared.chunks))  # stored under the policy

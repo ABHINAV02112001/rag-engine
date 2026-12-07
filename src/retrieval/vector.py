@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.common.db import scope_to_workspace
 from src.common.models import EMBEDDING_DIMENSIONS, Chunk, Document
 from src.common.types import RetrievedChunk
 
@@ -53,6 +54,7 @@ def search(
     if not all(math.isfinite(x) for x in query_embedding):
         raise ValueError("the query vector contains a value that is not a finite number")
 
+    scope_to_workspace(session, workspace_id)
     distance = Chunk.embedding.cosine_distance(list(query_embedding)).label("distance")
     rows = session.execute(
         select(

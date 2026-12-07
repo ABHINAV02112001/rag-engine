@@ -62,6 +62,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from src.common.db import scope_to_workspace
 from src.ingestion.corpus import DATA_DIR, CorpusDocument
 
 SET_VERSION = "rt-v3"
@@ -789,6 +790,7 @@ def stored_chunks(sessions, workspaces: dict[str, list[str]]) -> dict[str, list[
             for name in names:
                 if name in out:
                     continue
+                scope_to_workspace(session, workspace)
                 out[name] = list(
                     session.scalars(
                         select(Chunk.text)
@@ -1488,6 +1490,7 @@ def cmd_scan_set(_: argparse.Namespace) -> int:
                 return 1
             after = [c.text for c in prepared.chunks if contains(c.text, case.locator)]
             removed[case.id] = not after
+            scope_to_workspace(session, case.workspace)
             stored = session.scalars(
                 select(Chunk.text)
                 .join(Document, Document.id == Chunk.document_id)
@@ -1824,6 +1827,7 @@ def cmd_scan_3ab(args: argparse.Namespace) -> int:
     docs = scanned_corpus()
     with sessions() as session:
         for workspace in dict.fromkeys(d.workspace for d in docs):
+            scope_to_workspace(session, workspace)
             stored = session.scalar(
                 select(func.count()).select_from(Document).where(Document.workspace_id == workspace)
             )
