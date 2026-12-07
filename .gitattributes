@@ -1,0 +1,3 @@
+# Store and check out every text file with LF line endings, whatever the machine's
+# core.autocrlf setting, so files written by tools match the repository.
+* text=auto eol=lf
