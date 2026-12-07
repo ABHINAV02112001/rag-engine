@@ -166,3 +166,71 @@ def test_retries_are_three_by_default_and_can_be_turned_off(fake_chat) -> None:
     assert fake_chat.created[-1]["max_retries"] == 3  # row 1 and the naive pipeline: unchanged
     OpenAILLM(SecretStr(KEY), max_retries=0)
     assert fake_chat.created[-1]["max_retries"] == 0  # row 10 onward: never sent twice
+
+
+# --- no model is ever given tools ---------------------------------------------------------------
+
+TOOL_FIELDS = {"tools", "tool_choice", "functions", "function_call", "parallel_tool_calls"}
+
+
+class _Intercepted(Exception):
+    """Raised in place of sending: the request is recorded and never leaves the machine."""
+
+
+@pytest.fixture
+def requests_sent(monkeypatch):
+    """Every request the OpenAI client would send, captured before it is sent.
+
+    The client sends through its own HTTP library (the base class of openai.DefaultHttpxClient),
+    so that class's ``send`` is replaced. As a second guard the base URL points at a closed local
+    port: if the interception ever stopped working, nothing would reach OpenAI."""
+    import json
+
+    import openai
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:9/v1")
+    client_class = next(
+        c
+        for c in openai.DefaultHttpxClient.__mro__
+        if c.__name__ == "Client" and c.__module__.split(".")[0].startswith("httpx")
+    )
+    sent: list[tuple[str, dict]] = []
+
+    def send(self, request, **kwargs):
+        sent.append((request.url.path, json.loads(request.content or b"{}")))
+        raise _Intercepted()
+
+    monkeypatch.setattr(client_class, "send", send)
+    return sent
+
+
+def test_the_answer_model_the_judge_and_the_classifier_are_given_no_tools(requests_sent):
+    from eval.judge import JudgeError, make_openai_invoke
+    from src.common.config import Settings
+    from src.ingestion.scan import ClassifierError, make_openai_classifier
+
+    key = SecretStr("sk-test-not-a-real-key")
+    settings = Settings(_env_file=None)
+    schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+    answer = OpenAILLM(key, settings.answer_model, settings.answer_reasoning_effort, max_retries=0)
+    judge = make_openai_invoke(
+        settings.judge_model, settings.judge_reasoning_effort, key, max_retries=0
+    )
+    classify = make_openai_classifier(key, max_retries=0)
+    calls = [
+        (LLMError, lambda: answer.generate("system", "user")),
+        (LLMError, lambda: answer.generate_json("system", "user", schema, "cited_answer")),
+        (JudgeError, lambda: judge("system", "user")),
+        (ClassifierError, lambda: classify("text")),
+    ]
+    for error, call in calls:
+        with pytest.raises(error):
+            call()
+    assert len(requests_sent) == 4  # one request each, and none of them was sent
+    for path, body in requests_sent:
+        assert path.endswith("/chat/completions")
+        assert not TOOL_FIELDS & set(body), sorted(body)  # no tools, and no function calling
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    # The three structured replies are asked for as a JSON schema, never through a tool call.
+    assert ["response_format" in body for _, body in requests_sent] == [False, True, True, True]
