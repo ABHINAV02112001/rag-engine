@@ -2244,3 +2244,16 @@ def test_an_api_error_stops_the_control(control, tmp_path, capsys):
 def test_only_5_and_10_passages_have_a_cited_row(control, tmp_path, capsys):
     assert main(row10_args(tmp_path / "out", "pilot", "-k", "7", "--dry-run")) == 2
     assert "row 12 control a k of 10" in capsys.readouterr().out
+
+
+def test_the_v3_cache_key_names_prompt_v3_and_leaves_the_v2_key_unchanged():
+    settings = Settings(_env_file=None)
+    cited = frozenset({"citation"})
+    v2 = run_module.graph_key_parts(settings, "eval-golden", GraphSettings(k=10, steps=cited))
+    v3 = run_module.graph_key_parts(
+        settings, "eval-golden", GraphSettings(k=10, steps=cited, prompt_version="v3")
+    )
+    assert v2 == {**v2, "pipeline": "graph+citation+k10", "prompt_version": "v2"}
+    assert (v3["pipeline"], v3["prompt_version"]) == ("graph+citation+k10+v3", "v3")
+    assert v3["system_prompt_sha256"] != v2["system_prompt_sha256"]
+    assert answer_cache_key(v3, "fp", "q?") != answer_cache_key(v2, "fp", "q?")

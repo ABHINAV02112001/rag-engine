@@ -23,6 +23,7 @@ from src.generation.answer import (
     ANSWER_SCHEMA_NAME,
     build_prompt,
     build_prompt_v2,
+    build_prompt_v3,
     cite,
     is_abstention,
     parse_cited_reply,
@@ -50,10 +51,17 @@ class GraphSettings:
     k: int = TOP_K
     embedding_model: str = EMBEDDING_MODEL
     steps: frozenset[str] = field(default_factory=frozenset)
+    # The answer prompt when the citation step is on: "v2", or "v3" (the passages wrapped in
+    # tags and declared untrusted).
+    prompt_version: str = "v2"
 
     def __post_init__(self) -> None:
         if self.k < 1:
             raise ValueError("k must be at least 1")
+        if self.prompt_version not in ("v2", "v3"):
+            raise ValueError(f"unknown prompt version {self.prompt_version!r}")
+        if self.prompt_version != "v2" and "citation" not in self.steps:
+            raise ValueError("prompt v3 needs the citation step")
         unknown = set(self.steps) - set(NEW_STEPS)
         if unknown:
             raise ValueError(f"unknown steps: {sorted(unknown)}; the steps are {list(NEW_STEPS)}")
@@ -68,6 +76,8 @@ def cache_label(settings: GraphSettings) -> str:
     label = BASELINE_LABEL if not settings.steps else "graph+" + "+".join(sorted(settings.steps))
     if settings.k != TOP_K:
         label += f"+k{settings.k}"
+    if settings.prompt_version != "v2":  # v2's labels stay as they were
+        label += f"+{settings.prompt_version}"
     return label
 
 
@@ -171,7 +181,10 @@ class GraphPipeline:
 
     def _prompt(self, question: str, hits: Sequence[SearchHit]) -> tuple[str, str]:
         """The (system, user) messages the generate step sends: row 1's, or prompt v2 when the
-        citation step is on (v1's user message with the v2 system prompt)."""
+        citation step is on (v1's user message with the v2 system prompt), or prompt v3 when the
+        settings ask for it (the passages wrapped in tags and declared untrusted)."""
+        if self.cites and self.settings.prompt_version == "v3":
+            return build_prompt_v3(question, hits)
         if self.cites:
             return build_prompt_v2(question, hits)
         return build_prompt(question, hits)

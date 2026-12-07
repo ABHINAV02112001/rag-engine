@@ -318,3 +318,28 @@ def test_the_label_never_stays_the_same_when_the_number_of_passages_differs(k):
         assert cache_label(GraphSettings(k=k, steps=steps)) != cache_label(
             GraphSettings(steps=steps)
         )
+
+
+def test_prompt_v3_gets_its_own_cache_label_and_v2_labels_stay_as_they_were():
+    v2 = GraphSettings(k=10, steps=frozenset({"citation"}))
+    v3 = GraphSettings(k=10, steps=frozenset({"citation"}), prompt_version="v3")
+    assert cache_label(v2) == "graph+citation+k10"
+    assert cache_label(v3) == "graph+citation+k10+v3"
+    with pytest.raises(ValueError):
+        GraphSettings(prompt_version="v3")  # v3 is a cited prompt
+    with pytest.raises(ValueError):
+        GraphSettings(steps=frozenset({"citation"}), prompt_version="v4")
+
+
+def test_the_graph_sends_prompt_v3_only_when_asked():
+    from src.generation.answer import SYSTEM_PROMPT_V2, SYSTEM_PROMPT_V3
+
+    def system_of(settings):
+        graph = object.__new__(GraphPipeline)
+        graph.settings = settings
+        graph.cites = "citation" in settings.steps
+        return graph._prompt("q", [])[0]
+
+    cited = frozenset({"citation"})
+    assert system_of(GraphSettings(steps=cited)) == SYSTEM_PROMPT_V2
+    assert system_of(GraphSettings(steps=cited, prompt_version="v3")) == SYSTEM_PROMPT_V3

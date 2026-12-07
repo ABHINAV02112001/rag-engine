@@ -86,9 +86,11 @@ from src.generation.answer import (
     ABSTAIN_REPLY,
     ANSWER_PROMPT_VERSION,
     ANSWER_PROMPT_VERSION_V2,
+    ANSWER_PROMPT_VERSION_V3,
     ANSWER_SCHEMA,
     SYSTEM_PROMPT,
     SYSTEM_PROMPT_V2,
+    SYSTEM_PROMPT_V3,
     build_prompt,
 )
 from src.generation.llm import (
@@ -859,10 +861,10 @@ def graph_key_parts(
     if label != BASELINE_LABEL:
         parts = {**parts, "pipeline": label, "steps": sorted(graph_settings.steps)}
     if "citation" in graph_settings.steps:
-        parts["prompt_version"] = ANSWER_PROMPT_VERSION_V2
-        parts["system_prompt_sha256"] = hashlib.sha256(
-            SYSTEM_PROMPT_V2.encode("utf-8")
-        ).hexdigest()[:16]
+        v3 = graph_settings.prompt_version == ANSWER_PROMPT_VERSION_V3
+        system = SYSTEM_PROMPT_V3 if v3 else SYSTEM_PROMPT_V2
+        parts["prompt_version"] = ANSWER_PROMPT_VERSION_V3 if v3 else ANSWER_PROMPT_VERSION_V2
+        parts["system_prompt_sha256"] = hashlib.sha256(system.encode("utf-8")).hexdigest()[:16]
         parts["answer_schema_sha256"] = answer_schema_sha256()
     return parts
 
