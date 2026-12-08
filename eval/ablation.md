@@ -3852,3 +3852,61 @@ embedding call was made and nothing was spent.
   deleting unexpired sessions, the ledger or a non-session workspace, and a short secret
   accepted. The token-expiry break was first missed, because the session row expires at the
   same moment; a test with a token that expires before its session now catches it.
+
+### The ask endpoint: result (free)
+
+`POST /questions` in `src/api/app.py`. No model or embedding call was made and nothing was spent.
+
+- **The measured pipeline, imported.** The endpoint builds `GraphPipeline` with
+  `PIPELINE_SETTINGS` imported from `src/ask.py`; a test pins that it is the same object, and
+  another records the settings the endpoint actually builds with. Neither `src/ask.py` nor the
+  pipeline changed.
+- **The session's own workspace only,** through the web app's login. A session with no stored
+  file is refused before anything is counted or spent.
+- **What comes back, all plain strings,** with no HTML or Markdown built and nothing escaped:
+  the answer, each claim with the number of the passage it cites, and each passage with its
+  number, file name, location and text. A claim is matched to its passage by chunk id; the
+  location is the passage's own pages (PDF) or the headings above it. The page and source
+  number the model wrote are not sent.
+- **Question limits:** 30 a session and one every 3 seconds, checked before anything is spent.
+  An empty question, or one over 1,000 characters, is refused without being counted. The
+  1,000-character cap is an addition: it keeps the question within the worst case fixed above.
+- **The caps,** before each call: the question's embedding (its tokens, counted exactly), then
+  the answer, reserved at its worst case: the prompt's tokens at the model's input price plus
+  600 output tokens. The answer model's own tokenizer is not on this machine and fetching it is
+  a download, so the prompt is counted with the embedding tokenizer, plus 10% and 64 tokens for
+  the messages' framing and the reply's schema. For English text this tokenizer counts at least
+  as many tokens as the newer one, so the reservation errs high. The reservation is then
+  replaced by the cost the reply reports. A model whose price is not known is refused, since it
+  cannot be capped.
+- **Errors.** The answer model is made with no retries and its 120-second limit. An error or
+  a timeout gives the fixed plain message (502). The call is not sent again, and its reservation
+  is kept as spent. A local stand-in server counted exactly one request for a server error and
+  for a timeout, through the real client.
+- **The retrieval check, free:** the API's own search path (`build_pipeline`, its embed and
+  retrieve steps, `PIPELINE_SETTINGS`), with the 197 stored question vectors of the row 12
+  control, returned **197 of 197 identical chunk ids in the same order**, both against today's
+  plain search and against the reference taken before migration 0007. The web login cannot read
+  the evaluation workspaces, by design, so the check ran through the owner's connection, which
+  scopes itself to each workspace the same way. Nothing was embedded, and nothing was written to
+  the spend ledger.
+- **Tests:** 17 more, all free. They cover:
+  - the settings object pinned;
+  - a wrong page from the model that appears nowhere in the response;
+  - an answer, a passage and a file name holding a Markdown link, a bare URL, an HTML image,
+    a tag and an ampersand, all returned exactly as plain text;
+  - the question limits at their edges;
+  - the caps refusing before the question is embedded, and before the answer call on its
+    worst case;
+  - a model error and a timeout, each giving the plain message, sent once, with the
+    reservation kept;
+  - another session's files never reaching a session;
+  - no question, answer, passage or file name in the logs.
+- **Breaks:** 15 of 15 turned a test red, each file restored: the settings copied instead of
+  imported, the model's page sent, a claim mapped by the model's number, the answer escaped as
+  HTML, the question limits not applied, the answer or the question's embedding not capped, the
+  answer's cap checked after the call, a failed answer's reservation released, the worst case
+  ignoring the prompt, the answer settled to its worst case, a raw error shown, the question
+  logged on failure, the answer model retrying, and the empty-session check off. The escaping
+  break was first missed, because the test answer had nothing escaping would change; an `&`
+  and a tag were added.

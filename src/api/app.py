@@ -9,6 +9,11 @@ Endpoints so far:
   background. Answers at once with the job's id.
 - ``GET /jobs/{job_id}``: the job's status and progress in pages, and the plain reason if it
   failed. A session sees only its own jobs.
+- ``POST /questions``: answer a question about the session's own files with the measured
+  pipeline (``PIPELINE_SETTINGS`` from src/ask.py, imported, not copied). The answer, each claim,
+  each passage and each file name come back as plain strings: no HTML or Markdown is built. A
+  claim names its passage by number, and a passage is located by its own pages or section; the
+  page the model wrote is never sent.
 
 Every database statement runs under the web app's own login (APP_DATABASE_URL, role rag_web),
 never as the database owner. Sessions, quotas, the global spend caps and the retention sweep
@@ -32,16 +37,24 @@ from typing import Annotated
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.agent.graph import GraphPipeline
 from src.api import sessions
 from src.api.jobs import MAX_UPLOAD_BYTES, UploadRefused, run_job, save_upload
 from src.api.sessions import LimitReached, SessionInvalid
+from src.ask import PIPELINE_SETTINGS
 from src.common.config import MissingSettingError, get_settings
-from src.common.db import make_engine, make_session_factory, web_database_url
-from src.common.models import IngestJob
-from src.ingestion.embedder import Embedder, OpenAIEmbedder
+from src.common.db import make_engine, make_session_factory, scope_to_workspace, web_database_url
+from src.common.models import Chunk, IngestJob
+from src.common.types import Answer
+from src.generation.answer import format_pages
+from src.generation.llm import LLMError, OpenAILLM, StructuredLLM
+from src.generation.naive import Reply
+from src.ingestion.chunking import TiktokenEncoder
+from src.ingestion.embedder import Embedder, EmbeddingError, OpenAIEmbedder
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +63,13 @@ UPLOAD_FOLDER = Path(tempfile.gettempdir()) / "rag-web-uploads"
 MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
 SERVER_ERROR = "Something went wrong on the server. Please try again later."
 TOO_LARGE = f"The file is too large. The limit is {MAX_UPLOAD_BYTES // 2**20} MB."
+# Fixed in eval/ablation.md ("When the model fails or times out").
+ASK_FAILED = (
+    "The answer could not be produced this time. Nothing was retried. You can ask again; it "
+    "counts as a new question."
+)
+MAX_QUESTION_CHARACTERS = 1000
+NOTHING_STORED = "There are no files in this session yet. Upload one and wait for it to finish."
 
 
 @dataclass
@@ -58,6 +78,7 @@ class WebState:
     embedder: Embedder
     upload_folder: Path
     secret: bytes  # signs session tokens and hashes addresses; from SESSION_SECRET
+    llm: StructuredLLM  # the answer model, made with no retries
 
 
 @lru_cache
@@ -72,7 +93,19 @@ def web_state() -> WebState:
         embedder=OpenAIEmbedder(settings.openai_api_key, max_retries=0),
         upload_folder=UPLOAD_FOLDER,
         secret=sessions.session_secret(settings),
+        # No retries, and the client's own 120-second limit.
+        llm=OpenAILLM(
+            settings.openai_api_key,
+            settings.answer_model,
+            settings.answer_reasoning_effort,
+            max_retries=0,
+        ),
     )
+
+
+@lru_cache
+def token_counter() -> TiktokenEncoder:
+    return TiktokenEncoder()
 
 
 def current_time() -> datetime:
@@ -205,3 +238,101 @@ def job_status(
         "pages_total": job.pages_total,
         "error": job.error,
     }
+
+
+# --- questions ------------------------------------------------------------------------------
+
+
+class Question(BaseModel):
+    question: str
+
+
+def build_pipeline(
+    state: WebState, workspace: str, encoder=None, session_factory=None
+) -> GraphPipeline:
+    """The measured pipeline for one session's workspace, with both caps around its model and
+    embedding calls. ``session_factory`` is the web app's login unless a check passes another."""
+    factory = session_factory or state.session_factory
+    encoder = encoder or token_counter()
+    return GraphPipeline(
+        session_factory=factory,
+        workspace_id=workspace,
+        embedder=sessions.CappedEmbedder(state.embedder, state.session_factory, workspace, encoder),
+        llm=sessions.CappedLLM(state.llm, state.session_factory, workspace, encoder),
+        settings=PIPELINE_SETTINGS,
+    )
+
+
+def location(hit) -> str:
+    """Where a passage sits in its file, from the passage itself: its pages for a PDF, the
+    headings above it for the other formats, or nothing."""
+    if hit.source_format == "pdf":
+        return format_pages(hit.pages)
+    return "section " + " > ".join(hit.section) if hit.section else ""
+
+
+def answer_payload(answer: Answer, reply: Reply) -> dict[str, object]:
+    """Plain strings only. A claim names the passage it cites by number, found by the passage's
+    chunk id; the model's own page and source number are not sent."""
+    numbers = {hit.chunk_id: hit.rank for hit in reply.hits}
+    claims = [
+        {
+            "text": citation.claim,
+            "passage": numbers.get(citation.chunk_id) if citation.valid else None,
+        }
+        for citation in answer.citations
+    ]
+    passages = [
+        {
+            "number": hit.rank,
+            "file_name": hit.document,
+            "location": location(hit),
+            "text": hit.text,
+        }
+        for hit in reply.hits
+    ]
+    return {
+        "answer": answer.text,
+        "abstained": answer.abstained,
+        "claims_unreadable": answer.parse_failed,
+        "claims": claims,
+        "passages": passages,
+    }
+
+
+def has_stored_chunks(state: WebState, workspace: str) -> bool:
+    with state.session_factory() as session:
+        scope_to_workspace(session, workspace)
+        return bool(
+            session.scalar(
+                select(func.count())
+                .select_from(Chunk)
+                .where(
+                    Chunk.workspace_id == workspace,
+                    Chunk.embedding_model == PIPELINE_SETTINGS.embedding_model,
+                )
+            )
+        )
+
+
+@app.post("/questions")
+def ask(body: Question, workspace: Workspace, state: State, now: Now) -> dict[str, object]:
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="The question is empty.")
+    if len(question) > MAX_QUESTION_CHARACTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The question is too long. The limit is {MAX_QUESTION_CHARACTERS} characters.",
+        )
+    if not has_stored_chunks(state, workspace):
+        raise HTTPException(status_code=409, detail=NOTHING_STORED)
+    sessions.start_question(state.session_factory, workspace, now)  # 30, one every 3 seconds
+    try:
+        reply = build_pipeline(state, workspace).respond(question)
+    except LimitReached:
+        raise
+    except (EmbeddingError, LLMError) as exc:
+        log.error("question failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=ASK_FAILED) from None
+    return answer_payload(reply.answer, reply)

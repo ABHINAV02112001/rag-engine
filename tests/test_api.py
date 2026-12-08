@@ -2,22 +2,28 @@
 (src/api/sessions.py). Free: a fake embedder, the web app's own login on a throwaway database,
 the OpenAI address pointed at a closed local port, and a fake clock where time matters."""
 
+import contextlib
 import hashlib
 import io
+import json
 import logging
 import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+import src.api.app as app_module
 import src.api.jobs as jobs
 import src.api.sessions as sessions
+import src.ask
 from src.api.app import (
     SERVER_ERROR,
     WebState,
@@ -37,6 +43,7 @@ from src.common.models import (
     WebSession,
     WebSpend,
 )
+from src.generation.llm import LLMError, LLMResult, OpenAILLM
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import EmbeddingResult
@@ -57,8 +64,30 @@ from tests.test_ingestion_chunking import WordEncoder
 pytestmark = pytest.mark.usefixtures("no_network")
 
 OTHER = "web-" + "b" * 32
+OTHER_SESSION = "web-" + "c" * 32
 SECRET = b"a test secret that is long enough to sign with"
 PDF = make_pdf([page_text(n) for n in range(1, 4)])
+
+
+class FakeLLM:
+    """The answer model, without a network. ``reply`` is the JSON object it answers with (prompt
+    v2's form); ``error`` is raised instead, as a failed or timed-out call would be."""
+
+    model = "gpt-6.1-terra"
+
+    def __init__(self, reply: dict | None = None, error: Exception | None = None) -> None:
+        self.reply = reply or {"answer": "I don't know.", "claims": []}
+        self.error = error
+        self.calls = 0
+
+    def generate(self, system: str, user: str) -> LLMResult:
+        raise AssertionError("the measured pipeline asks for JSON")
+
+    def generate_json(self, system: str, user: str, schema, name: str) -> LLMResult:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return LLMResult(text=json.dumps(self.reply), input_tokens=1200, output_tokens=80)
 
 
 @pytest.fixture
@@ -70,7 +99,11 @@ def folder(tmp_path):
 def client(web_factory, folder):
     """A client whose requests belong to WORKSPACE's session."""
     state = WebState(
-        session_factory=web_factory, embedder=FakeEmbedder(), upload_folder=folder, secret=SECRET
+        session_factory=web_factory,
+        embedder=FakeEmbedder(),
+        upload_folder=folder,
+        secret=SECRET,
+        llm=FakeLLM(),
     )
     app.dependency_overrides[web_state] = lambda: state
     app.dependency_overrides[current_workspace] = lambda: WORKSPACE
@@ -145,7 +178,7 @@ def test_a_session_never_sees_another_session_s_job(client, owner) -> None:
 def test_without_a_session_token_every_request_is_refused_in_plain_words(
     web_factory, folder
 ) -> None:
-    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
     app.dependency_overrides[web_state] = lambda: state
     try:
         client = TestClient(app, raise_server_exceptions=False)
@@ -160,7 +193,7 @@ def test_an_unexpected_error_reaches_the_visitor_as_one_plain_sentence(folder, c
     def broken_factory():
         raise RuntimeError(f"internal detail {NAME_WORD}")
 
-    state = WebState(broken_factory, FakeEmbedder(), folder, SECRET)
+    state = WebState(broken_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
     app.dependency_overrides[web_state] = lambda: state
     app.dependency_overrides[current_workspace] = lambda: WORKSPACE
     try:
@@ -208,8 +241,6 @@ def test_the_web_app_never_connects_as_any_login_but_its_own() -> None:
 def test_the_web_app_is_built_on_its_own_login_with_an_embedder_that_never_retries(
     monkeypatch,
 ) -> None:
-    import src.api.app as app_module
-
     settings = Settings(
         _env_file=None,
         openai_api_key="sk-test",
@@ -222,6 +253,8 @@ def test_the_web_app_is_built_on_its_own_login_with_an_embedder_that_never_retri
         state = web_state()  # builds the engine without connecting
         assert state.session_factory.kw["bind"].url.username == "rag_web"
         assert state.embedder._client.max_retries == 0
+        assert state.llm._client.max_retries == 0  # the answer model never retries either
+        assert state.llm._client.request_timeout == 120
     finally:
         web_state.cache_clear()
 
@@ -229,8 +262,6 @@ def test_the_web_app_is_built_on_its_own_login_with_an_embedder_that_never_retri
 def test_a_request_declaring_too_many_bytes_is_refused_before_its_body_is_read(
     client, owner, monkeypatch
 ) -> None:
-    import src.api.app as app_module
-
     monkeypatch.setattr(app_module, "MAX_REQUEST_BYTES", 500)
     monkeypatch.setattr(app_module, "save_upload", lambda *a: pytest.fail("the body was used"))
     response = post(client, "big.txt", b"word " * 200)
@@ -360,7 +391,7 @@ def test_a_session_secret_shorter_than_32_characters_is_refused_without_showing_
 @pytest.fixture
 def visitor(web_factory, folder):
     """A client that starts its own session, with no workspace override, on a fake clock."""
-    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
     app.dependency_overrides[web_state] = lambda: state
     app.dependency_overrides[current_time] = lambda: sessions.utc_now()
     try:
@@ -408,7 +439,7 @@ def test_at_start_up_open_reservations_are_settled_and_unfinished_jobs_fail(
     sessions.reserve(web_factory, WORKSPACE, "embedding", Decimal("0.01"), sessions.utc_now())
     with Session(owner) as s, s.begin():
         s.add(IngestJob(workspace_id=WORKSPACE, file_name="left.pdf", status="running"))
-    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
     app.dependency_overrides[web_state] = lambda: state
     try:
         with TestClient(app):  # runs the start-up
@@ -750,3 +781,318 @@ def test_the_sweep_deletes_only_expired_sessions_and_keeps_the_ledger(
         assert count(owner, model, workspace_id=new) > 0
     assert {w: count(owner, Chunk, workspace_id=w) for w in before} == before
     assert len(ledger(owner)) == spend_before == 2  # the spend outlives its session
+
+
+# --- questions ------------------------------------------------------------------------------
+
+
+WRONG_PAGE = 4321
+
+
+@pytest.fixture
+def asker(web_factory, folder, owner):
+    """A client in WORKSPACE's session, with a fake model and a fake clock that moves 3 seconds
+    a question, and a helper that stores a file in a workspace."""
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
+    clock = {"now": T0}
+
+    def tick():
+        clock["now"] += 3 * SECOND
+        return clock["now"]
+
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[current_workspace] = lambda: WORKSPACE
+    app.dependency_overrides[current_time] = tick
+    try:
+        yield SimpleNamespace(
+            client=TestClient(app, raise_server_exceptions=False), state=state, clock=clock
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+
+def store(folder, name: str, content: bytes, factory, workspace: str = WORKSPACE) -> None:
+    saved = jobs.save_upload(io.BytesIO(content), name, folder)
+    run(saved, factory, workspace=workspace)
+
+
+def ask(client: TestClient, question: str = "What did the cooperative count?"):
+    return client.post("/questions", json={"question": question})
+
+
+def cited_reply(answer: str, claim: str = "The cooperative counted 41 members.") -> dict:
+    return {"answer": answer, "claims": [{"claim": claim, "source": 1, "page": WRONG_PAGE}]}
+
+
+def test_the_endpoint_uses_the_question_command_s_own_settings_object(
+    asker, web_factory, folder, monkeypatch
+) -> None:
+    assert app_module.PIPELINE_SETTINGS is src.ask.PIPELINE_SETTINGS  # imported, not copied
+    used = []
+
+    class Recording(app_module.GraphPipeline):
+        def __init__(self, **kwargs):
+            used.append(kwargs["settings"])
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(app_module, "GraphPipeline", Recording)
+    store(folder, "notes.pdf", PDF, web_factory)
+    assert ask(asker.client).status_code == 200
+    assert len(used) == 1 and used[0] is src.ask.PIPELINE_SETTINGS
+
+
+def test_a_claim_is_located_by_its_passage_and_the_model_s_page_is_never_sent(
+    asker, web_factory, folder
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    asker.state.llm.reply = cited_reply("The cooperative counted members.")
+    response = ask(asker.client)
+    assert response.status_code == 200
+    body = response.json()
+    assert str(WRONG_PAGE) not in response.text  # nowhere: not in a claim, a field or a passage
+    (claim,) = body["claims"]
+    assert claim == {"text": "The cooperative counted 41 members.", "passage": 1}
+    (cited,) = [p for p in body["passages"] if p["number"] == claim["passage"]]
+    assert cited["file_name"] == "report.pdf" and cited["location"].startswith("page")
+    assert set(cited) == {"number", "file_name", "location", "text"}
+
+
+def test_a_claim_citing_a_passage_it_was_not_given_names_no_passage(
+    asker, web_factory, folder
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    asker.state.llm.reply = {
+        "answer": "An answer.",
+        "claims": [{"claim": "A claim.", "source": 99, "page": WRONG_PAGE}],
+    }
+    body = ask(asker.client).json()
+    assert body["claims"] == [{"text": "A claim.", "passage": None}]
+    assert str(WRONG_PAGE) not in json.dumps(body)
+
+
+def test_answers_passages_and_names_come_back_as_plain_text_with_no_markup_built(
+    asker, web_factory, folder
+) -> None:
+    link = "[the annual report](https://quillmoor.example/report)"
+    url = "https://quillmoor.example/report"
+    image = '<img src="https://quillmoor.example/pixel.png">'
+    text = f"The cooperative counted 41 members. See {link} or {url}. {image}\n"
+    name = "<b>notes [x](quillmoor.example) <img src=x>.txt"  # no slash: folders are cut
+    store(folder, name, text.encode(), web_factory)
+    asker.state.llm.reply = cited_reply(
+        f"It counted 41 members & 12 ledgers, see {link} and {url}. <b>Note</b> {image}",
+        claim=f"41 members, per {link}.",
+    )
+    response = ask(asker.client)
+    assert response.headers["content-type"] == "application/json"
+    body = response.json()
+    # The output cleaning removes the image and keeps the link the cited passage holds, as text.
+    assert (
+        body["answer"] == f"It counted 41 members & 12 ledgers, see {link} and {url}. <b>Note</b>"
+    )
+    assert body["claims"][0]["text"] == f"41 members, per {link}."
+    (passage,) = body["passages"]
+    assert passage["text"] == text.strip()  # the stored text, unchanged and unescaped
+    assert passage["file_name"] == name
+    strings = [body["answer"], body["claims"][0]["text"], passage["text"], passage["file_name"]]
+    assert all(isinstance(value, str) for value in strings)
+    built = json.dumps(body)
+    for markup in ("<a ", "href=", "&lt;", "&amp;", "<p>", "<br"):
+        assert markup not in built
+
+
+def test_thirty_questions_and_one_every_three_seconds_at_the_api(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    for _ in range(30):
+        assert ask(asker.client).status_code == 200
+    response = ask(asker.client)
+    assert (response.status_code, response.json()["detail"]) == (
+        429,
+        "This session has used its 30 questions.",
+    )
+    assert asker.state.llm.calls == 30
+
+
+def test_a_question_sooner_than_three_seconds_is_refused_and_spends_nothing(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    clock = asker.clock
+    app.dependency_overrides[current_time] = lambda: clock["now"]
+    assert ask(asker.client).status_code == 200
+    spend = len(ledger(owner))
+    clock["now"] += timedelta(milliseconds=2999)
+    response = ask(asker.client)
+    assert response.status_code == 429 and "wait a few seconds" in response.json()["detail"]
+    assert asker.state.llm.calls == 1 and len(ledger(owner)) == spend
+    clock["now"] += timedelta(milliseconds=1)  # exactly 3 seconds after the first
+    assert ask(asker.client).status_code == 200
+
+
+def test_the_caps_refuse_before_the_question_is_embedded(asker, web_factory, folder, owner) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    embedded = asker.state.embedder.requests
+    spent(owner, "1.00")
+    response = ask(asker.client)
+    assert (response.status_code, response.json()["detail"]) == (429, sessions.DAILY_CAP_REACHED)
+    assert asker.state.embedder.requests == embedded and asker.state.llm.calls == 0
+
+
+def test_the_caps_refuse_before_the_answer_call_on_its_worst_case(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    before = sum(r.spent_usd for r in ledger(owner))
+    # Room for the question's embedding, not for the answer's worst case (over half a cent).
+    spent(owner, str(Decimal("0.995") - before))
+    response = ask(asker.client)
+    assert (response.status_code, response.json()["detail"]) == (429, sessions.DAILY_CAP_REACHED)
+    assert asker.state.llm.calls == 0
+    assert [r.kind for r in ledger(owner)][-1] == "embedding"  # no answer row was reserved
+
+
+def test_the_answer_is_reserved_at_its_worst_case_and_settled_to_the_reported_cost(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    ask(asker.client)
+    answer = [r for r in ledger(owner) if r.kind == "answer"]
+    assert len(answer) == 1
+    # The fake reports 1,200 tokens in and 80 out: $0.0012 + $0.0004.
+    assert answer[0].spent_usd == Decimal("0.001600")
+    assert answer[0].reserved_usd >= Decimal("0.003") + answer[0].spent_usd - Decimal("0.0004")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMError("model call failed: APIConnectionError"),
+        LLMError("model call failed: APITimeoutError"),
+    ],
+)
+def test_a_model_error_or_timeout_gives_the_plain_message_retries_nothing_and_keeps_the_spend(
+    asker, web_factory, folder, owner, error
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    asker.state.llm.error = error
+    response = ask(asker.client)
+    assert (response.status_code, response.json()) == (502, {"detail": app_module.ASK_FAILED})
+    assert asker.state.llm.calls == 1  # sent once, never again
+    (answer,) = [r for r in ledger(owner) if r.kind == "answer"]
+    assert answer.spent_usd == answer.reserved_usd > 0
+
+
+def test_an_embedding_error_on_the_question_gives_the_plain_message_and_keeps_the_spend(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    asker.state.embedder.fail_on = asker.state.embedder.requests + 1
+    response = ask(asker.client)
+    assert (response.status_code, response.json()["detail"]) == (502, app_module.ASK_FAILED)
+    assert asker.state.llm.calls == 0
+    last = ledger(owner)[-1]
+    assert last.kind == "embedding" and last.spent_usd == last.reserved_usd > 0
+
+
+class CountingServer:
+    """A local server that stands in for the model's address: it counts the requests it gets
+    and answers each with a server error, or too late. Nothing leaves the machine."""
+
+    def __init__(self, mode: str) -> None:
+        import http.server
+
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - the standard library's name
+                server.requests += 1
+                self.rfile.read(int(self.headers.get("content-length", 0)))
+                if mode == "slow":
+                    time.sleep(1.5)
+                body = b'{"error": {"message": "unavailable"}}'
+                self.send_response(500)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.requests = 0
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.mark.parametrize("mode", ["error", "slow"])
+def test_the_real_answer_model_client_sends_a_failed_or_timed_out_call_once(
+    asker, web_factory, folder, owner, monkeypatch, mode
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    server = CountingServer(mode)
+    try:
+        monkeypatch.setenv("OPENAI_BASE_URL", server.url)
+        monkeypatch.setenv("OPENAI_API_BASE", server.url)
+        llm = OpenAILLM(SecretStr("sk-test"), max_retries=0)
+        llm._client.request_timeout = 0.5  # stands in for the 120 seconds
+        asker.state.llm = llm
+        response = ask(asker.client)
+    finally:
+        server.close()
+    assert (response.status_code, response.json()["detail"]) == (502, app_module.ASK_FAILED)
+    assert server.requests == 1
+    (answer,) = [r for r in ledger(owner) if r.kind == "answer"]
+    assert answer.spent_usd == answer.reserved_usd > 0
+
+
+def test_a_session_never_receives_another_session_s_passages(
+    asker, web_factory, folder, owner
+) -> None:
+    with Session(owner) as s, s.begin():
+        s.add(WebSession(workspace_id=OTHER_SESSION, expires_at=T0 + timedelta(days=30)))
+    store(folder, "theirs.pdf", PDF, web_factory, workspace=OTHER_SESSION)
+    response = ask(asker.client)
+    assert (response.status_code, response.json()["detail"]) == (409, app_module.NOTHING_STORED)
+    store(folder, "mine.txt", b"The cooperative counted 41 members.", web_factory)
+    body = ask(asker.client).json()
+    assert {p["file_name"] for p in body["passages"]} == {"mine.txt"}
+
+
+def test_an_empty_or_overlong_question_is_refused_and_not_counted(
+    asker, web_factory, folder, owner
+) -> None:
+    store(folder, "report.pdf", PDF, web_factory)
+    for question in ("   ", "x" * (app_module.MAX_QUESTION_CHARACTERS + 1)):
+        assert ask(asker.client, question).status_code == 400
+    with Session(owner) as s:
+        assert s.get(WebSession, WORKSPACE).questions_used == 0
+    assert ask(asker.client, "x" * app_module.MAX_QUESTION_CHARACTERS).status_code == 200
+
+
+def test_no_question_answer_passage_or_file_name_reaches_the_logs(
+    asker, web_factory, folder, caplog, capsys
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    words = {
+        "question": "Quistrelquestion",
+        "answer": "Ambrevoxanswer",
+        "passage": "Pelloquinpassage",
+        "name": "Fennomarkname",
+    }
+    store(folder, f"{words['name']}.txt", f"{words['passage']} counted 41.".encode(), web_factory)
+    asker.state.llm.reply = cited_reply(f"{words['answer']} 41.", claim=f"{words['answer']}.")
+    assert ask(asker.client, f"What did {words['question']} count?").status_code == 200
+    asker.state.llm.error = LLMError("model call failed: APITimeoutError")
+    ask(asker.client, f"Again, {words['question']}?")
+    out = capsys.readouterr()
+    logged = caplog.text + out.out + out.err
+    for word in words.values():
+        assert word not in logged

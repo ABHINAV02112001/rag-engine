@@ -30,7 +30,9 @@ a workspace's text, a question or an address.
 import base64
 import hashlib
 import hmac
+import json
 import logging
+import math
 import re
 import secrets
 import sys
@@ -53,6 +55,9 @@ from src.common.models import (
     WebSession,
     WebSpend,
 )
+from src.generation.llm import MAX_ANSWER_TOKENS, PRICES_PER_MILLION, LLMResult
+from src.ingestion.chunking import Encoder
+from src.ingestion.embedder import EmbeddingResult
 
 log = logging.getLogger(__name__)
 
@@ -77,9 +82,10 @@ MIN_SECRET_LENGTH = 32
 # Prices: text-embedding-3-small $0.02 per million tokens; the answer model $1.00 per million
 # input and $5.00 per million output tokens, with its output capped at 600 tokens.
 EMBEDDING_USD_PER_TOKEN = Decimal("0.02") / 1_000_000
+ANSWER_MODEL = "gpt-6.1-terra"
 ANSWER_INPUT_USD_PER_TOKEN = Decimal("1.00") / 1_000_000
 ANSWER_OUTPUT_USD_PER_TOKEN = Decimal("5.00") / 1_000_000
-MAX_ANSWER_OUTPUT_TOKENS = 600
+MAX_ANSWER_OUTPUT_TOKENS = MAX_ANSWER_TOKENS
 
 SESSION_ENDED = "Your session has ended. Reload the page to start a new one."
 NO_SESSION = "There is no session. Reload the page to start one."
@@ -114,11 +120,35 @@ def embedding_worst_case(tokens: int) -> Decimal:
     return money(tokens * EMBEDDING_USD_PER_TOKEN)
 
 
-def answer_worst_case(prompt_tokens: int) -> Decimal:
-    return money(
-        prompt_tokens * ANSWER_INPUT_USD_PER_TOKEN
-        + MAX_ANSWER_OUTPUT_TOKENS * ANSWER_OUTPUT_USD_PER_TOKEN
-    )
+def answer_worst_case(prompt_tokens: int, model: str = ANSWER_MODEL) -> Decimal:
+    """The prompt's tokens at the model's input price, plus the most output it may write."""
+    input_price, output_price = answer_prices(model)
+    return money(prompt_tokens * input_price + MAX_ANSWER_OUTPUT_TOKENS * output_price)
+
+
+def answer_cost(model: str, input_tokens: int, output_tokens: int) -> Decimal:
+    input_price, output_price = answer_prices(model)
+    return money(input_tokens * input_price + output_tokens * output_price)
+
+
+def answer_prices(model: str) -> tuple[Decimal, Decimal]:
+    """Dollars per token (input, output). A model with no known price cannot be capped, so it is
+    refused."""
+    if model == ANSWER_MODEL:
+        return ANSWER_INPUT_USD_PER_TOKEN, ANSWER_OUTPUT_USD_PER_TOKEN
+    prices = PRICES_PER_MILLION.get(model)
+    if prices is None:
+        raise MissingSettingError(
+            f"The answer model {model} has no known price, so it cannot be capped."
+        )
+    return Decimal(str(prices[0])) / 1_000_000, Decimal(str(prices[1])) / 1_000_000
+
+
+def prompt_tokens(encoder: Encoder, *parts: str) -> int:
+    """The tokens of a prompt, counted before it is sent, with a margin: counted with the
+    embedding model's tokenizer (on this machine), 10% more, plus 64 for the messages' framing."""
+    counted = sum(len(encoder.encode(part)) for part in parts)
+    return math.ceil(counted * 1.1) + 64
 
 
 # --- the secret and the token ------------------------------------------------------------------
@@ -419,6 +449,62 @@ def reset_total(factory: sessionmaker[Session], now: datetime) -> Decimal:
             )
         )
     return before
+
+
+# --- the capped model and embedder ---------------------------------------------------------------
+
+
+class CappedLLM:
+    """The answer model with both caps around each call: the worst case is reserved first (a
+    refusal means the call is never made), then replaced by the cost the reply reports, or kept
+    as spent if the call fails or times out. Nothing is retried here."""
+
+    def __init__(self, llm, factory: sessionmaker[Session], workspace: str, encoder: Encoder):
+        self.model = llm.model
+        self._llm, self._factory, self._workspace, self._encoder = llm, factory, workspace, encoder
+
+    def generate_json(self, system: str, user: str, schema: dict, name: str) -> LLMResult:
+        tokens = prompt_tokens(self._encoder, system, user, json.dumps(schema), name)
+        reservation = reserve(
+            self._factory,
+            self._workspace,
+            "answer",
+            answer_worst_case(tokens, self.model),
+            utc_now(),
+        )
+        try:
+            result = self._llm.generate_json(system, user, schema, name)
+        except BaseException:
+            keep_as_spent(self._factory, reservation, utc_now())
+            raise
+        if result.input_tokens <= 0:  # no usage reported: the worst case stays as spent
+            keep_as_spent(self._factory, reservation, utc_now())
+        else:
+            cost = answer_cost(self.model, result.input_tokens, result.output_tokens)
+            settle(self._factory, reservation, cost, utc_now())
+        return result
+
+
+class CappedEmbedder:
+    """The embedder, for a question, with both caps around each request, as ``CappedLLM``."""
+
+    def __init__(self, embedder, factory: sessionmaker[Session], workspace: str, encoder: Encoder):
+        self.model = embedder.model
+        self._embedder, self._factory = embedder, factory
+        self._workspace, self._encoder = workspace, encoder
+
+    def embed_batch(self, texts) -> EmbeddingResult:
+        tokens = sum(len(self._encoder.encode(t)) for t in texts)
+        reservation = reserve(
+            self._factory, self._workspace, "embedding", embedding_worst_case(tokens), utc_now()
+        )
+        try:
+            result = self._embedder.embed_batch(texts)
+        except BaseException:
+            keep_as_spent(self._factory, reservation, utc_now())
+            raise
+        settle(self._factory, reservation, embedding_worst_case(result.billed_tokens), utc_now())
+        return result
 
 
 # --- deleting a workspace, and the sweep -------------------------------------------------------
