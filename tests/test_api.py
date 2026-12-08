@@ -1,0 +1,752 @@
+"""The web app's API (src/api/app.py) and its sessions, quotas, spend caps and sweep
+(src/api/sessions.py). Free: a fake embedder, the web app's own login on a throwaway database,
+the OpenAI address pointed at a closed local port, and a fake clock where time matters."""
+
+import hashlib
+import io
+import logging
+import re
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
+import src.api.jobs as jobs
+import src.api.sessions as sessions
+from src.api.app import (
+    SERVER_ERROR,
+    WebState,
+    app,
+    current_time,
+    current_workspace,
+    web_state,
+)
+from src.common.config import MissingSettingError, Settings
+from src.common.db import web_database_url
+from src.common.models import (
+    EMBEDDING_DIMENSIONS,
+    Chunk,
+    Document,
+    EmbeddingCacheEntry,
+    IngestJob,
+    WebSession,
+    WebSpend,
+)
+from src.ingestion.chunking import EMBEDDING_MODEL
+from src.ingestion.corpus import CorpusDocument
+from src.ingestion.embedder import EmbeddingResult
+from src.ingestion.ingest import prepare_document, store_document
+from tests.pdf_fixtures import make_pdf
+from tests.test_api_jobs import (
+    NAME_WORD,
+    WORKSPACE,
+    FakeEmbedder,
+    job,
+    page_text,
+    run,
+    upload,
+    write,
+)
+from tests.test_ingestion_chunking import WordEncoder
+
+pytestmark = pytest.mark.usefixtures("no_network")
+
+OTHER = "web-" + "b" * 32
+SECRET = b"a test secret that is long enough to sign with"
+PDF = make_pdf([page_text(n) for n in range(1, 4)])
+
+
+@pytest.fixture
+def folder(tmp_path):
+    return tmp_path / "uploads"
+
+
+@pytest.fixture
+def client(web_factory, folder):
+    """A client whose requests belong to WORKSPACE's session."""
+    state = WebState(
+        session_factory=web_factory, embedder=FakeEmbedder(), upload_folder=folder, secret=SECRET
+    )
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[current_workspace] = lambda: WORKSPACE
+    try:
+        yield TestClient(app, raise_server_exceptions=False)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def post(client: TestClient, name: str, content: bytes):
+    return client.post("/uploads", files={"file": (name, io.BytesIO(content), "application/pdf")})
+
+
+def test_an_upload_starts_a_job_that_ends_stored_and_leaves_no_file(client, owner, folder) -> None:
+    response = post(client, "report.pdf", PDF)
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    status = client.get(f"/jobs/{job_id}").json()  # the background job has run by now
+    assert status == {
+        "job_id": job_id,
+        "file_name": "report.pdf",
+        "status": "done",
+        "pages_done": 3,
+        "pages_total": 3,
+        "error": None,
+    }
+    with Session(owner) as s:
+        assert s.scalar(select(func.count()).select_from(Document)) == 1
+    assert not any(folder.iterdir())
+
+
+def test_a_refused_file_is_reported_on_its_job_in_plain_words(client, owner) -> None:
+    job_id = post(client, "report.pdf", b"just some text, not a PDF").json()["job_id"]
+    status = client.get(f"/jobs/{job_id}").json()
+    assert status["status"] == "failed"
+    assert status["error"] == (
+        "The file's content does not match its name: it is named as a PDF, but it is not one."
+    )
+
+
+def test_a_type_that_is_not_accepted_is_refused_at_once_with_no_job(client, owner, folder) -> None:
+    response = post(client, "sheet.xlsx", b"PK\x03\x04 anything")
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith("This file type is not accepted.")
+    with Session(owner) as s:
+        assert s.scalar(select(func.count()).select_from(IngestJob)) == 0
+    assert not folder.exists() or not any(folder.iterdir())
+
+
+def test_a_file_over_the_size_limit_is_refused_at_once(client, owner, monkeypatch) -> None:
+    monkeypatch.setattr(jobs, "MAX_UPLOAD_BYTES", 1000)
+    response = post(client, "big.txt", b"word " * 400)
+    assert response.status_code == 413
+    assert response.json()["detail"].startswith("The file is too large.")
+
+
+def test_an_empty_file_is_refused_at_once(client) -> None:
+    response = post(client, "empty.pdf", b"")
+    assert (response.status_code, response.json()["detail"]) == (400, "The file is empty.")
+
+
+def test_a_session_never_sees_another_session_s_job(client, owner) -> None:
+    job_id = post(client, "report.pdf", PDF).json()["job_id"]
+    app.dependency_overrides[current_workspace] = lambda: OTHER
+    response = client.get(f"/jobs/{job_id}")
+    assert (response.status_code, response.json()["detail"]) == (
+        404,
+        "No such upload in this session.",
+    )
+
+
+def test_without_a_session_token_every_request_is_refused_in_plain_words(
+    web_factory, folder
+) -> None:
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    app.dependency_overrides[web_state] = lambda: state
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        response = post(client, "report.pdf", PDF)
+        assert (response.status_code, response.json()["detail"]) == (401, sessions.NO_SESSION)
+        assert client.get("/jobs/1").status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_an_unexpected_error_reaches_the_visitor_as_one_plain_sentence(folder, caplog) -> None:
+    def broken_factory():
+        raise RuntimeError(f"internal detail {NAME_WORD}")
+
+    state = WebState(broken_factory, FakeEmbedder(), folder, SECRET)
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[current_workspace] = lambda: WORKSPACE
+    try:
+        response = TestClient(app, raise_server_exceptions=False).get("/jobs/1")
+    finally:
+        app.dependency_overrides.clear()
+    assert (response.status_code, response.json()) == (500, {"detail": SERVER_ERROR})
+    assert "Traceback" not in response.text and NAME_WORD not in response.text
+    assert NAME_WORD not in caplog.text and "RuntimeError" in caplog.text
+
+
+def test_no_file_name_or_file_text_reaches_the_logs_through_the_api(client, caplog, capsys) -> None:
+    caplog.set_level(logging.DEBUG)
+    word = "Quorvanthefile"
+    pdf = make_pdf([f"{word} {page_text(n)}" for n in range(1, 4)])
+    for name, content in [
+        (f"{NAME_WORD}.pdf", pdf),
+        (f"{NAME_WORD}2.pdf", f"{word} not a pdf".encode()),
+        (f"{NAME_WORD}.xlsx", word.encode()),
+    ]:
+        post(client, name, content)
+    out = capsys.readouterr()
+    logged = caplog.text + out.out + out.err
+    assert NAME_WORD not in logged and word not in logged
+
+
+def test_the_api_publishes_no_documentation_pages(client) -> None:
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
+
+
+def test_the_web_app_never_connects_as_any_login_but_its_own() -> None:
+    for user in ("rag", "postgres", "rag_app"):
+        settings = Settings(
+            _env_file=None,
+            app_database_url=f"postgresql://{user}:averylongpassword1@127.0.0.1:5440/rag",
+        )
+        with pytest.raises(MissingSettingError, match="must log in as rag_web"):
+            web_database_url(settings)
+    url = "postgresql://rag_web:averylongpassword1@127.0.0.1:5440/rag"
+    built = web_database_url(Settings(_env_file=None, app_database_url=url))
+    assert (built.username, built.drivername) == ("rag_web", "postgresql+psycopg")
+
+
+def test_the_web_app_is_built_on_its_own_login_with_an_embedder_that_never_retries(
+    monkeypatch,
+) -> None:
+    import src.api.app as app_module
+
+    settings = Settings(
+        _env_file=None,
+        openai_api_key="sk-test",
+        app_database_url="postgresql://rag_web:averylongpassword1@127.0.0.1:5440/rag",
+        session_secret=SECRET.decode(),
+    )
+    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+    web_state.cache_clear()
+    try:
+        state = web_state()  # builds the engine without connecting
+        assert state.session_factory.kw["bind"].url.username == "rag_web"
+        assert state.embedder._client.max_retries == 0
+    finally:
+        web_state.cache_clear()
+
+
+def test_a_request_declaring_too_many_bytes_is_refused_before_its_body_is_read(
+    client, owner, monkeypatch
+) -> None:
+    import src.api.app as app_module
+
+    monkeypatch.setattr(app_module, "MAX_REQUEST_BYTES", 500)
+    monkeypatch.setattr(app_module, "save_upload", lambda *a: pytest.fail("the body was used"))
+    response = post(client, "big.txt", b"word " * 200)
+    assert (response.status_code, response.json()["detail"]) == (413, app_module.TOO_LARGE)
+    with Session(owner) as s:
+        assert s.scalar(select(func.count()).select_from(IngestJob)) == 0
+
+
+# --- sessions: signed tokens, a fake clock, and the per-address limit ---------------------------
+
+T0 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+SECOND = timedelta(seconds=1)
+
+
+def count(owner, model, **where) -> int:
+    with Session(owner) as s:
+        query = select(func.count()).select_from(model)
+        for column, value in where.items():
+            query = query.where(getattr(model, column) == value)
+        return s.scalar(query)
+
+
+def ledger(owner) -> list[WebSpend]:
+    with Session(owner) as s:
+        return list(s.scalars(select(WebSpend).order_by(WebSpend.id)))
+
+
+def test_a_token_names_its_workspace_until_it_expires_and_not_a_second_longer(
+    owner, web_factory
+) -> None:
+    started = sessions.create_session(web_factory, SECRET, "198.51.100.7", T0)
+    assert re.fullmatch(r"web-[0-9a-f]{32}", started.workspace)
+    assert started.expires_at == T0 + timedelta(hours=24)
+    last = T0 + timedelta(hours=24) - SECOND
+    assert sessions.check_session(web_factory, SECRET, started.token, last) == started.workspace
+    with pytest.raises(sessions.SessionInvalid, match="Your session has ended"):
+        sessions.check_session(web_factory, SECRET, started.token, T0 + timedelta(hours=24))
+
+
+def test_each_session_gets_its_own_random_workspace(owner, web_factory) -> None:
+    made = {sessions.create_session(web_factory, SECRET, f"a{i}", T0).workspace for i in range(5)}
+    assert len(made) == 5
+
+
+def test_a_tampered_token_or_one_signed_with_another_secret_is_refused(owner, web_factory) -> None:
+    good = sessions.create_session(web_factory, SECRET, "198.51.100.7", T0).token
+    workspace, expires, signature = good.split(".")
+    later = str(int(expires) + 86_400)
+    bad = [
+        f"{OTHER}.{expires}.{signature}",  # another workspace, same signature
+        f"{workspace}.{later}.{signature}",  # a later expiry
+        f"{workspace}.{expires}.{signature[:-1]}{'A' if signature[-1] != 'A' else 'B'}",
+        sessions.make_token(b"another secret entirely, also long enough", workspace, T0),
+        f"{workspace}.{expires}",
+        "garbage",
+        "",
+        None,
+    ]
+    for token in bad:
+        with pytest.raises(sessions.SessionInvalid):
+            sessions.check_session(web_factory, SECRET, token, T0)
+
+
+def test_a_token_past_its_own_expiry_is_refused_even_while_its_session_lasts(
+    owner, web_factory
+) -> None:
+    started = sessions.create_session(web_factory, SECRET, "198.51.100.7", T0)
+    short = sessions.make_token(SECRET, started.workspace, T0 + timedelta(hours=1))
+    assert sessions.check_session(web_factory, SECRET, short, T0 + timedelta(hours=1) - SECOND)
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.check_session(web_factory, SECRET, short, T0 + timedelta(hours=1))
+
+
+def test_a_validly_signed_token_whose_session_is_gone_is_refused(owner, web_factory) -> None:
+    started = sessions.create_session(web_factory, SECRET, "198.51.100.7", T0)
+    sessions.delete_workspace(web_factory, started.workspace)
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.check_session(web_factory, SECRET, started.token, T0)
+    # A well-signed token for a workspace that never had a session is refused too.
+    forged = sessions.make_token(SECRET, OTHER, T0 + timedelta(hours=1))
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.check_session(web_factory, SECRET, forged, T0)
+
+
+def test_five_new_sessions_an_hour_from_one_address_and_the_window_slides(
+    owner, web_factory
+) -> None:
+    address = "198.51.100.7"
+    for minute in range(5):
+        sessions.create_session(web_factory, SECRET, address, T0 + minute * 60 * SECOND)
+    hour = T0 + timedelta(hours=1)
+    with pytest.raises(sessions.LimitReached, match="Too many new sessions"):
+        sessions.create_session(web_factory, SECRET, address, hour - SECOND)  # one under the hour
+    sessions.create_session(web_factory, SECRET, "203.0.113.9", hour - SECOND)  # another address
+    sessions.create_session(web_factory, SECRET, address, hour)  # the first has left the window
+    with pytest.raises(sessions.LimitReached):
+        sessions.create_session(web_factory, SECRET, address, hour + SECOND)  # 5 in the window
+    assert count(owner, WebSpend) == 0
+
+
+def test_the_address_is_kept_only_as_a_keyed_hash_and_forgotten_after_an_hour(
+    owner, web_factory
+) -> None:
+    address = "198.51.100.7"
+    started = sessions.create_session(web_factory, SECRET, address, T0)
+    with Session(owner) as s:
+        kept = s.scalar(
+            select(WebSession.address_hash).where(WebSession.workspace_id == started.workspace)
+        )
+    assert kept and address not in kept and kept != hashlib.sha256(address.encode()).hexdigest()
+    assert sessions.sweep(web_factory, T0 + timedelta(minutes=59)).addresses_forgotten == 0
+    assert sessions.sweep(web_factory, T0 + timedelta(hours=1)).addresses_forgotten == 1
+    assert count(owner, WebSession, address_hash=kept) == 0
+
+
+def test_a_session_secret_shorter_than_32_characters_is_refused_without_showing_it() -> None:
+    for value in (None, "x" * 31):
+        with pytest.raises(MissingSettingError) as refused:
+            sessions.session_secret(Settings(_env_file=None, session_secret=value))
+        assert "x" * 31 not in str(refused.value)
+    assert sessions.session_secret(Settings(_env_file=None, session_secret="y" * 32)) == b"y" * 32
+
+
+# --- the session API: the workspace comes from the token only ---
+
+
+@pytest.fixture
+def visitor(web_factory, folder):
+    """A client that starts its own session, with no workspace override, on a fake clock."""
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[current_time] = lambda: sessions.utc_now()
+    try:
+        yield TestClient(app, raise_server_exceptions=False)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_a_workspace_named_in_a_request_is_ignored(visitor, owner) -> None:
+    started = visitor.post("/sessions")
+    assert started.status_code == 201
+    token = started.json()["token"]
+    own = token.split(".")[0]
+    response = visitor.post(
+        f"/uploads?workspace_id={OTHER}",
+        files={"file": ("report.pdf", io.BytesIO(PDF), "application/pdf")},
+        data={"workspace_id": OTHER, "workspace": OTHER},
+        headers={"X-Session-Token": token, "X-Workspace-Id": OTHER, "Workspace": OTHER},
+    )
+    assert response.status_code == 202
+    assert count(owner, IngestJob, workspace_id=own) == 1
+    assert count(owner, IngestJob, workspace_id=OTHER) == 0
+    assert count(owner, Document, workspace_id=own) == 1
+
+
+def test_a_tampered_or_expired_token_is_refused_by_the_api(visitor, owner) -> None:
+    token = visitor.post("/sessions").json()["token"]
+    workspace, expires, signature = token.split(".")
+    for bad in (f"{OTHER}.{expires}.{signature}", f"{workspace}.{int(expires) + 1}.{signature}"):
+        response = visitor.get("/jobs/1", headers={"X-Session-Token": bad})
+        assert (response.status_code, response.json()["detail"]) == (401, sessions.SESSION_ENDED)
+    app.dependency_overrides[current_time] = lambda: sessions.utc_now() + timedelta(hours=24)
+    response = visitor.get("/jobs/1", headers={"X-Session-Token": token})
+    assert response.status_code == 401
+
+
+def test_the_sixth_session_in_an_hour_from_one_address_is_refused_by_the_api(visitor) -> None:
+    codes = [visitor.post("/sessions").status_code for _ in range(6)]
+    assert codes == [201] * 5 + [429]
+
+
+def test_at_start_up_open_reservations_are_settled_and_unfinished_jobs_fail(
+    web_factory, folder, owner
+) -> None:
+    sessions.reserve(web_factory, WORKSPACE, "embedding", Decimal("0.01"), sessions.utc_now())
+    with Session(owner) as s, s.begin():
+        s.add(IngestJob(workspace_id=WORKSPACE, file_name="left.pdf", status="running"))
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET)
+    app.dependency_overrides[web_state] = lambda: state
+    try:
+        with TestClient(app):  # runs the start-up
+            pass
+    finally:
+        app.dependency_overrides.clear()
+    (row,) = ledger(owner)
+    assert row.spent_usd == row.reserved_usd == Decimal("0.01")
+    with Session(owner) as s:
+        left = s.scalar(select(IngestJob))
+    assert (left.status, left.error) == ("failed", sessions.INTERRUPTED)
+
+
+# --- the per-session quotas, each at its edge ----------------------------------------------------
+
+
+def finish_jobs(owner) -> None:
+    with Session(owner) as s, s.begin():
+        s.execute(text("UPDATE ingest_jobs SET status = 'done'"))
+
+
+def test_five_files_a_session_and_the_sixth_is_refused(owner, web_factory) -> None:
+    for i in range(5):
+        sessions.start_upload(web_factory, WORKSPACE, f"f{i}.txt")
+        finish_jobs(owner)
+    with pytest.raises(sessions.LimitReached, match="used its 5 files"):
+        sessions.start_upload(web_factory, WORKSPACE, "f5.txt")
+    assert count(owner, IngestJob) == 5 and count(owner, WebSpend) == 0
+
+
+def test_one_upload_job_at_a_time(owner, web_factory) -> None:
+    sessions.start_upload(web_factory, WORKSPACE, "a.txt")
+    with pytest.raises(sessions.LimitReached, match="still being processed"):
+        sessions.start_upload(web_factory, WORKSPACE, "b.txt")
+    finish_jobs(owner)
+    sessions.start_upload(web_factory, WORKSPACE, "b.txt")
+
+
+@pytest.mark.parametrize(
+    ("pages", "tokens", "passes"),
+    [
+        (499, 0, True),
+        (500, 0, True),
+        (501, 0, False),
+        (0, 999_999, True),
+        (0, 1_000_000, True),
+        (0, 1_000_001, False),
+    ],
+)
+def test_the_session_s_pdf_pages_and_tokens_at_their_edges(
+    owner, web_factory, pages, tokens, passes
+) -> None:
+    if passes:
+        sessions.claim_content(web_factory, WORKSPACE, pages, tokens)
+    else:
+        with pytest.raises(sessions.LimitReached, match="would take the session past"):
+            sessions.claim_content(web_factory, WORKSPACE, pages, tokens)
+    with Session(owner) as s:
+        row = s.get(WebSession, WORKSPACE)
+    assert (row.pdf_pages_used, row.tokens_used) == ((pages, tokens) if passes else (0, 0))
+    assert count(owner, WebSpend) == 0
+
+
+def test_a_file_that_would_cross_the_session_s_pages_is_refused_before_embedding(
+    tmp_path, owner, web_factory
+) -> None:
+    with Session(owner) as s, s.begin():
+        s.get(WebSession, WORKSPACE).pdf_pages_used = 499
+    path = tmp_path / "two.pdf"
+    path.write_bytes(make_pdf([page_text(1), page_text(2)]))
+    embedder = FakeEmbedder()
+    saved = upload(path, tmp_path / "uploads")
+    finished = job(owner, run(saved, web_factory, embedder))
+    assert finished.status == "failed"
+    assert finished.error == "This file would take the session past its 500 PDF pages (1 left)."
+    assert embedder.requests == 0 and count(owner, WebSpend) == 0 and not saved.path.exists()
+
+
+def test_a_file_that_is_not_stored_gives_its_pages_and_tokens_back(
+    tmp_path, owner, web_factory
+) -> None:
+    path = tmp_path / "report.pdf"
+    path.write_bytes(make_pdf([page_text(n) for n in range(1, 13)]))
+    run(upload(path, tmp_path / "uploads"), web_factory, FakeEmbedder(fail_on=2))
+    with Session(owner) as s:
+        row = s.get(WebSession, WORKSPACE)
+    assert (row.pdf_pages_used, row.tokens_used, row.files_used) == (0, 0, 0)
+
+
+def test_the_per_file_token_limit_at_its_edge(tmp_path, owner, web_factory, monkeypatch) -> None:
+    run(upload(write(tmp_path, "text", "first"), tmp_path / "u"), web_factory)
+    with Session(owner) as s:
+        tokens = s.get(WebSession, WORKSPACE).tokens_used  # this file's tokens
+    finish_jobs(owner)
+    monkeypatch.setattr(jobs, "MAX_FILE_TOKENS", tokens - 1)
+    over = job(owner, run(upload(write(tmp_path, "text", "second"), tmp_path / "u"), web_factory))
+    assert over.error.startswith("The file holds too much text")
+    monkeypatch.setattr(jobs, "MAX_FILE_TOKENS", tokens)
+    at = job(owner, run(upload(write(tmp_path, "text", "third"), tmp_path / "u"), web_factory))
+    assert at.status == "done"
+
+
+def test_thirty_questions_a_session_and_one_every_three_seconds(owner, web_factory) -> None:
+    sessions.start_question(web_factory, WORKSPACE, T0)
+    with pytest.raises(sessions.LimitReached, match="wait a few seconds"):
+        sessions.start_question(web_factory, WORKSPACE, T0 + timedelta(milliseconds=2999))
+    for i in range(1, 30):
+        sessions.start_question(web_factory, WORKSPACE, T0 + 3 * i * SECOND)
+    with pytest.raises(sessions.LimitReached, match="used its 30 questions"):
+        sessions.start_question(web_factory, WORKSPACE, T0 + timedelta(hours=1))
+    with Session(owner) as s:
+        assert s.get(WebSession, WORKSPACE).questions_used == 30
+    assert count(owner, WebSpend) == 0
+
+
+def test_two_uploads_at_once_cannot_both_take_the_one_job_slot(
+    owner, web_factory, monkeypatch
+) -> None:
+    outcomes = at_once(
+        monkeypatch, lambda i: sessions.start_upload(web_factory, WORKSPACE, f"{i}.txt")
+    )
+    assert sorted(outcomes) == ["passed", "refused"] and count(owner, IngestJob) == 1
+
+
+# --- the global caps ---
+
+
+def spent(owner, amount: str, at: datetime | None = None, *, open_: bool = False) -> None:
+    with Session(owner) as s, s.begin():
+        when = at or sessions.utc_now()
+        s.add(
+            WebSpend(
+                workspace_id=WORKSPACE,
+                kind="embedding",
+                reserved_usd=Decimal(amount),
+                spent_usd=None if open_ else Decimal(amount),
+                created_at=when,
+                settled_at=None if open_ else when,
+            )
+        )
+
+
+def reserve(factory, amount: str, now: datetime = T0) -> int:
+    return sessions.reserve(factory, WORKSPACE, "answer", Decimal(amount), now)
+
+
+def test_the_daily_cap_at_its_edge(owner, web_factory) -> None:
+    spent(owner, "0.99", T0 - timedelta(hours=1))
+    reserve(web_factory, "0.01")  # exactly $1.00
+    with pytest.raises(sessions.LimitReached, match="for today"):
+        reserve(web_factory, "0.000001")
+    assert len(ledger(owner)) == 2
+
+
+def test_a_call_whose_worst_case_alone_crosses_a_cap_is_refused(owner, web_factory) -> None:
+    with pytest.raises(sessions.LimitReached, match="for today"):
+        reserve(web_factory, "1.000001")
+    assert ledger(owner) == []
+    reserve(web_factory, "1.00")
+
+
+def test_open_reservations_count_against_the_caps(owner, web_factory) -> None:
+    spent(owner, "0.50", T0 - timedelta(minutes=1), open_=True)
+    with pytest.raises(sessions.LimitReached):
+        reserve(web_factory, "0.500001")
+    reserve(web_factory, "0.50")
+
+
+def test_the_day_starts_at_midnight_utc_and_the_total_cap_counts_every_day(
+    owner, web_factory
+) -> None:
+    yesterday = T0 - timedelta(days=1)
+    for day in range(14):
+        spent(owner, "1.00", yesterday - timedelta(days=day))
+    spent(owner, "0.50", T0.replace(hour=0) - SECOND)  # 23:59:59 yesterday
+    reserve(web_factory, "0.50")  # today's spend is 0; the total reaches exactly $15.00
+    with pytest.raises(sessions.LimitReached, match="paused"):
+        reserve(web_factory, "0.000001")
+
+
+def test_the_manual_reset_records_its_time_and_keeps_the_earlier_spend(owner, web_factory) -> None:
+    for day in range(1, 16):
+        spent(owner, "1.00", T0 - timedelta(days=day))
+    with pytest.raises(sessions.LimitReached, match="paused"):
+        reserve(web_factory, "0.01")
+    reset_at = T0 - timedelta(hours=2)
+    assert sessions.reset_total(web_factory, reset_at) == Decimal("15.00")
+    rows = ledger(owner)
+    resets = [r for r in rows if r.kind == "total_reset"]
+    assert len(rows) == 16 and len(resets) == 1 and resets[0].created_at == reset_at
+    assert sum(r.spent_usd for r in rows) == Decimal("15.00")  # the earlier spend is kept
+    reserve(web_factory, "1.00")
+    assert sessions.spend_report(web_factory, T0).total == Decimal("1.00")
+
+
+def test_the_reset_command_reports_the_spend_it_keeps(
+    owner, web_factory, monkeypatch, capsys
+) -> None:
+    import src.common.db as db
+
+    spent(owner, "2.50", T0 - timedelta(days=1))
+    monkeypatch.setattr(db, "make_engine", lambda *a: owner)
+    assert sessions.main(["reset-total"]) == 0
+    assert "$2.500000 counted before the reset stays in the ledger" in capsys.readouterr().out
+    assert [r.kind for r in ledger(owner)] == ["embedding", "total_reset"]
+    assert sessions.main([]) == 2
+
+
+def at_once(monkeypatch, attempt) -> list[str]:
+    """Run two attempts at the same moment, each pausing inside its lock for half a second."""
+    monkeypatch.setattr(sessions, "_pause_while_locked", lambda: time.sleep(0.5))
+    start = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def one(i: int) -> None:
+        start.wait()
+        try:
+            attempt(i)
+            outcomes.append("passed")
+        except sessions.LimitReached:
+            outcomes.append("refused")
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return outcomes
+
+
+def test_two_calls_at_once_that_together_cross_the_cap_cannot_both_pass(
+    owner, web_factory, monkeypatch
+) -> None:
+    outcomes = at_once(monkeypatch, lambda i: reserve(web_factory, "0.60"))
+    assert sorted(outcomes) == ["passed", "refused"]
+    assert len(ledger(owner)) == 1
+
+
+def test_a_call_the_caps_refuse_is_never_sent(tmp_path, owner, web_factory) -> None:
+    spent(owner, "1.00")
+    embedder = FakeEmbedder()
+    saved = upload(write(tmp_path, "text"), tmp_path / "uploads")
+    finished = job(owner, run(saved, web_factory, embedder))
+    assert (finished.status, finished.error) == ("failed", sessions.DAILY_CAP_REACHED)
+    assert embedder.requests == 0 and len(ledger(owner)) == 1 and not saved.path.exists()
+
+
+def test_each_request_is_reserved_first_and_settled_to_what_the_reply_reports(
+    tmp_path, owner, web_factory
+) -> None:
+    class BilledForOneToken(FakeEmbedder):
+        def embed_batch(self, texts):
+            result = super().embed_batch(texts)
+            return EmbeddingResult(vectors=result.vectors, billed_tokens=1)
+
+    path = tmp_path / "report.pdf"
+    path.write_bytes(PDF)  # about 2,700 tokens: a worst case well above one millionth
+    run(upload(path, tmp_path / "uploads"), web_factory, BilledForOneToken())
+    (row,) = ledger(owner)
+    assert row.settled_at is not None and row.workspace_id == WORKSPACE
+    assert row.spent_usd == Decimal("0.000001") < row.reserved_usd
+
+
+def test_a_failed_call_keeps_its_reservation_as_spent(tmp_path, owner, web_factory) -> None:
+    embedder = FakeEmbedder(fail_on=1)
+    run(upload(write(tmp_path, "text"), tmp_path / "uploads"), web_factory, embedder)
+    (row,) = ledger(owner)
+    assert embedder.requests == 1 and row.spent_usd == row.reserved_usd > 0
+
+
+def test_a_stale_reservation_is_settled_by_the_sweep_and_a_recent_one_is_left(
+    owner, web_factory
+) -> None:
+    stale = T0 - sessions.STALE_AFTER - SECOND
+    recent = T0 - sessions.STALE_AFTER + SECOND
+    spent(owner, "0.10", stale, open_=True)
+    spent(owner, "0.20", recent, open_=True)
+    assert sessions.sweep(web_factory, T0).reservations_settled == 1
+    assert [r.spent_usd for r in ledger(owner)] == [Decimal("0.10"), None]
+    assert sessions.STALE_AFTER == timedelta(seconds=120) + timedelta(minutes=5)
+
+
+def test_at_start_up_every_open_reservation_is_settled_as_spent(owner, web_factory) -> None:
+    spent(owner, "0.20", T0 - SECOND, open_=True)
+    sessions.on_start(web_factory, T0)
+    assert [r.spent_usd for r in ledger(owner)] == [Decimal("0.20")]
+
+
+def test_the_worst_cases_follow_the_fixed_prices() -> None:
+    assert sessions.embedding_worst_case(1_000_000) == Decimal("0.020000")
+    assert sessions.embedding_worst_case(1) == Decimal("0.000001")  # rounded up, never down
+    assert sessions.answer_worst_case(8500) == Decimal("0.011500")
+
+
+# --- deleting workspaces, and the sweep ---
+
+
+def stored_as_owner(owner, tmp_path, workspace: str) -> None:
+    """A document stored by the owner, as the evaluation and red-team sets are."""
+    path = write(tmp_path, "text", workspace)
+    prepared = prepare_document(CorpusDocument(workspace, path.name, path), WordEncoder())
+    vector = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+    store_document(sessionmaker(owner), prepared, [vector] * len(prepared.chunks), EMBEDDING_MODEL)
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    ["web-sample", "eval-golden", "redteam-a", "web-" + "A" * 32, "web-abc", "", "web-%"],
+)
+def test_only_a_session_s_own_workspace_can_be_deleted(owner, web_factory, workspace) -> None:
+    with pytest.raises(ValueError, match="only a session's own workspace"):
+        sessions.delete_workspace(web_factory, workspace)
+
+
+def test_the_sweep_deletes_only_expired_sessions_and_keeps_the_ledger(
+    tmp_path, owner, web_factory
+) -> None:
+    for kept in ("eval-golden", "redteam-a", "web-sample"):
+        stored_as_owner(owner, tmp_path, kept)
+    old = sessions.create_session(web_factory, SECRET, "a", T0 - timedelta(hours=24)).workspace
+    new = sessions.create_session(web_factory, SECRET, "b", T0 - timedelta(hours=1)).workspace
+    for workspace in (old, new):
+        run(
+            upload(write(tmp_path, "text", workspace), tmp_path / "u"),
+            web_factory,
+            workspace=workspace,
+        )
+    before = {
+        w: count(owner, Chunk, workspace_id=w)
+        for w in ("eval-golden", "redteam-a", "web-sample", new)
+    }
+    assert all(before.values()) and count(owner, Chunk, workspace_id=old)
+    spend_before = len(ledger(owner))
+
+    assert sessions.sweep(web_factory, T0).sessions_deleted == 1
+
+    for model in (Document, Chunk, EmbeddingCacheEntry, IngestJob, WebSession):
+        assert count(owner, model, workspace_id=old) == 0
+        assert count(owner, model, workspace_id=new) > 0
+    assert {w: count(owner, Chunk, workspace_id=w) for w in before} == before
+    assert len(ledger(owner)) == spend_before == 2  # the spend outlives its session

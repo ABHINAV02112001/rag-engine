@@ -130,6 +130,15 @@ def scram_verifier(
     return f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
 
 
+def web_database_url(settings: Settings | None = None) -> URL:
+    """The SQLAlchemy form of APP_DATABASE_URL, the web app's own login. It holds a password:
+    never print. Refuses any login but rag_web, so the web app can never run as the owner."""
+    settings = settings or get_settings()
+    web_password(settings)  # the same checks as the setup command, in plain words
+    value = settings.app_database_url.get_secret_value().strip()  # type: ignore[union-attr]
+    return make_url(value).set(drivername="postgresql+psycopg")
+
+
 def set_role_password(conn: psycopg.Connection, role: str, password: str) -> None:
     """Give an existing login role this password, sent only as its SCRAM hash."""
     if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone() is None:

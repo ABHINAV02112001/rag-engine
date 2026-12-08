@@ -16,12 +16,12 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from sqlalchemy.engine import URL
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from src.common.config import MissingSettingError
-from src.common.db import database_url, make_engine
+from src.common.db import WEB_ROLE, database_url, make_engine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,3 +77,56 @@ def session(engine: Engine) -> Iterator[Session]:
         connection.execute(text("TRUNCATE chunks, documents RESTART IDENTITY CASCADE"))
     with Session(engine, expire_on_commit=False) as s:
         yield s
+
+
+# --- the web app: its own login, and no network ------------------------------------------
+
+# The session workspace the web app tests use ("web-" and 32 hex characters).
+WEB_TEST_WORKSPACE = "web-" + "a" * 32
+
+
+@pytest.fixture
+def no_network(monkeypatch) -> None:
+    """Point every OpenAI client at a closed local port, so nothing can leave the machine."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:9/v1")
+
+
+@pytest.fixture
+def owner(engine: Engine) -> Engine:
+    """The database owner, for setting up and checking. Every test starts from empty tables."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "TRUNCATE chunks, documents, embedding_cache, ingest_jobs, web_sessions, web_spend "
+                "RESTART IDENTITY CASCADE"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO web_sessions (workspace_id, expires_at) "
+                "VALUES (:w, now() + interval '1 day')"
+            ),
+            {"w": WEB_TEST_WORKSPACE},
+        )
+    return engine
+
+
+@pytest.fixture(scope="module")
+def web_engine(db_url: URL) -> Iterator[Engine]:
+    """Connections that act as the web app's login, rag_web."""
+    eng = make_engine(db_url)
+
+    @event.listens_for(eng, "connect")
+    def as_web_login(dbapi_connection, _record) -> None:
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute(f"SET SESSION AUTHORIZATION {WEB_ROLE}")
+        dbapi_connection.commit()
+
+    yield eng
+    eng.dispose()
+
+
+@pytest.fixture
+def web_factory(owner: Engine, web_engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(web_engine, expire_on_commit=False)

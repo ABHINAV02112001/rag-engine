@@ -160,13 +160,20 @@ def embed_texts(
 class OpenAIEmbedder:
     """Embeds with OpenAI. The key stays wrapped until it is handed to the client."""
 
-    def __init__(self, api_key: SecretStr, model: str = EMBEDDING_MODEL) -> None:
+    def __init__(
+        self, api_key: SecretStr, model: str = EMBEDDING_MODEL, max_retries: int = 6
+    ) -> None:
+        """``max_retries`` is how often the library itself retries a failed request. The ingest
+        command keeps the default; the web app passes 0, so a failed request is never sent
+        again (and never paid for twice) without the visitor knowing."""
         self._spec = embedding_model(model)  # refuses an unknown name before a client is built
         self.model = self._spec.name  # the name stored with every vector
         # The model names the API's replies report, in the order first seen, for the record.
         self.reported_models: list[str] = []
         # The library retries rate-limit and server errors with growing waits by itself.
-        self._client = OpenAI(api_key=api_key.get_secret_value(), max_retries=6, timeout=120.0)
+        self._client = OpenAI(
+            api_key=api_key.get_secret_value(), max_retries=max_retries, timeout=120.0
+        )
 
     def embed_batch(self, texts: Sequence[str]) -> EmbeddingResult:
         request: dict[str, object] = {

@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     # The web app's own login (role rag_web, not a superuser). Its password is set in the database
     # from this value by ``uv run python -m src.common.db set-web-password``.
     app_database_url: SecretStr | None = None
+    # Signs the web app's session tokens (HMAC-SHA-256). At least 32 characters.
+    session_secret: SecretStr | None = None
 
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"

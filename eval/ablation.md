@@ -3330,9 +3330,10 @@ schema), the judge and the classifier would send, before they leave the machine.
 `tools`, `tool_choice`, `functions`, `function_call` or `parallel_tool_calls`, and the three
 structured replies are asked for through `response_format`, never through a tool call.
 
-**For the final cleanup:** the dump taken before the migration is
-`data/backups/rag_before_rls_20261206.dump`, 820,520,144 bytes (782 MiB), git-ignored. It is to
-be deleted once this work is finished and confirmed.
+**The dump taken before this migration** (`data/backups/rag_before_rls_20261206.dump`,
+820,520,144 bytes) was deleted on 2026-12-07, once the work was confirmed. The dump kept for the
+final cleanup is the one taken before migration `0007`:
+`data/backups/rag_before_web_20261207.dump`, 820,523,422 bytes (782 MiB), git-ignored.
 
 ### The free threshold test
 
@@ -3678,7 +3679,9 @@ the web app.
 - `.streamlit/config.toml`: the UI's settings, with usage statistics turned off.
 - `migrations/versions/0007_web_app.py`: the session, job and spend tables, and the web app's login
   role.
-- `tests/test_api.py`, `tests/test_api_jobs.py`, `tests/test_ui.py`.
+- `tests/test_api.py`, `tests/test_api_jobs.py`, `tests/test_ui.py`, and the shared web
+  fixtures in `tests/conftest.py` (the web app's login on a throwaway database, and the OpenAI
+  address pointed at a closed local port).
 
 **Files this work changes:**
 
@@ -3751,3 +3754,101 @@ pointed at a closed local port so that nothing can leave the machine by mistake.
 12. After the notes and the README are written.
 
 Nothing is committed, pushed or tagged without the owner's approval at the stop point.
+
+### The upload endpoint and the upload job: result (free)
+
+`src/api/jobs.py` and `src/api/app.py`, built as fixed above, without CSV (which comes with its
+own migration) and without sessions or quotas (the API refuses every request until sessions are
+built). No model or embedding call was made and nothing was spent.
+
+- **Endpoints:** `POST /uploads` saves the file and starts its job in the background;
+  `GET /jobs/{job_id}` gives the job's status, pages done, pages in all, and the plain reason if
+  it failed, to its own session only. The API publishes no documentation pages.
+- **Before the body is read,** a request that declares more than the file limit plus 64 KB is
+  refused. A request that declares no length is still cut off at 20 MB while it is saved. On a
+  public server, a size cap in front of the API is still needed, because the request is received
+  before the API sees it.
+- **Under the web app's login:** the job's every statement runs as `rag_web`. A job pointed at a
+  workspace that is not a session's stores nothing.
+- **Tests:** 51, all free. They cover:
+  - one tiny file per format (PDF, Word, text, Markdown, HTML), each stored in its workspace with
+    its temporary copy gone;
+  - refusals, each storing nothing, embedding nothing and leaving no file: content that disagrees
+    with the name (7 pairs), a picture, a program and a zip renamed, types not accepted, empty,
+    over 20 MB, over 200 pages (refused before the text is read), over 400,000 tokens, scanned,
+    no text, a damaged PDF, and a second file with the same name;
+  - progress: on a 25-page PDF, the pages done seen by each request are 0, 10 and 20, and the
+    job ends at 25 of 25;
+  - a failure on the second request: nothing stored, the first batch's paid vectors kept in the
+    cache, the failed request not sent again, the plain message shown, the file gone;
+  - nothing from a file reaches the logs: a made-up word in the file and one in its name never
+    appear in the log, the console or a job's error, including when an error's own message holds
+    both.
+- **Breaks:** 15 of 15 turned a test red, each file restored: the real type not checked, any zip
+  taken for a Word file, the page limit off, the token limit off, the file saved under the
+  visitor's name, the size limit off, the temporary file kept, progress not recorded, an
+  embedding error shown raw, a failure logged with its message, the same name stored twice,
+  control characters kept in names, the web embedder retrying, a server error showing its
+  message, and the documentation pages on.
+
+### Sessions, quotas, the global caps and the sweep: result (free)
+
+`src/api/sessions.py`, wired into the upload job and the API, built as fixed above. No model or
+embedding call was made and nothing was spent.
+
+- **Sessions.** `POST /sessions` makes the workspace id itself (`web-` and 32 random hex
+  characters) and returns a token: the workspace, its expiry and an HMAC-SHA-256 signature
+  under `SESSION_SECRET` (at least 32 characters, in .env only). Every request sends it in
+  the `X-Session-Token` header. The signature, the token's expiry and the session's row (it
+  must still exist and be unexpired) are checked each time. A workspace named anywhere else in a
+  request (query, form, another header) is ignored. The network address is kept only as a keyed
+  hash, cleared by the sweep after an hour. Taking the address from the connection is right only
+  when nothing sits in front of the API; behind a proxy it must come from the proxy's header,
+  which is a deployment setting still to fix.
+- **Quotas,** each checked with the session's row locked, before anything is spent, refused in
+  plain words: 5 files (a file counts once its job is created, even if it later fails), 500 PDF
+  pages and 1,000,000 tokens (counted before embedding, given back if the file is not stored),
+  30 questions and one every 3 seconds (counted by a function the question endpoint will call),
+  one upload job at a time, and 5 new sessions an hour from one address. The per-file limits
+  are the upload job's.
+- **The caps.** Before each embedding request, with the ledger locked, the worst case is
+  reserved only if today's settled spend plus every open reservation plus the worst case stays
+  within $1.00, and the spend since the last reset plus every open reservation plus the worst
+  case stays within $15.00. Amounts are rounded up to a millionth of a dollar. A refused
+  request is never sent. After it, the reservation becomes the cost the reply reports; a failed
+  request keeps its worst case as spent. The lock is a table lock on the ledger, which holds
+  for the whole check-and-write.
+- **The reset command.** `uv run python -m src.api.sessions reset-total`, run by hand as the
+  database owner. It writes a row with its time, deletes nothing, and prints the total counted
+  before it.
+- **At start-up** every open reservation is settled as spent, and every job still queued or
+  running is marked failed with a plain reason, so it no longer holds the one upload slot. A
+  file a stopped job had counted against the session stays counted; this errs on the safe side.
+  Then the sweep runs. It runs again every 10 minutes: stale reservations (older than 120 s plus
+  5 minutes) settled as spent, addresses older than an hour forgotten, then each expired
+  session's documents, chunks and cache rows deleted, and after them its job and session rows.
+  It deletes only a workspace matching `web-` and 32 hex characters, never `web-sample`. The
+  ledger keeps its rows.
+- **Tests:** 46 more, all free, with a fake clock where time matters. They cover:
+  - each quota one under, at and one over its edge, spending nothing;
+  - session expiry and the address window to the second;
+  - both caps refusing before the call, including a call whose worst case alone crosses the
+    cap;
+  - two reservations, and two uploads, arriving at once that only one can fit: exactly one
+    passes;
+  - a stale reservation settled by the sweep while a recent one is left, and all of them at
+    start-up;
+  - a failed request keeping its reservation as spent;
+  - the reset keeping the earlier spend;
+  - the sweep refusing non-session workspaces and the sample, deleting only the expired session
+    and leaving the evaluation, red-team and sample rows and the ledger as they were;
+  - tampered, foreign-secret and expired tokens refused, and a workspace named in a request
+    ignored.
+- **Breaks:** 34 of 34 turned a test red, each file restored. Among them: the ledger lock
+  removed, the cap checked after the call instead of before, the session row lock removed, the
+  worst case or open reservations left out, a failed call's reservation released, the reply's
+  cost ignored, the token's signature or expiry not checked, the workspace taken from a
+  request header, the address stored as is, each quota moved one past its edge, the sweep
+  deleting unexpired sessions, the ledger or a non-session workspace, and a short secret
+  accepted. The token-expiry break was first missed, because the session row expires at the
+  same moment; a test with a token that expires before its session now catches it.
