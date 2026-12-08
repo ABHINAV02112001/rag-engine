@@ -1,12 +1,26 @@
+import uuid
+
+import psycopg
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import event, inspect, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DataError, IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from src.common.db import SCOPED_ROLE, make_engine, scope_to_workspace
+import src.common.db as db_module
+from src.common.config import MissingSettingError, Settings
+from src.common.db import (
+    SCOPED_ROLE,
+    WEB_ROLE,
+    database_url,
+    make_engine,
+    scope_to_workspace,
+    set_role_password,
+    web_password,
+)
 from src.common.models import (
     EMBEDDING_DIMENSIONS,
     SOURCE_FORMAT_RULE,
@@ -17,7 +31,7 @@ from src.common.models import (
     EmbeddingCacheEntry,
 )
 from src.retrieval.hybrid import keyword_search
-from tests.conftest import alembic_config, temporary_database
+from tests.conftest import REPO_ROOT, alembic_config, temporary_database
 from tests.test_retrieval_vector import MODEL, unit
 from tests.test_retrieval_vector import store as store_chunks
 
@@ -968,3 +982,325 @@ def test_the_scope_ends_with_the_transaction(cache_session: Session) -> None:
 def test_the_scope_needs_a_workspace(cache_session: Session) -> None:
     with pytest.raises(ValueError, match="workspace_id is required"):
         scope_to_workspace(cache_session, "")
+
+
+# --- the web app's tables and login (migration 0007) --------------------------------------
+
+WEB_TABLES = ("web_sessions", "ingest_jobs", "web_spend")
+NEW_SESSION = (
+    "INSERT INTO web_sessions (workspace_id, expires_at) VALUES (:w, now() + interval '1 day')"
+)
+WEB = "web-" + "1" * 32  # a session's own workspace
+OTHER_WEB = "web-" + "2" * 32
+SAMPLE = "web-sample"
+EVAL = "eval-golden"
+REDTEAM = "redteam-a01"
+
+
+def table_names(engine) -> set[str]:
+    return set(inspect(engine).get_table_names())
+
+
+def test_migration_0007_adds_the_web_tables_and_login_and_leaves_every_row_untouched() -> None:
+    with temporary_database(migrate=False) as url:
+        config = alembic_config(url)
+        command.upgrade(config, "0006")
+        engine = make_engine(url)
+        try:
+            with Session(engine) as s:
+                for workspace in (EVAL, WEB):
+                    document = add_document(s, workspace)
+                    s.add(make_chunk(document))
+                    s.add(cache_entry(workspace_id=workspace))
+                s.commit()
+
+            def snapshot():
+                with engine.connect() as conn:  # ctid is the row's place on disk
+                    return [
+                        [tuple(r) for r in conn.execute(text(f"SELECT ctid::text, * FROM {t}"))]
+                        for t in SECURED_TABLES
+                    ]
+
+            def web_policies() -> int:
+                with engine.connect() as conn:
+                    return conn.execute(
+                        text("SELECT count(*) FROM pg_policies WHERE policyname LIKE 'web_%'")
+                    ).scalar_one()
+
+            before = snapshot()
+            rule = "(workspace_id = current_setting('app.workspace_id'::text, true))"
+            command.upgrade(config, "0007")
+            assert snapshot() == before  # no row was rewritten or changed
+            assert set(WEB_TABLES) <= table_names(engine)
+            assert web_policies() == 6  # two restrictive policies on each secured table
+            assert row_security(engine) == {t: (True, True) for t in SECURED_TABLES}
+            with engine.connect() as conn:
+                role = conn.execute(
+                    text(
+                        "SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, "
+                        "rolinherit, rolpassword IS NULL FROM pg_authid WHERE rolname = :r"
+                    ),
+                    {"r": WEB_ROLE},
+                ).one()
+                member = conn.execute(
+                    text("SELECT pg_has_role(:w, :a, 'MEMBER')"), {"w": WEB_ROLE, "a": SCOPED_ROLE}
+                ).scalar_one()
+                migration = (REPO_ROOT / "migrations/versions/0007_web_app.py").read_text()
+            assert tuple(role)[:6] == (True, False, False, False, False, True)
+            assert member is True
+            assert "PASSWORD" not in migration.replace("PASSWORD clause", "")
+
+            command.downgrade(config, "0006")
+            assert snapshot() == before
+            assert not set(WEB_TABLES) & table_names(engine)
+            assert web_policies() == 0
+            permissive = {t: p for t, p in policies(engine).items()}
+            assert permissive == {t: ("ALL", rule, rule) for t in SECURED_TABLES}
+            with engine.connect() as conn:  # the role stays: it belongs to the whole server
+                assert (
+                    conn.execute(
+                        text("SELECT count(*) FROM pg_roles WHERE rolname = :r"), {"r": WEB_ROLE}
+                    ).scalar_one()
+                    == 1
+                )
+
+            command.upgrade(config, "0007")  # and forward again
+            assert snapshot() == before
+            assert set(WEB_TABLES) <= table_names(engine)
+        finally:
+            engine.dispose()
+
+
+@pytest.fixture
+def web_rows(cache_session: Session) -> Session:
+    """One document, chunk and cache row in each kind of workspace, stored by the owner."""
+    for workspace in (WEB, OTHER_WEB, SAMPLE, EVAL, REDTEAM):
+        document = add_document(cache_session, workspace)
+        cache_session.add(make_chunk(document))
+        cache_session.add(cache_entry(workspace_id=workspace))
+    cache_session.commit()
+    return cache_session
+
+
+def as_web_login(session: Session, workspace: str | None = None) -> None:
+    """Act as the web app's login for the rest of the transaction. SET SESSION AUTHORIZATION
+    changes session_user too, exactly as logging in as rag_web would."""
+    session.execute(text(f"SET LOCAL SESSION AUTHORIZATION {WEB_ROLE}"))
+    if workspace is not None:
+        session.execute(text("SELECT set_config('app.workspace_id', :w, true)"), {"w": workspace})
+
+
+def test_the_web_login_with_no_workspace_set_sees_no_rows(web_rows: Session) -> None:
+    as_web_login(web_rows)
+    assert web_rows.execute(text("SELECT session_user")).scalar_one() == WEB_ROLE
+    assert counts(web_rows) == (0, 0, 0)
+    web_rows.rollback()
+
+
+def test_the_web_login_sees_only_its_own_workspace(web_rows: Session) -> None:
+    as_web_login(web_rows, WEB)
+    assert counts(web_rows) == (1, 1, 1)
+    for other in (OTHER_WEB, SAMPLE, EVAL, REDTEAM):  # asked for by name
+        assert counts(web_rows, f"WHERE workspace_id = '{other}'") == (0, 0, 0)
+    web_rows.rollback()
+
+
+@pytest.mark.parametrize("workspace", [EVAL, REDTEAM])
+def test_the_web_login_never_sees_an_evaluation_workspace_even_scoped_to_it(
+    web_rows: Session, workspace: str
+) -> None:
+    as_web_login(web_rows, workspace)
+    assert counts(web_rows) == (0, 0, 0)
+    web_rows.rollback()
+    as_web_login(web_rows)
+    scope_to_workspace(web_rows, workspace)  # switching to rag_app does not lift the bound
+    assert web_rows.execute(text("SELECT current_user")).scalar_one() == SCOPED_ROLE
+    assert counts(web_rows) == (0, 0, 0)
+    web_rows.rollback()
+
+
+@pytest.mark.parametrize("workspace", [EVAL, REDTEAM])
+def test_the_web_login_cannot_change_or_delete_any_workspace_but_a_session_s(
+    web_rows: Session, workspace: str
+) -> None:
+    for scope in (
+        lambda s: as_web_login(s, workspace),
+        lambda s: (as_web_login(s), scope_to_workspace(s, workspace)),
+    ):
+        scope(web_rows)
+        changed = [
+            web_rows.execute(
+                text(f"DELETE FROM {t} WHERE workspace_id = :w"), {"w": workspace}
+            ).rowcount
+            for t in SECURED_TABLES
+        ] + [
+            web_rows.execute(
+                text("UPDATE documents SET parser = 'changed' WHERE workspace_id = :w"),
+                {"w": workspace},
+            ).rowcount
+        ]
+        assert changed == [0, 0, 0, 0]
+        web_rows.rollback()
+        scope(web_rows)
+        with pytest.raises(ProgrammingError, match="row-level security"):
+            web_rows.execute(
+                text(
+                    "INSERT INTO documents (workspace_id, name, file_sha256, page_count, parser) "
+                    "VALUES (:w, 'planted', 'x', 1, 'p')"
+                ),
+                {"w": workspace},
+            )
+        web_rows.rollback()
+    assert counts(web_rows, f"WHERE workspace_id = '{workspace}'") == (1, 1, 1)  # all still there
+
+
+def test_the_web_login_can_read_the_sample_but_not_change_or_delete_it(web_rows: Session) -> None:
+    as_web_login(web_rows, SAMPLE)
+    assert counts(web_rows) == (1, 1, 1)
+    assert [web_rows.execute(text(f"DELETE FROM {t}")).rowcount for t in SECURED_TABLES] == [
+        0,
+        0,
+        0,
+    ]
+    with pytest.raises(ProgrammingError, match="row-level security"):
+        web_rows.execute(text("UPDATE documents SET parser = 'changed'"))
+    web_rows.rollback()
+    assert counts(web_rows, f"WHERE workspace_id = '{SAMPLE}'") == (1, 1, 1)
+
+
+def test_the_web_login_can_change_and_delete_its_own_workspace(web_rows: Session) -> None:
+    as_web_login(web_rows, WEB)
+    assert web_rows.execute(text("UPDATE documents SET parser = 'changed'")).rowcount == 1
+    deleted = [
+        web_rows.execute(text(f"DELETE FROM {t}")).rowcount
+        for t in ("chunks", "documents", "embedding_cache")
+    ]
+    assert deleted == [1, 1, 1]
+    web_rows.rollback()
+
+
+def test_the_web_tables_belong_to_the_web_login_only(web_rows: Session) -> None:
+    as_web_login(web_rows)
+    web_rows.execute(
+        text(NEW_SESSION),
+        {"w": WEB},
+    )
+    web_rows.execute(
+        text("INSERT INTO ingest_jobs (workspace_id, file_name) VALUES (:w, 'a.pdf')"), {"w": WEB}
+    )
+    web_rows.execute(text("INSERT INTO web_spend (kind, reserved_usd) VALUES ('answer', 0.0115)"))
+    assert [
+        web_rows.execute(text(f"SELECT count(*) FROM {t}")).scalar_one() for t in WEB_TABLES
+    ] == [1, 1, 1]
+    web_rows.rollback()
+    scope_to_workspace(web_rows, WEB)  # the owner's scoped role has no access to them
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        web_rows.execute(text("SELECT count(*) FROM web_sessions"))
+    web_rows.rollback()
+
+
+@pytest.mark.parametrize(
+    "workspace", ["web-sample", "web-" + "1" * 31, "web-" + "G" * 32, "eval-golden", ""]
+)
+def test_a_session_row_needs_a_session_workspace_id(web_rows: Session, workspace: str) -> None:
+    with pytest.raises(IntegrityError, match="ck_web_sessions_workspace"):
+        web_rows.execute(
+            text(NEW_SESSION),
+            {"w": workspace},
+        )
+    web_rows.rollback()
+
+
+def test_a_spend_row_is_settled_with_both_its_amount_and_time_or_neither(web_rows: Session) -> None:
+    with pytest.raises(IntegrityError, match="ck_web_spend_settled"):
+        web_rows.execute(
+            text("INSERT INTO web_spend (kind, reserved_usd, spent_usd) VALUES ('answer', 1, 1)")
+        )
+    web_rows.rollback()
+
+
+# --- the web login's password --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        ("", "APP_DATABASE_URL is not set"),
+        ("postgresql://rag:averylongpassword1@127.0.0.1:5440/rag", "must log in as rag_web"),
+        ("postgresql://rag_web:<a password>@127.0.0.1:5440/rag", "placeholder"),
+        ("postgresql://rag_web:short@127.0.0.1:5440/rag", "at least 16"),
+        ("postgresql://rag_web:averylongpässword1@127.0.0.1:5440/rag", "printable ASCII"),
+    ],
+)
+def test_the_web_password_is_checked_and_never_shown(url: str, message: str) -> None:
+    settings = Settings(_env_file=None, app_database_url=url or None)
+    with pytest.raises(MissingSettingError, match=message) as caught:
+        web_password(settings)
+    secret = url.split(":")[2].split("@")[0] if url.count(":") >= 3 else ""
+    assert not secret or secret not in str(caught.value)
+
+
+def test_the_web_password_is_read_from_the_url() -> None:
+    url = "postgresql://rag_web:Abc%40defghijklmnop1@127.0.0.1:5440/rag"
+    assert web_password(Settings(_env_file=None, app_database_url=url)) == "Abc@defghijklmnop1"
+
+
+def test_the_password_is_sent_only_as_its_hash_and_logs_in() -> None:
+    """A throwaway login role gets a password through set_role_password, then logs in with it
+    over the network, as the web app will; a wrong password is refused."""
+    try:
+        owner = database_url().render_as_string(hide_password=False).replace("+psycopg", "", 1)
+        admin = psycopg.connect(owner, autocommit=True)
+    except (MissingSettingError, psycopg.OperationalError):
+        pytest.skip("no database to test against")
+    role = f"rag_pw_test_{uuid.uuid4().hex[:8]}"
+    password = "Test-password-" + uuid.uuid4().hex
+    statements: list[str] = []
+    try:
+        admin.execute(f"CREATE ROLE {role} LOGIN")
+        admin.add_notice_handler(lambda n: None)
+        original = admin.execute
+
+        def recording(query, params=None, **kwargs):
+            statements.append(query.as_string(admin) if hasattr(query, "as_string") else str(query))
+            return original(query, params, **kwargs)
+
+        admin.execute = recording  # type: ignore[method-assign]
+        set_role_password(admin, role, password)
+        admin.execute = original  # type: ignore[method-assign]
+        assert any("SCRAM-SHA-256$4096:" in s for s in statements)
+        assert not any(password in s for s in statements)  # the password never left the process
+        login = make_url(owner).set(username=role, password=password)
+        with psycopg.connect(
+            login.render_as_string(hide_password=False), connect_timeout=10
+        ) as conn:
+            assert conn.execute("SELECT current_user").fetchone()[0] == role
+        with pytest.raises(psycopg.OperationalError):
+            wrong = login.set(password=password + "x")
+            psycopg.connect(wrong.render_as_string(hide_password=False), connect_timeout=10)
+    finally:
+        admin.execute(f"DROP ROLE IF EXISTS {role}")
+        admin.close()
+
+
+def test_setting_the_password_of_a_role_that_does_not_exist_says_what_to_run() -> None:
+    try:
+        owner = database_url().render_as_string(hide_password=False).replace("+psycopg", "", 1)
+        admin = psycopg.connect(owner, autocommit=True)
+    except (MissingSettingError, psycopg.OperationalError):
+        pytest.skip("no database to test against")
+    with admin, pytest.raises(MissingSettingError, match="alembic upgrade head"):
+        set_role_password(admin, "rag_no_such_role", "x" * 20)
+
+
+def test_the_password_command_prints_no_secret(monkeypatch, capsys) -> None:
+    password = "Never-printed-" + "q" * 10
+    settings = Settings(
+        _env_file=None, app_database_url=f"postgresql://rag_web:{password}@127.0.0.1:5440/rag"
+    )
+    monkeypatch.setattr(db_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(db_module, "connect", lambda: (_ for _ in ()).throw(OSError(password)))
+    assert db_module.main(["set-web-password"]) == 1
+    out = capsys.readouterr()
+    assert password not in out.out + out.err
+    assert "OSError" in out.out

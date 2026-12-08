@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # The database URL contains a password, so it is treated as a secret too. It has no default:
     # use ``require_database_url()`` where the database is needed.
     database_url: SecretStr | None = None
+    # The web app's own login (role rag_web, not a superuser). Its password is set in the database
+    # from this value by ``uv run python -m src.common.db set-web-password``.
+    app_database_url: SecretStr | None = None
 
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"

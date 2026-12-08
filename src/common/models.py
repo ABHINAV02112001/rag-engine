@@ -7,6 +7,8 @@ Rules the tables enforce, not just the code:
   * Deleting a document deletes its chunks.
   * The embedding cache is keyed by workspace, model name and text hash, so a vector is never
     reused for a different model or another workspace. It holds no document text.
+  * The web app's sessions, upload jobs and spend ledger hold no document text either. A
+    session's workspace id is "web-" and 32 hex characters.
 
 Change the tables only through a new Alembic migration in migrations/versions/.
 """
@@ -16,11 +18,14 @@ from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     ARRAY,
+    BigInteger,
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
@@ -146,4 +151,101 @@ class EmbeddingCacheEntry(Base):
         CheckConstraint("embedding_model <> ''", name="ck_embedding_cache_model_not_empty"),
         CheckConstraint("text_sha256 ~ '^[0-9a-f]{64}$'", name="ck_embedding_cache_sha256"),
         CheckConstraint("token_count >= 0", name="ck_embedding_cache_tokens"),
+    )
+
+
+# --- the web app (migration 0007) ---------------------------------------------------------------
+
+# A session's own workspace. The sample document's workspace ("web-sample") is not one of them.
+SESSION_WORKSPACE_PATTERN = "^web-[0-9a-f]{32}$"
+JOB_STATUSES = ("queued", "running", "done", "failed")
+SPEND_KINDS = ("embedding", "answer", "total_reset")
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN (" + ", ".join(f"'{v}'" for v in values) + ")"
+
+
+class WebSession(Base):
+    """One anonymous session of the web app and what it has used of its quotas."""
+
+    __tablename__ = "web_sessions"
+
+    workspace_id: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # A salted hash of the network address that opened the session, cleared after an hour.
+    address_hash: Mapped[str | None] = mapped_column(Text)
+    files_used: Mapped[int] = mapped_column(Integer, server_default="0")
+    pdf_pages_used: Mapped[int] = mapped_column(Integer, server_default="0")
+    tokens_used: Mapped[int] = mapped_column(Integer, server_default="0")
+    questions_used: Mapped[int] = mapped_column(Integer, server_default="0")
+    last_question_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        PrimaryKeyConstraint("workspace_id", name="pk_web_sessions"),
+        CheckConstraint(
+            f"workspace_id ~ '{SESSION_WORKSPACE_PATTERN}'", name="ck_web_sessions_workspace"
+        ),
+        CheckConstraint("expires_at > created_at", name="ck_web_sessions_expiry"),
+        CheckConstraint(
+            "files_used >= 0 AND pdf_pages_used >= 0 AND tokens_used >= 0 AND questions_used >= 0",
+            name="ck_web_sessions_counts",
+        ),
+        Index("ix_web_sessions_expires_at", "expires_at"),
+    )
+
+
+class IngestJob(Base):
+    """One upload: its status, its progress in pages and, if it failed, a plain reason."""
+
+    __tablename__ = "ingest_jobs"
+
+    id: Mapped[int] = mapped_column(Integer)
+    workspace_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("web_sessions.workspace_id", ondelete="CASCADE", name="fk_ingest_jobs_session"),
+    )
+    file_name: Mapped[str] = mapped_column(Text)  # display text only, never used as a path
+    status: Mapped[str] = mapped_column(Text, server_default="queued")
+    pages_total: Mapped[int | None] = mapped_column(Integer)
+    pages_done: Mapped[int] = mapped_column(Integer, server_default="0")
+    error: Mapped[str | None] = mapped_column(Text)  # a plain reason, never the file's text
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_ingest_jobs"),
+        CheckConstraint(_in("status", JOB_STATUSES), name="ck_ingest_jobs_status"),
+        CheckConstraint(
+            "pages_done >= 0 AND (pages_total IS NULL OR pages_done <= pages_total)",
+            name="ck_ingest_jobs_pages",
+        ),
+        Index("ix_ingest_jobs_workspace", "workspace_id"),
+    )
+
+
+class WebSpend(Base):
+    """The spend ledger. A row is a reservation (no spent_usd) until it is settled. It has no
+    foreign key, so the spend outlives the session it was made for."""
+
+    __tablename__ = "web_spend"
+
+    id: Mapped[int] = mapped_column(BigInteger)
+    workspace_id: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    reserved_usd: Mapped[float] = mapped_column(Numeric(12, 6))
+    spent_usd: Mapped[float | None] = mapped_column(Numeric(12, 6))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_web_spend"),
+        CheckConstraint(_in("kind", SPEND_KINDS), name="ck_web_spend_kind"),
+        CheckConstraint(
+            "reserved_usd >= 0 AND (spent_usd IS NULL OR spent_usd >= 0)",
+            name="ck_web_spend_amounts",
+        ),
+        CheckConstraint("(spent_usd IS NULL) = (settled_at IS NULL)", name="ck_web_spend_settled"),
+        Index("ix_web_spend_created_at", "created_at"),
     )

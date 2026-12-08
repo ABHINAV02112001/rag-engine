@@ -3492,6 +3492,14 @@ superuser.**
 - The API connects through its own connection string, `APP_DATABASE_URL`. A code path that forgets
   to set the workspace sees 0 rows, not every visitor's rows. The API cannot see or delete the
   evaluation and red-team workspaces at all.
+- **How "at all" is enforced (migration `0007`).** The per-workspace policy alone would let any
+  login read a workspace it names, so each of the three tables gets two more policies, both
+  restrictive. For a session that logged in as `rag_web`, they allow reading only `web-`
+  workspaces, and allow writing or deleting only a session's own workspace (`web-` and 32 hex
+  characters), never the sample's. They test `session_user`, which stays `rag_web` even after the
+  code switches to `rag_app` and which a login that is not a superuser cannot change. For every
+  other login they hold trivially, so the evaluation code and the ingest command are not
+  affected.
 - The evaluation code, the ingest command and the migrations keep the existing connection
   (`DATABASE_URL`). Nothing measured changes.
 - A workspace id is made by the server: `web-` followed by a random 128-bit token. It is never
@@ -3678,6 +3686,11 @@ the web app.
 - `src/ingestion/chunking.py`: cutting by whole rows with the header repeated.
 - `src/ingestion/embedder.py`: the number of retries becomes a setting; the default stays as it
   is.
+- `src/common/models.py`: the three new tables, so the models and the migrations still describe
+  the same tables.
+- `src/common/config.py` and `src/common/db.py`: the setting `APP_DATABASE_URL` and the one-time
+  command `uv run python -m src.common.db set-web-password`, which sends the password to the
+  database only as its SCRAM hash, made on this machine.
 - The existing reader and chunking tests, for CSV.
 
 **The chunking guard.** `src/ingestion/chunking.py` is a measured component, so adding the CSV
