@@ -510,18 +510,45 @@ class CappedEmbedder:
 # --- deleting a workspace, and the sweep -------------------------------------------------------
 
 
-def delete_workspace(factory: sessionmaker[Session], workspace: str) -> None:
-    """Delete a session's documents, chunks and cache rows, then its job and session rows.
-    Refuses anything but a session's own workspace: never the sample, never another kind."""
+class WorkspaceBusy(Exception):
+    """An upload is still being processed in this workspace. Plain words."""
+
+
+BUSY = "A file is still being processed. Delete again once it has finished."
+
+
+def delete_workspace(factory: sessionmaker[Session], workspace: str) -> bool:
+    """Delete a session's documents, chunks and cache rows, then its job and session rows, in
+    one transaction with the session's row locked, so nothing can be added while it runs.
+
+    Refuses anything but a session's own workspace: never the sample, never another kind.
+    Refuses while an upload is queued or running, since its job would store the file after
+    the delete. Deleting a session that is already gone does nothing. Returns True if a
+    session was deleted. The spend ledger is not touched."""
     if workspace == SAMPLE_WORKSPACE or not _SESSION_ID.fullmatch(workspace or ""):
         raise ValueError("only a session's own workspace can be deleted")
     with factory() as session, session.begin():
-        scope_to_workspace(session, workspace)
+        row = session.scalar(
+            select(WebSession).where(WebSession.workspace_id == workspace).with_for_update()
+        )
+        if row is None:
+            return False
+        busy = session.scalar(
+            select(func.count())
+            .select_from(IngestJob)
+            .where(IngestJob.workspace_id == workspace, IngestJob.status.in_(("queued", "running")))
+        )
+        if busy:
+            raise WorkspaceBusy(BUSY)
+        if _pause_while_locked is not None:
+            _pause_while_locked()
+        scope_to_workspace(session, workspace)  # as rag_app, bound to this workspace
         for model in (Chunk, Document, EmbeddingCacheEntry):
             session.execute(delete(model).where(model.workspace_id == workspace))
-    with factory() as session, session.begin():
+        session.execute(text("SET LOCAL ROLE NONE"))  # back to the login, for its own tables
         session.execute(delete(IngestJob).where(IngestJob.workspace_id == workspace))
         session.execute(delete(WebSession).where(WebSession.workspace_id == workspace))
+    return True
 
 
 @dataclass(frozen=True)
@@ -543,13 +570,16 @@ def sweep(factory: sessionmaker[Session], now: datetime) -> SweepResult:
             .values(address_hash=None)
         ).rowcount
         expired = session.scalars(
-            select(WebSession.workspace_id).where(WebSession.expires_at <= now)
+            select(WebSession.workspace_id)
+            .where(WebSession.expires_at <= now)
+            .order_by(WebSession.expires_at)  # oldest first
         ).all()
     deleted = 0
     for workspace in expired:
         try:
-            delete_workspace(factory, workspace)
-            deleted += 1
+            deleted += delete_workspace(factory, workspace)
+        except WorkspaceBusy:
+            continue  # an upload is still running: the next sweep deletes it
         except Exception as exc:  # noqa: BLE001 - one failure must not stop the others
             log.error("sweep: a workspace could not be deleted (%s)", type(exc).__name__)
     return SweepResult(settled, forgotten, deleted)

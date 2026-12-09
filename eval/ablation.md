@@ -3652,6 +3652,32 @@ cache, so uploading the same file again does not pay twice for them.
 | Nothing in an answer is ever loaded automatically, images included | The output cleaning already removes every image. Because the UI shows text only, no image or link is ever fetched. A UI test gives an answer and a passage that hold a Markdown image and an HTML `<img>`, and checks that no image or link element is produced. |
 | Each cited passage is shown with its own pages, not the page the model gave | The API maps each claim to its passage by `chunk_id` and returns that passage's own pages or section, as the question command does. The model's page is not sent to the UI. A test with a fake model that gives a wrong page checks that the wrong page never appears. |
 
+### The sample document: one source a question
+
+- **A question names its source:** the session's own files, which is the default, or the sample
+  (`"source": "own"` or `"sample"`). Never both in one question, so a sample passage can never
+  appear in an answer about the visitor's own file.
+- **No other workspace can be named.** Any other value of the source is refused in plain words,
+  without being counted. A workspace named anywhere else in the request is ignored, as before.
+- **The sample is read-only to every session.** A session can never write to it or delete it,
+  and the existing refusals stay: the web login's policies, and the delete that refuses
+  anything but a session's own workspace.
+- **A sample question counts like any other:** against the session's 30 questions and its
+  rate of one every 3 seconds, and against both spend caps. Its spend is charged in the ledger
+  to the asking session, never to the sample.
+
+### Two approximations, chosen and not forgotten
+
+- **Questions are capped at 1,000 characters.** This was not among the fixed settings; it keeps
+  a question within the per-question worst case fixed above. A longer question is refused in
+  plain words and not counted.
+- **The prompt's tokens are counted with the embedding tokenizer, plus 10% and 64 tokens.** The
+  answer model's own tokenizer is not on this machine, and fetching it is a download. For
+  English text the embedding tokenizer counts at least as many tokens as the newer one, so the
+  reservation errs high. Each answer is settled afterwards to the cost the reply reports, so the
+  approximation moves only how much of the cap a call holds while it runs, never what is
+  recorded as spent.
+
 ### Secrets
 
 No secret is ever committed. The web app's database password and the session-signing secret live
@@ -3910,3 +3936,49 @@ embedding call was made and nothing was spent.
   logged on failure, the answer model retrying, and the empty-session check off. The escaping
   break was first missed, because the test answer had nothing escaping would change; an `&`
   and a tag were added.
+
+### The sample rule and the delete endpoint: result (free)
+
+No model or embedding call was made and nothing was spent.
+
+- **The sample rule,** as fixed above, built into `POST /questions`.
+- **`DELETE /session`** deletes the session's own workspace and its rows at once, with the
+  sweep's own delete. The workspace comes from the token only. The sample, and any workspace
+  that is not a session's own, are refused by that delete. The spend ledger is kept, and the
+  token stops working.
+- **The shared delete was tightened.** It was two transactions; a failure between them could
+  have left a session row without its files, or files without their session. It is now one
+  transaction with the session's row locked: the documents, chunks and cache rows first, then
+  the job and session rows. It also refuses while an upload is queued or running, because the
+  job would store its file after the delete and leave rows that no sweep finds. The endpoint
+  says so in plain words; the sweep skips such a session and deletes it at a later round.
+  Deleting a session that is already gone does nothing.
+- **Tests:** 26 more, all free. They cover:
+  - the own files by default and the sample on request, each alone, and the sample asked
+    before any upload;
+  - a missing sample refused without counting;
+  - ten other sources refused, counting and spending nothing, and workspaces named elsewhere in
+    a request ignored;
+  - a sample question counting against the 30, the rate and the caps, and charged to the
+    asking session;
+  - the sample staying read-only to the web login;
+  - deleting one session removing only its own rows, with the evaluation, red-team, sample and
+    other session's counts and the ledger unchanged;
+  - a deleted session's token refused everywhere;
+  - deleting twice harmless;
+  - a session with an upload in progress left until the upload ends, and the sweep still
+    deleting the other expired sessions, oldest first;
+  - an upload sent while a delete runs waiting, then being refused, so no job slips in.
+- **Breaks, this step:** 15 of 15 turned a test red, each file restored: the delete's row lock
+  removed, the quota row lock removed, any source searched by its name, the source not checked,
+  the sample searched by default, the own files searched for the sample, a sample question
+  charged to the sample or counted against nobody, the delete endpoint doing nothing, an
+  upload in progress ignored, a second delete raising, the session row or the documents and
+  chunks left behind, the sweep stopping at a busy session, and the sample allowed. Two were
+  first missed. The sweep's had no test with more than one expired session; one was added. The
+  other removed only the chunks' own delete, which changes nothing, because chunks are deleted
+  with their document (`ON DELETE CASCADE`); it was replaced by one that leaves both.
+- **The 34 breaks of the sessions step, re-run** because `sessions.py` changed: 33 turned a test
+  red. The 34th, the quota row lock, could not be applied, because its line now also appears in
+  the delete; it was aimed at the quota lock alone and is caught. The sweep's break was aimed
+  again after the sweep's query was reordered, and is caught.

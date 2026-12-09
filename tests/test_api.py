@@ -17,7 +17,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 import src.api.app as app_module
@@ -33,7 +34,7 @@ from src.api.app import (
     web_state,
 )
 from src.common.config import MissingSettingError, Settings
-from src.common.db import web_database_url
+from src.common.db import scope_to_workspace, web_database_url
 from src.common.models import (
     EMBEDDING_DIMENSIONS,
     Chunk,
@@ -1096,3 +1097,266 @@ def test_no_question_answer_passage_or_file_name_reaches_the_logs(
     logged = caplog.text + out.out + out.err
     for word in words.values():
         assert word not in logged
+
+
+# --- the sample document: one source a question, never both ----------------------------------
+
+SAMPLE = sessions.SAMPLE_WORKSPACE
+
+
+def with_sample(tmp_path, owner, web_factory, folder) -> None:
+    """The sample stored by the owner, as its ingest will, and a file of the session's own."""
+    stored_as_owner(owner, tmp_path, SAMPLE)  # its file is named "web-sample.txt"
+    store(folder, "mine.txt", b"The cooperative counted 41 members.", web_factory)
+
+
+def files_in(body: dict) -> set[str]:
+    return {p["file_name"] for p in body["passages"]}
+
+
+def test_a_question_searches_the_session_s_own_files_by_default(
+    asker, tmp_path, owner, web_factory, folder
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    assert files_in(ask(asker.client).json()) == {"mine.txt"}
+    own = asker.client.post("/questions", json={"question": "Members?", "source": "own"})
+    assert files_in(own.json()) == {"mine.txt"}
+
+
+def test_a_sample_question_searches_the_sample_only(asker, tmp_path, owner, web_factory, folder):
+    with_sample(tmp_path, owner, web_factory, folder)
+    response = asker.client.post("/questions", json={"question": "Members?", "source": "sample"})
+    assert response.status_code == 200 and files_in(response.json()) == {"web-sample.txt"}
+
+
+def test_the_sample_can_be_asked_before_any_file_is_uploaded(asker, tmp_path, owner) -> None:
+    stored_as_owner(owner, tmp_path, SAMPLE)
+    assert ask(asker.client).status_code == 409  # own: nothing stored yet
+    response = asker.client.post("/questions", json={"question": "Members?", "source": "sample"})
+    assert response.status_code == 200
+
+
+def test_a_sample_that_is_not_stored_is_refused_without_counting(asker, owner) -> None:
+    response = asker.client.post("/questions", json={"question": "Members?", "source": "sample"})
+    assert (response.status_code, response.json()["detail"]) == (409, app_module.NO_SAMPLE)
+    with Session(owner) as s:
+        assert s.get(WebSession, WORKSPACE).questions_used == 0
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["both", "own,sample", "OWN", "Sample", "", SAMPLE, "eval-golden", "redteam-a", OTHER, "*"],
+)
+def test_no_other_source_can_be_named_and_a_refusal_counts_and_spends_nothing(
+    asker, tmp_path, owner, web_factory, folder, source
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    spend = len(ledger(owner))
+    response = asker.client.post("/questions", json={"question": "Members?", "source": source})
+    assert (response.status_code, response.json()["detail"]) == (400, app_module.BAD_SOURCE)
+    with Session(owner) as s:
+        assert s.get(WebSession, WORKSPACE).questions_used == 0
+    assert len(ledger(owner)) == spend and asker.state.llm.calls == 0
+
+
+def test_a_workspace_named_anywhere_else_in_a_question_is_ignored(
+    asker, tmp_path, owner, web_factory, folder
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    stored_as_owner(owner, tmp_path, "eval-golden")
+    response = asker.client.post(
+        "/questions?workspace_id=eval-golden&source=sample",
+        json={
+            "question": "Members?",
+            "workspace": "eval-golden",
+            "workspace_id": SAMPLE,
+            "sources": ["own", "sample"],
+        },
+        headers={"X-Workspace-Id": "eval-golden"},
+    )
+    assert response.status_code == 200 and files_in(response.json()) == {"mine.txt"}
+
+
+def test_a_sample_question_counts_against_the_session_s_thirty(
+    asker, tmp_path, owner, web_factory, folder
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    with Session(owner) as s, s.begin():
+        s.get(WebSession, WORKSPACE).questions_used = 29
+    sample = {"question": "Members?", "source": "sample"}
+    assert asker.client.post("/questions", json=sample).status_code == 200  # the 30th
+    for body in (sample, {"question": "Members?"}):
+        response = asker.client.post("/questions", json=body)
+        assert (response.status_code, response.json()["detail"]) == (
+            429,
+            "This session has used its 30 questions.",
+        )
+
+
+def test_a_sample_question_counts_against_the_session_s_rate(
+    asker, tmp_path, owner, web_factory, folder
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    clock = asker.clock
+    app.dependency_overrides[current_time] = lambda: clock["now"]
+    sample = {"question": "Members?", "source": "sample"}
+    assert asker.client.post("/questions", json=sample).status_code == 200
+    clock["now"] += timedelta(milliseconds=2999)
+    assert ask(asker.client).status_code == 429
+    assert asker.client.post("/questions", json=sample).status_code == 429
+    clock["now"] += timedelta(milliseconds=1)
+    assert asker.client.post("/questions", json=sample).status_code == 200
+
+
+def test_a_sample_question_is_capped_and_charged_to_the_asking_session(
+    asker, tmp_path, owner, web_factory, folder
+) -> None:
+    with_sample(tmp_path, owner, web_factory, folder)
+    sample = {"question": "Members?", "source": "sample"}
+    before = len(ledger(owner))
+    assert asker.client.post("/questions", json=sample).status_code == 200
+    rows = ledger(owner)[before:]
+    assert sorted(r.kind for r in rows) == ["answer", "embedding"]
+    assert {r.workspace_id for r in rows} == {WORKSPACE}  # never charged to the sample
+    spent(owner, "1.00")
+    calls = asker.state.llm.calls
+    response = asker.client.post("/questions", json=sample)
+    assert (response.status_code, response.json()["detail"]) == (429, sessions.DAILY_CAP_REACHED)
+    assert asker.state.llm.calls == calls
+
+
+def test_the_sample_stays_read_only_to_the_web_login(tmp_path, owner, web_factory) -> None:
+    stored_as_owner(owner, tmp_path, SAMPLE)
+    before = count(owner, Chunk, workspace_id=SAMPLE)
+    with pytest.raises(ValueError):
+        sessions.delete_workspace(web_factory, SAMPLE)
+    with web_factory() as s, s.begin():
+        scope_to_workspace(s, SAMPLE)
+        assert s.execute(delete(Chunk).where(Chunk.workspace_id == SAMPLE)).rowcount == 0
+    with pytest.raises(DBAPIError), web_factory() as s, s.begin():
+        scope_to_workspace(s, SAMPLE)
+        s.execute(update(Chunk).where(Chunk.workspace_id == SAMPLE).values(text="changed"))
+    assert count(owner, Chunk, workspace_id=SAMPLE) == before
+
+
+# --- deleting a session ------------------------------------------------------------------------
+
+
+def start(visitor: TestClient) -> tuple[str, dict[str, str]]:
+    token = visitor.post("/sessions").json()["token"]
+    return token.split(".")[0], {"X-Session-Token": token}
+
+
+def upload_as(visitor: TestClient, headers: dict[str, str], name: str) -> None:
+    files = {"file": (name, io.BytesIO(PDF), "application/pdf")}
+    assert visitor.post("/uploads", files=files, headers=headers).status_code == 202
+
+
+ROWS = (Document, Chunk, EmbeddingCacheEntry, IngestJob, WebSession)
+MODELS = {m.__name__: m for m in ROWS}
+
+
+def test_deleting_a_session_removes_only_its_own_rows_and_keeps_the_ledger(
+    visitor, tmp_path, owner
+) -> None:
+    for kept in ("eval-golden", "redteam-a", SAMPLE):
+        stored_as_owner(owner, tmp_path, kept)
+    mine, my_headers = start(visitor)
+    theirs, their_headers = start(visitor)
+    upload_as(visitor, my_headers, "mine.pdf")
+    upload_as(visitor, their_headers, "theirs.pdf")
+    others = {
+        (m.__name__, w): count(owner, m, workspace_id=w)
+        for m in ROWS
+        for w in ("eval-golden", "redteam-a", SAMPLE, theirs)
+    }
+    assert all(count(owner, m, workspace_id=mine) for m in ROWS)
+    spend = len(ledger(owner))
+    response = visitor.delete(
+        f"/session?workspace_id={theirs}",  # another workspace named: ignored
+        headers={**my_headers, "X-Workspace-Id": theirs},
+    )
+    assert (response.status_code, response.json()) == (200, {"deleted": True})
+    assert all(count(owner, m, workspace_id=mine) == 0 for m in ROWS)
+    assert {(m, w): count(owner, MODELS[m], workspace_id=w) for m, w in others} == others
+    assert len(ledger(owner)) == spend and spend > 0  # the spend outlives the session
+
+
+def test_a_deleted_session_s_token_no_longer_works(visitor, owner) -> None:
+    _, headers = start(visitor)
+    upload_as(visitor, headers, "mine.pdf")
+    assert visitor.delete("/session", headers=headers).status_code == 200
+    for response in (
+        visitor.get("/jobs/1", headers=headers),
+        visitor.post("/questions", json={"question": "Members?"}, headers=headers),
+        visitor.post("/uploads", files={"file": ("a.pdf", io.BytesIO(PDF), "x")}, headers=headers),
+        visitor.delete("/session", headers=headers),  # deleting twice: refused, harmless
+    ):
+        assert (response.status_code, response.json()["detail"]) == (401, sessions.SESSION_ENDED)
+
+
+def test_deleting_twice_is_harmless(tmp_path, owner, web_factory) -> None:
+    stored_as_owner(owner, tmp_path, "eval-golden")
+    workspace = sessions.create_session(web_factory, SECRET, "a", T0).workspace
+    assert sessions.delete_workspace(web_factory, workspace) is True
+    assert sessions.delete_workspace(web_factory, workspace) is False
+    assert count(owner, Chunk, workspace_id="eval-golden") > 0
+
+
+def test_a_session_with_an_upload_in_progress_is_not_deleted_until_it_ends(
+    owner, web_factory
+) -> None:
+    sessions.start_upload(web_factory, WORKSPACE, "a.pdf")  # queued
+    with pytest.raises(sessions.WorkspaceBusy):
+        sessions.delete_workspace(web_factory, WORKSPACE)
+    assert count(owner, WebSession, workspace_id=WORKSPACE) == 1
+    later = sessions.utc_now() + timedelta(days=2)
+    assert sessions.sweep(web_factory, later).sessions_deleted == 0  # skipped, not failed
+    finish_jobs(owner)
+    assert sessions.sweep(web_factory, later).sessions_deleted == 1
+
+
+def test_the_delete_endpoint_reports_an_upload_in_progress_in_plain_words(client, owner) -> None:
+    with Session(owner) as s, s.begin():
+        s.add(IngestJob(workspace_id=WORKSPACE, file_name="a.pdf", status="running"))
+    response = client.delete("/session")
+    assert (response.status_code, response.json()["detail"]) == (409, sessions.BUSY)
+    assert count(owner, WebSession, workspace_id=WORKSPACE) == 1
+
+
+def test_an_upload_arriving_during_a_delete_waits_and_is_then_refused(
+    owner, web_factory, monkeypatch
+) -> None:
+    """The delete holds the session's row: an upload sent while it runs cannot slip a job in
+    that the delete would miss (and whose file would then be stored with no session)."""
+    monkeypatch.setattr(sessions, "_pause_while_locked", lambda: time.sleep(0.5))
+    outcomes: dict[str, str] = {}
+
+    def deleting() -> None:
+        sessions.delete_workspace(web_factory, WORKSPACE)
+        outcomes["delete"] = "done"
+
+    def uploading() -> None:
+        time.sleep(0.2)  # arrives while the delete holds the row
+        try:
+            sessions.start_upload(web_factory, WORKSPACE, "late.pdf")
+            outcomes["upload"] = "passed"
+        except sessions.SessionInvalid:
+            outcomes["upload"] = "refused"
+
+    threads = [threading.Thread(target=f) for f in (deleting, uploading)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert outcomes == {"delete": "done", "upload": "refused"}
+    assert count(owner, IngestJob) == 0 and count(owner, WebSession) == 0
+
+
+def test_the_sweep_skips_a_busy_session_and_still_deletes_the_others(owner, web_factory) -> None:
+    busy = sessions.create_session(web_factory, SECRET, "a", T0 - timedelta(hours=30)).workspace
+    idle = sessions.create_session(web_factory, SECRET, "b", T0 - timedelta(hours=25)).workspace
+    sessions.start_upload(web_factory, busy, "a.pdf")  # the oldest, so swept first
+    assert sessions.sweep(web_factory, T0).sessions_deleted == 1
+    assert count(owner, WebSession, workspace_id=busy) == 1
+    assert count(owner, WebSession, workspace_id=idle) == 0

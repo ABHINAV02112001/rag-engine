@@ -9,10 +9,12 @@ Endpoints so far:
   background. Answers at once with the job's id.
 - ``GET /jobs/{job_id}``: the job's status and progress in pages, and the plain reason if it
   failed. A session sees only its own jobs.
-- ``POST /questions``: answer a question about the session's own files with the measured
-  pipeline (``PIPELINE_SETTINGS`` from src/ask.py, imported, not copied). The answer, each claim,
-  each passage and each file name come back as plain strings: no HTML or Markdown is built. A
-  claim names its passage by number, and a passage is located by its own pages or section; the
+- ``DELETE /session``: delete the session's own files and rows at once (the sweep's delete).
+- ``POST /questions``: answer a question with the measured pipeline (``PIPELINE_SETTINGS``
+  from src/ask.py, imported, not copied), from the session's own files or, if the question
+  asks for it, from the sample document; never both. The answer, each claim, each passage and
+  each file name come back as plain strings: no HTML or Markdown is built. A claim names its
+  passage by number, and a passage is located by its own pages or section; the
   page the model wrote is never sent.
 
 Every database statement runs under the web app's own login (APP_DATABASE_URL, role rag_web),
@@ -243,22 +245,39 @@ def job_status(
 # --- questions ------------------------------------------------------------------------------
 
 
+# Where a question is answered from: the session's own files (the default), or the sample
+# document. Never both, so a sample passage can never appear in an answer about the visitor's
+# own file. No other workspace can be named; any other field in the request is ignored.
+SOURCES = {"own", "sample"}
+BAD_SOURCE = 'The source must be "own" (your files) or "sample" (the sample document).'
+NO_SAMPLE = "The sample document is not available right now."
+
+
 class Question(BaseModel):
     question: str
+    source: str = "own"
 
 
 def build_pipeline(
-    state: WebState, workspace: str, encoder=None, session_factory=None
+    state: WebState,
+    workspace: str,
+    encoder=None,
+    session_factory=None,
+    *,
+    charged_to: str | None = None,
 ) -> GraphPipeline:
-    """The measured pipeline for one session's workspace, with both caps around its model and
-    embedding calls. ``session_factory`` is the web app's login unless a check passes another."""
+    """The measured pipeline, searching ``workspace``, with both caps around its model and
+    embedding calls, charged in the ledger to ``charged_to`` (the asking session; by default
+    the workspace itself). ``session_factory`` is the web app's login unless a check passes
+    another."""
     factory = session_factory or state.session_factory
     encoder = encoder or token_counter()
+    payer = charged_to or workspace
     return GraphPipeline(
         session_factory=factory,
         workspace_id=workspace,
-        embedder=sessions.CappedEmbedder(state.embedder, state.session_factory, workspace, encoder),
-        llm=sessions.CappedLLM(state.llm, state.session_factory, workspace, encoder),
+        embedder=sessions.CappedEmbedder(state.embedder, state.session_factory, payer, encoder),
+        llm=sessions.CappedLLM(state.llm, state.session_factory, payer, encoder),
         settings=PIPELINE_SETTINGS,
     )
 
@@ -325,14 +344,34 @@ def ask(body: Question, workspace: Workspace, state: State, now: Now) -> dict[st
             status_code=400,
             detail=f"The question is too long. The limit is {MAX_QUESTION_CHARACTERS} characters.",
         )
-    if not has_stored_chunks(state, workspace):
-        raise HTTPException(status_code=409, detail=NOTHING_STORED)
+    if body.source not in SOURCES:
+        raise HTTPException(status_code=400, detail=BAD_SOURCE)
+    searched = sessions.SAMPLE_WORKSPACE if body.source == "sample" else workspace
+    if not has_stored_chunks(state, searched):
+        detail = NO_SAMPLE if body.source == "sample" else NOTHING_STORED
+        raise HTTPException(status_code=409, detail=detail)
+    # Counted against the asking session, whatever the source: its 30, its rate, both caps.
     sessions.start_question(state.session_factory, workspace, now)  # 30, one every 3 seconds
     try:
-        reply = build_pipeline(state, workspace).respond(question)
+        reply = build_pipeline(state, searched, charged_to=workspace).respond(question)
     except LimitReached:
         raise
     except (EmbeddingError, LLMError) as exc:
         log.error("question failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=502, detail=ASK_FAILED) from None
     return answer_payload(reply.answer, reply)
+
+
+# --- deleting the session ------------------------------------------------------------------
+
+
+@app.delete("/session")
+def delete_session(workspace: Workspace, state: State) -> dict[str, object]:
+    """Delete the session's own workspace and its rows at once, with the sweep's own delete.
+    The workspace comes from the token only, so no other workspace can be named; the spend
+    ledger is kept. The token stops working."""
+    try:
+        sessions.delete_workspace(state.session_factory, workspace)
+    except sessions.WorkspaceBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"deleted": True}
