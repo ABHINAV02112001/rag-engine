@@ -8,6 +8,7 @@ the row-level security of migrations 0006 and 0007 binds every statement the job
 
 import io
 import logging
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -413,3 +414,121 @@ def test_no_file_name_or_file_text_reaches_the_logs(
     with Session(owner) as s:
         errors = s.scalars(select(IngestJob.error).where(IngestJob.error.is_not(None))).all()
     assert errors and not any(FILE_WORD in e or NAME_WORD in e for e in errors)
+
+
+# --- the sample document -----------------------------------------------------------------------
+
+
+SAMPLE = "web-sample"
+
+
+@pytest.fixture
+def sample_pdf(tmp_path: Path) -> Path:
+    path = tmp_path / "sample.pdf"
+    path.write_bytes(make_pdf([page_text(n) for n in range(1, 6)]))
+    return path
+
+
+def sample_rows(owner: Engine) -> tuple[int, int, int]:
+    """Documents and chunks in the sample's workspace, and spend-ledger rows charged to it."""
+    with Session(owner) as s:
+        return (
+            s.scalar(
+                select(func.count()).select_from(Document).where(Document.workspace_id == SAMPLE)
+            ),
+            s.scalar(select(func.count()).select_from(Chunk).where(Chunk.workspace_id == SAMPLE)),
+            s.scalar(text("SELECT count(*) FROM web_spend WHERE workspace_id = 'web-sample'")),
+        )
+
+
+def ingest(owner: Engine, path: Path, embedder=None, **kwargs):
+    return jobs.ingest_sample(
+        sessionmaker(owner),
+        path,
+        embedder=embedder or FakeEmbedder(),
+        encoder=WordEncoder(),
+        **kwargs,
+    )
+
+
+def test_the_sample_s_dry_run_counts_and_spends_stores_and_records_nothing(
+    owner, sample_pdf
+) -> None:
+    embedder = FakeEmbedder()
+    result = ingest(owner, sample_pdf, embedder, dry_run=True)
+    assert (result.pages, result.stored) == (5, False)
+    assert result.chunks > 0 and result.tokens > 0
+    assert result.worst_case_usd == float(jobs.web_sessions.embedding_worst_case(result.tokens))
+    assert embedder.requests == 0
+    assert sample_rows(owner) == (0, 0, 0)
+
+
+def test_the_sample_is_stored_as_counted_and_its_spend_is_in_the_ledger_and_the_caps(
+    owner, web_factory, sample_pdf
+) -> None:
+    counted = ingest(owner, sample_pdf, dry_run=True)
+    before = jobs.web_sessions.spend_report(web_factory, jobs.web_sessions.utc_now())
+    result = ingest(owner, sample_pdf, dry_run=False)
+    documents, chunks, ledger_rows = sample_rows(owner)
+    assert (documents, chunks, result.chunks) == (1, counted.chunks, counted.chunks)
+    assert result.stored and ledger_rows == result.ledger_rows > 0
+    with Session(owner) as s:
+        assert not s.scalar(text("SELECT count(*) FROM web_spend WHERE spent_usd IS NULL"))
+    after = jobs.web_sessions.spend_report(web_factory, jobs.web_sessions.utc_now())
+    seen = Decimal(str(result.spent_usd))
+    assert (after.today - before.today, after.total - before.total) == (seen, seen)
+    assert 0 < result.spent_usd <= result.worst_case_usd
+
+
+def test_the_sample_is_never_paid_for_twice(owner, sample_pdf) -> None:
+    ingest(owner, sample_pdf, dry_run=False)
+    embedder = FakeEmbedder()
+    with pytest.raises(UploadRefused, match="already stored"):
+        ingest(owner, sample_pdf, embedder, dry_run=False)
+    assert embedder.requests == 0
+    assert sample_rows(owner)[0] == 1
+
+
+def test_a_sample_over_its_cap_is_refused_before_any_request(owner, sample_pdf) -> None:
+    embedder = FakeEmbedder()
+    with pytest.raises(UploadRefused, match="over the cap"):
+        ingest(owner, sample_pdf, embedder, dry_run=False, max_cost_usd=0.000001)
+    assert embedder.requests == 0
+    assert sample_rows(owner) == (0, 0, 0)
+
+
+def test_a_full_global_cap_refuses_the_sample_before_any_request(owner, sample_pdf) -> None:
+    with Session(owner) as s, s.begin():
+        s.execute(
+            text(
+                "INSERT INTO web_spend (workspace_id, kind, reserved_usd, spent_usd, created_at, "
+                "settled_at) VALUES (NULL, 'answer', 1.00, 1.00, now(), now())"
+            )
+        )
+    embedder = FakeEmbedder()
+    with pytest.raises(jobs.LimitReached):
+        ingest(owner, sample_pdf, embedder, dry_run=False)
+    assert embedder.requests == 0
+    assert sample_rows(owner) == (0, 0, 0)
+
+
+def test_the_web_login_can_read_the_sample_but_the_command_cannot_be_run_by_it(
+    owner, web_factory, sample_pdf
+) -> None:
+    ingest(owner, sample_pdf, dry_run=False)
+    with web_factory() as session:
+        jobs.scope_to_workspace(session, SAMPLE)
+        assert session.scalar(select(func.count()).select_from(Chunk)) > 0
+    with pytest.raises(Exception):  # noqa: B017 - the database's own refusal, of any kind
+        jobs.ingest_sample(
+            web_factory, sample_pdf, dry_run=False, embedder=FakeEmbedder(), encoder=WordEncoder()
+        )
+
+
+def test_the_sample_command_refuses_a_real_run_without_yes(capsys, monkeypatch) -> None:
+    def no_database(*args, **kwargs):
+        raise AssertionError("the command connected to a database")
+
+    monkeypatch.setattr("src.common.db.make_engine", no_database)
+    assert jobs.main(["ingest-sample"]) == 2
+    assert "--dry-run first" in capsys.readouterr().out

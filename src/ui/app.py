@@ -5,7 +5,8 @@ RAG_API_URL, by default http://127.0.0.1:8000.
 The UI holds no rules of its own: every limit is the API's, and every refusal is the API's own
 plain sentence. The session's token lives only in this browser tab's session state and travels
 in the ``X-Session-Token`` header. A session is started at the first action, not when the page
-opens, so a visitor who only looks starts none.
+opens, so a visitor who only looks starts none. The visitor's address goes with that first
+request, for the API's limit on new sessions from one address.
 
 **Everything from the API and from an uploaded file is shown as plain text only,** with
 ``st.text``, which renders neither Markdown nor HTML: answers, claims, passage text, file names,
@@ -21,6 +22,7 @@ import httpx
 import streamlit as st
 
 API_URL = os.environ.get("RAG_API_URL", "http://127.0.0.1:8000")
+VISITOR_HEADER = "X-Visitor-Address"  # the API believes it only from this machine
 REQUEST_TIMEOUT = 180  # seconds: above the answer model's own 120-second limit
 POLL_EVERY = 1  # seconds between progress checks of an upload
 ACCEPTED_TYPES = ["pdf", "docx", "txt", "md", "markdown", "html", "htm"]
@@ -57,8 +59,12 @@ class HttpApi:
     def __init__(self, base_url: str = API_URL, client: httpx.Client | None = None) -> None:
         self._http = client or httpx.Client(base_url=base_url, timeout=REQUEST_TIMEOUT)
 
-    def _call(self, method: str, path: str, token: str | None = None, **kwargs) -> dict:
-        headers = {"X-Session-Token": token} if token else {}
+    def _call(
+        self, method: str, path: str, token: str | None = None, headers=None, **kwargs
+    ) -> dict:
+        headers = dict(headers or {})
+        if token:
+            headers["X-Session-Token"] = token
         try:
             response = self._http.request(method, path, headers=headers, **kwargs)
         except httpx.HTTPError:
@@ -76,8 +82,10 @@ class HttpApi:
             )
         return body
 
-    def start_session(self) -> str:
-        return str(self._call("POST", "/sessions")["token"])
+    def start_session(self, address: str | None = None) -> str:
+        """``address`` is the visitor's, for the API's limit on new sessions from one address."""
+        headers = {VISITOR_HEADER: address} if address else {}
+        return str(self._call("POST", "/sessions", headers=headers)["token"])
 
     def upload(self, token: str, name: str, content: bytes) -> int:
         body = self._call("POST", "/uploads", token, files={"file": (name, content)})
@@ -118,9 +126,15 @@ def say(message: str) -> None:
     st.session_state.messages.append(message)
 
 
+def visitor_address() -> str | None:
+    """The visitor's address as Streamlit has it: the connection's own, or, from a proxy on this
+    machine, the one the proxy forwards. None for a visitor on this machine itself."""
+    return st.context.ip_address
+
+
 def ensure_session(ss) -> str:
     if ss.token is None:
-        ss.token = ss.api.start_session()
+        ss.token = ss.api.start_session(visitor_address())
     return ss.token
 
 

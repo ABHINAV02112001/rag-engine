@@ -3700,6 +3700,30 @@ where no sweep would find it. So:
   the rest by the sweep's first round after the job has ended, so no row is left without its
   session. Its spend stays in the ledger.
 
+### The visitor's address, for the limit on new sessions
+
+The UI calls the API from the server, so every request reaches the API from the UI's own
+address, the same for every visitor. Counted that way, the limit of 5 new sessions an hour from
+one address would count all visitors together.
+
+- **The UI passes the visitor's address** in the `X-Visitor-Address` header of the request that
+  starts a session. It takes it from Streamlit (`st.context.ip_address`). Streamlit runs on
+  uvicorn, which takes the address from the connection itself and believes a proxy's
+  forwarded-address header only when that connection comes from this machine (its default,
+  `FORWARDED_ALLOW_IPS=127.0.0.1,::1`). So the address is the visitor's own when the visitor
+  connects directly, or through a proxy on this machine. Streamlit gives no address for a
+  visitor on this machine itself; the UI then sends none.
+- **The API believes the header only from a loopback connection,** where the UI runs. From any
+  other connection it is ignored and the connection's own address is counted, so nobody
+  reaching the API directly can choose the address. A value that is not an IP address is
+  ignored too. The address is still kept only as a keyed hash, for an hour.
+- **Behind a proxy on another machine** (a load balancer or a hosting platform's front end),
+  Streamlit sees the proxy's address, not the visitor's. Such a deployment needs a
+  trusted-proxy setting instead: the proxy's own address made trusted (`FORWARDED_ALLOW_IPS`
+  for the UI's server), so that the forwarded header is believed from it and from nobody else.
+  That is deployment's work, not done here. Widening that setting to every address would let
+  any visitor choose the address counted.
+
 ### Secrets
 
 No secret is ever committed. The web app's database password and the session-signing secret live
@@ -3763,6 +3787,9 @@ does not change. The check, free (no embedding, no model):
 - The embedder used by the ingest command is checked to keep its retries, by a test.
 - `pyproject.toml` and `uv.lock`: `fastapi`, `uvicorn`, `python-multipart` and `streamlit`. No
   package already in use may change version; if one would, the work stops for a decision.
+  `httpx` is declared too, at the version already locked (0.29.0): it was already present
+  through another package (`langchain-core`), and is now declared because the UI uses it
+  directly to call the API. No package changed version.
 - `.env.example`, `README.md` and these notes.
 
 **Not touched:** the measured pipeline (`src/agent/graph.py`, `PIPELINE_SETTINGS`, retrieval),
@@ -3782,6 +3809,20 @@ Only two, each with a dry run first and its own cap:
 The 933 tokens a page is the evaluation filings' average (11,346,400 tokens over 12,155 pages).
 Every other check is free. Tests use the fake model and the fake embedder, with the OpenAI address
 pointed at a closed local port so that nothing can leave the machine by mistake.
+
+### The end-to-end run: checks by eye in a browser
+
+Done by the owner, in a browser, during the end-to-end run. For each of an answer, a passage
+and a file name (the file uploaded under a name that holds them), each holding a bare URL
+(`https://example.com/x`), a Markdown link (`[text](https://example.com/y)`) and an HTML image
+(`<img src="https://example.com/z.png">`):
+
+- all three appear as plain text, character for character;
+- nothing on the page is clickable: no link is made from any of them;
+- no image is drawn, and the browser's network panel shows no request to `example.com`.
+
+A file name cannot hold `/`, which the upload removes, so the file name's URL and link are
+checked as far as that allows; the HTML image needs none.
 
 ### Stop points
 
@@ -4060,11 +4101,9 @@ No model or embedding call was made, no server was started, and nothing was spen
     throwaway database): a session, an upload and its job, a question, the 3-second refusal,
     the delete and the token refused after it;
   - the usage statistics setting.
-- **Not done, and needed before visitors use it:** the UI calls the API from the server, so
-  every visitor reaches the API from the same local address, and the limit of 5 new sessions an
-  hour from one address would then count all visitors together. The plan has the UI pass the
-  visitor's address to the API; that needs the API to accept it, from the local UI only, which
-  is a change to the API and is left for a decision. Until then the limit is shared.
+- **The visitor's address** for the limit on new sessions was at first not passed, so every
+  visitor would have shared one count. It is now (above, "The visitor's address, for the limit
+  on new sessions").
 - **What the runner cannot see:** it checks the page's elements, not what a browser draws. That
   `st.text` shows a URL without making it a link is checked by eye in the end-to-end run.
 - **Breaks:** 28 of 28 turned a test red with the code guard left out, each file restored: the
@@ -4080,3 +4119,59 @@ No model or embedding call was made, no server was started, and nothing was spen
   first check and the page was checked only at the end; it now runs for two checks and the page
   is checked after every step. The pending delete's message: only the fake API was used; the
   test against the real API now deletes a session during an upload too.
+
+### The visitor's address and the httpx declaration: result (free)
+
+- **Built as fixed above.** The UI sends the visitor's address with the request that starts a
+  session; the API believes it only from a loopback connection (IPv4 or IPv6) and only if it is
+  an IP address.
+- **Tests: 9, all free.** From the local UI, from `127.0.0.1` and from `::1`: five sessions for
+  one reported address and the sixth refused, another reported address counted on its own, and
+  the reported address hashed, not the UI's. From any other connection, six sessions each
+  reporting a different address: the sixth refused, and only the connection's own address
+  hashed. Four values that are not one IP address ignored. In the UI: the address sent with the
+  first request, and the HTTP client sending the header only when there is an address.
+- **Breaks: 7 of 7 turned a test red,** each file restored: the header believed from any
+  connection, never believed, or taken unchecked; only IPv4 loopback believed; the UI sending no
+  address; the HTTP client dropping the header or sending an empty one.
+- **`httpx` declared** in `pyproject.toml` at `>=0.29.0`, the locked version. The lock file
+  gained only the declaration (two lines); no package changed version.
+
+### The sample document: result (paid, $0.000495)
+
+- **How it is stored.** `uv run python -m src.api.jobs ingest-sample`, run by hand as the
+  database owner (the web app's own login cannot write the sample, by design). It takes the
+  upload job's own steps: the real-type and page checks, `prepare_document` with the ingestion
+  scan, and embedding through `capped_embed`, so the request was reserved against both global
+  caps first and recorded in the spend ledger under `web-sample`. The embedder makes no
+  retries. A dry run reads and counts only; a real run needs `--yes`, is refused before any
+  request if the worst case is over its cap ($0.01 by default), and is refused if the sample is
+  already stored, so it is never paid for twice.
+- **Dry run (free):** 48 pages, 31 chunks, 24,721 tokens, worst case $0.000495, cap $0.01. The
+  plan's estimate, 44,800 tokens and $0.0009, used the filings' 933 tokens a page; this
+  document's pages hold less text.
+- **Real run:** 1 document and 31 chunks stored, as the dry run counted, all from
+  `text-embedding-3-small`; 31 embedding-cache rows. **Spent $0.000495 against the $0.01 cap**,
+  in one ledger row, reserved at $0.000495 and settled to the same. Both global caps saw it:
+  today's total and the total since the last reset each went from $0.000000 to $0.000495.
+- **The same chunks as the evaluation's copy:** all 31 match `eval-golden-scanned`'s chunks of
+  the same PDF in text and pages, and their vectors lie within 0.001 cosine distance.
+- **Nothing else changed:** the rows of every other workspace hash the same before and after
+  (documents 1,233, chunks 67,111, embedding cache 44,292).
+- **Three free retrieval checks,** through the API's own pipeline (`PIPELINE_SETTINGS`, top 10)
+  and the web app's own login, with the golden set's stored question vectors (nothing
+  embedded, no model called, nothing written to the ledger), the first, middle and last of the
+  13 golden questions on this document that have pages: `nist-01` (gold page 3) found at rank
+  5; `nist-07` (page 35) at rank 1; `nist-13` (page 26) at rank 2. All ten hits each time came
+  from the sample's one file.
+- **Tests: 7, all free,** in `tests/test_api_jobs.py`, with a fake embedder: the dry run
+  storing, embedding and recording nothing; the real run storing what the dry run counted, its
+  spend settled in the ledger and seen by both caps; a second run refused before any request;
+  the per-run cap and a full global cap each refusing before any request; the web login able
+  to read the sample but not to store it; a real run refused without `--yes`, before any
+  database connection.
+- **Breaks: 6 of 6 turned a test red:** the per-run cap not checked, the already-stored check
+  removed, the embedding neither capped nor recorded, a dry run going on to embed, the spend
+  reported from the worst case, a real run allowed without `--yes`. The last first reached the
+  real database through the test (it spent nothing: the sample was already stored, and the
+  model's address was a closed port); the test now refuses any database connection.

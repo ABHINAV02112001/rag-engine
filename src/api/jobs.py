@@ -25,6 +25,9 @@ The order, fixed in eval/ablation.md ("The web app: decisions and fixed settings
    fails partway leaves nothing stored. Vectors bought before the failure stay in the cache.
 8. **The temporary file is deleted** whether the job succeeded or failed.
 
+The sample document is stored by the same steps, run once by hand as the database owner:
+``uv run python -m src.api.jobs ingest-sample --dry-run``, then with ``--yes`` (cap $0.01).
+
 Every database statement here runs under the session factory it is given; the web app gives it
 the web app's own login (role rag_web). Nothing here prints or logs a file name or file text: a
 failure is logged as its error type only.
@@ -36,6 +39,7 @@ import uuid
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import BinaryIO
 
@@ -46,7 +50,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from src.api import sessions as web_sessions
 from src.api.sessions import LimitReached
 from src.common.db import scope_to_workspace
-from src.common.models import Document, IngestJob
+from src.common.models import Document, IngestJob, WebSpend
 from src.ingestion.cache import EmbeddingCache, embed_with_cache
 from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.chunking import Chunk as TextChunk
@@ -357,3 +361,149 @@ def _finish_quietly(session_factory: sessionmaker[Session], job_id: int, reason:
         _finish(session_factory, job_id, "failed", reason)
     except Exception as exc:  # noqa: BLE001 - the job row cannot be written; say so by type only
         log.error("upload job %s: status not saved (%s)", job_id, type(exc).__name__)
+
+
+# --- the sample document ---------------------------------------------------------------------
+
+SAMPLE_FILE = Path(__file__).resolve().parents[2] / "data" / "nist-ai-rmf-1-0" / "NIST.AI.100-1.pdf"
+SAMPLE_CAP_USD = 0.01
+
+
+@dataclass(frozen=True)
+class SampleResult:
+    pages: int
+    chunks: int
+    tokens: int
+    worst_case_usd: float  # the tokens at the embedding price, rounded up
+    stored: bool
+    ledger_rows: int = 0  # the spend ledger's rows this run wrote
+    spent_usd: float = 0.0  # what they settled at
+
+
+def ingest_sample(
+    factory: sessionmaker[Session],
+    path: Path = SAMPLE_FILE,
+    *,
+    dry_run: bool,
+    max_cost_usd: float = SAMPLE_CAP_USD,
+    embedder: Embedder | None = None,
+    encoder: Encoder | None = None,
+    model: str = EMBEDDING_MODEL,
+) -> SampleResult:
+    """Read, cut, embed and store the sample document in its own workspace, once.
+
+    The same steps as an upload: the real type and page checks, ``prepare_document`` (with the
+    ingestion scan), and embedding through ``capped_embed``, so every request is reserved
+    against both global caps first and recorded in the spend ledger under the sample's
+    workspace. Run by the database owner: the web app's own login cannot write the sample.
+
+    A dry run reads and counts only: nothing is embedded, stored or recorded. A real run is
+    refused before any request if the worst case is over ``max_cost_usd``, or if the sample is
+    already stored (so it is never paid for twice)."""
+    workspace = web_sessions.SAMPLE_WORKSPACE
+    upload = SavedUpload(path=path, name=path.name, declared_format="pdf")
+    check_real_type(upload)
+    pages = count_pdf_pages(path)
+    if pages > MAX_PDF_PAGES:
+        raise UploadRefused(f"The PDF has {pages} pages. The limit is {MAX_PDF_PAGES} pages.")
+    prepared = prepare_document(
+        CorpusDocument(workspace=workspace, document=path.name, path=path),
+        encoder or TiktokenEncoder(),
+    )
+    if prepared.error:
+        raise UploadRefused(plain_reason(prepared.error))
+    tokens = prepared.estimated_tokens
+    worst = web_sessions.embedding_worst_case(tokens)
+    counted = SampleResult(prepared.page_count, len(prepared.chunks), tokens, float(worst), False)
+    if dry_run:
+        return counted
+    if worst > Decimal(str(max_cost_usd)):
+        raise UploadRefused(f"The worst case, ${worst}, is over the cap of ${max_cost_usd}.")
+    with factory() as session, session.begin():
+        before = session.scalar(select(func.coalesce(func.max(WebSpend.id), 0)))
+        scope_to_workspace(session, workspace)  # as rag_app, bound to the sample
+        if session.scalar(
+            select(func.count()).select_from(Document).where(Document.workspace_id == workspace)
+        ):
+            raise UploadRefused("The sample document is already stored.")
+    if embedder is None:
+        raise ValueError("a real run needs an embedder")
+    embedded = embed_with_cache(
+        embedder,
+        EmbeddingCache(factory),
+        workspace,
+        model,
+        [c.text for c in prepared.chunks],
+        [c.token_count for c in prepared.chunks],
+        embed=capped_embed(factory, workspace),
+    )
+    store_document(factory, prepared, embedded.vectors, model)  # type: ignore[arg-type]
+    with factory() as session:
+        rows = session.scalars(
+            select(WebSpend).where(WebSpend.id > before, WebSpend.workspace_id == workspace)
+        ).all()
+    spent = sum((r.spent_usd or r.reserved_usd for r in rows), Decimal(0))
+    return SampleResult(
+        counted.pages, counted.chunks, tokens, float(worst), True, len(rows), float(spent)
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``uv run python -m src.api.jobs ingest-sample --dry-run``, then ``--yes``: run by hand,
+    as the database owner. Prints counts and dollars only."""
+    import argparse
+
+    from src.common.config import MissingSettingError, get_settings
+    from src.common.db import make_engine, make_session_factory
+    from src.ingestion.embedder import OpenAIEmbedder
+
+    parser = argparse.ArgumentParser(description="Store the sample document in web-sample.")
+    parser.add_argument("command", choices=["ingest-sample"])
+    parser.add_argument("--dry-run", action="store_true", help="count only: spend nothing")
+    parser.add_argument("--yes", action="store_true", help="confirm that this run may spend")
+    parser.add_argument("--max-cost-usd", type=float, default=SAMPLE_CAP_USD)
+    args = parser.parse_args(argv)
+    if not args.dry_run and not args.yes:
+        print("This would spend money. Run with --dry-run first, then add --yes to go ahead.")
+        return 2
+    if not SAMPLE_FILE.exists():
+        print("The sample file is not in data/ (see eval/sources.md).")
+        return 2
+    try:
+        factory = make_session_factory(make_engine())
+        embedder = None
+        if not args.dry_run:
+            key = get_settings().openai_api_key
+            if key is None:
+                raise MissingSettingError("OPENAI_API_KEY is not set.")
+            embedder = OpenAIEmbedder(key, max_retries=0)  # never sent twice unseen
+        before = web_sessions.spend_report(factory, web_sessions.utc_now())
+        result = ingest_sample(
+            factory, dry_run=args.dry_run, max_cost_usd=args.max_cost_usd, embedder=embedder
+        )
+        after = web_sessions.spend_report(factory, web_sessions.utc_now())
+    except (MissingSettingError, UploadRefused, LimitReached) as exc:
+        print(exc)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - the type only, never the message
+        print(f"The sample could not be stored: {type(exc).__name__}")
+        return 1
+    print(
+        f"pages {result.pages}, chunks {result.chunks}, tokens {result.tokens:,}, "
+        f"worst case ${result.worst_case_usd:.6f}, cap ${args.max_cost_usd:.2f}"
+    )
+    print(f"global caps before: today ${before.today:.6f}, total ${before.total:.6f}")
+    if args.dry_run:
+        print("Dry run: nothing embedded, stored or recorded.")
+        return 0
+    print(
+        f"stored {result.stored}, ledger rows {result.ledger_rows}, spent ${result.spent_usd:.6f}"
+    )
+    print(f"global caps after: today ${after.today:.6f}, total ${after.total:.6f}")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main(sys.argv[1:]))

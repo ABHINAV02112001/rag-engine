@@ -434,6 +434,52 @@ def test_the_sixth_session_in_an_hour_from_one_address_is_refused_by_the_api(vis
     assert codes == [201] * 5 + [429]
 
 
+def from_address(peer: str) -> TestClient:
+    """A client whose connection comes from ``peer``, on the visitor fixture's app state."""
+    return TestClient(app, raise_server_exceptions=False, client=(peer, 50000))
+
+
+def new_sessions(client: TestClient, reported: str | None, times: int = 6) -> list[int]:
+    headers = {app_module.VISITOR_HEADER: reported} if reported is not None else {}
+    return [client.post("/sessions", headers=headers).status_code for _ in range(times)]
+
+
+def stored_hashes(owner) -> set[str]:
+    with Session(owner) as s:
+        return set(
+            s.scalars(select(WebSession.address_hash).where(WebSession.address_hash.is_not(None)))
+        )
+
+
+@pytest.mark.parametrize("loopback", ["127.0.0.1", "::1"])
+def test_from_the_local_ui_the_visitor_s_reported_address_is_counted(
+    visitor, owner, loopback
+) -> None:
+    ui = from_address(loopback)
+    assert new_sessions(ui, "198.51.100.7") == [201] * 5 + [429]
+    assert new_sessions(ui, "198.51.100.8", times=1) == [201]  # another visitor: own count
+    assert new_sessions(ui, "2001:db8::1", times=1) == [201]
+    assert sessions.address_hash(SECRET, "198.51.100.7") in stored_hashes(owner)
+    assert sessions.address_hash(SECRET, loopback) not in stored_hashes(owner)
+
+
+def test_a_reported_address_from_any_other_connection_is_ignored(visitor, owner) -> None:
+    """Anyone reaching the API directly cannot pick the address the limit counts."""
+    direct = from_address("203.0.113.9")
+    forged = [f"198.51.100.{n}" for n in range(6)]
+    codes = [
+        direct.post("/sessions", headers={app_module.VISITOR_HEADER: a}).status_code for a in forged
+    ]
+    assert codes == [201] * 5 + [429]
+    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "203.0.113.9")}
+
+
+@pytest.mark.parametrize("reported", ["", "not-an-address", "198.51.100.7, 10.0.0.1", "unknown"])
+def test_a_reported_address_that_is_not_an_ip_address_is_ignored(visitor, owner, reported) -> None:
+    assert new_sessions(from_address("127.0.0.1"), reported, times=1) == [201]
+    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "127.0.0.1")}
+
+
 def test_at_start_up_open_reservations_are_settled_and_unfinished_jobs_fail(
     web_factory, folder, owner
 ) -> None:

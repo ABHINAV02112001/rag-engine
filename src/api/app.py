@@ -2,7 +2,9 @@
 
 Endpoints so far:
 
-- ``POST /sessions``: start an anonymous session (at most 5 an hour from one network address).
+- ``POST /sessions``: start an anonymous session (at most 5 an hour from one network address:
+  the visitor's, as the local UI reports it in ``X-Visitor-Address``, believed only from a
+  loopback connection).
   Answers with a signed token; every other request carries it in the ``X-Session-Token``
   header. The workspace a request belongs to comes only from that token, never from the request.
 - ``POST /uploads``: save one file and start its upload job (src/api/jobs.py) in the
@@ -29,6 +31,7 @@ logged by its type only. Nothing here logs a file name, file text or a question.
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import tempfile
 from collections.abc import AsyncIterator
@@ -192,9 +195,36 @@ async def refuse_oversized_requests(request: Request, call_next):
     return await call_next(request)
 
 
+# The UI calls the API from the server, so the connection's address is the UI's, the same for
+# every visitor. The UI passes the visitor's own address in this header. It is believed only
+# from a loopback connection, where the UI runs; from any other connection it is ignored, so
+# nobody reaching the API directly can forge it. A value that is not an IP address is ignored.
+VISITOR_HEADER = "X-Visitor-Address"
+
+
+def visitor_address(request: Request) -> str:
+    """The address the new-session limit counts: the visitor's, as the local UI reports it, or
+    else the connection's own."""
+    peer = request.client.host if request.client else "unknown"
+    reported = request.headers.get(VISITOR_HEADER, "").strip()
+    if not reported or not _is_loopback(peer):
+        return peer
+    try:
+        return str(ipaddress.ip_address(reported))
+    except ValueError:
+        return peer
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
 @app.post("/sessions", status_code=201)
 def new_session(request: Request, state: State, now: Now) -> dict[str, object]:
-    address = request.client.host if request.client else "unknown"
+    address = visitor_address(request)
     started = sessions.create_session(state.session_factory, state.secret, address, now)
     return {"token": started.token, "expires_at": started.expires_at.isoformat()}
 

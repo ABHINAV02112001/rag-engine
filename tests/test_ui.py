@@ -72,8 +72,8 @@ class FakeApi:
         if name in self.errors:
             raise self.errors[name]
 
-    def start_session(self) -> str:
-        self._record("start_session")
+    def start_session(self, address: str | None = None) -> str:
+        self._record("start_session", address)
         return "token"
 
     def upload(self, token: str, name: str, content: bytes) -> int:
@@ -392,6 +392,31 @@ def test_an_ended_session_is_forgotten_and_the_next_action_starts_a_new_one() ->
 
 
 # --- the HTTP client ---------------------------------------------------------------------------
+
+
+def test_the_visitor_s_address_goes_with_the_first_request(monkeypatch) -> None:
+    import src.ui.app as ui
+
+    monkeypatch.setattr(ui, "visitor_address", lambda: "198.51.100.7")
+    api = FakeApi()
+    at = page(api)
+    button(at, "Try the sample document").click().run()
+    assert api.named("start_session") == [("start_session", "198.51.100.7")]
+
+
+def test_the_http_client_sends_the_visitor_s_address_only_when_there_is_one() -> None:
+    import httpx
+
+    seen: list[str | None] = []
+
+    def reply(request):
+        seen.append(request.headers.get("X-Visitor-Address"))
+        return httpx.Response(201, json={"token": "t", "expires_at": "x"})
+
+    api = HttpApi(client=httpx.Client(transport=httpx.MockTransport(reply), base_url="http://x"))
+    api.start_session("198.51.100.7")
+    api.start_session(None)
+    assert seen == ["198.51.100.7", None]
 
 
 def test_the_http_client_turns_failures_into_plain_words() -> None:
