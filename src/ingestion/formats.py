@@ -1,4 +1,4 @@
-"""Readers for the formats that have no pages: Markdown, plain text, HTML and DOCX.
+"""Readers for the formats that have no pages: Markdown, plain text, HTML, DOCX and CSV.
 
 Each reader follows the ``Parser`` interface and returns ONE page (page 1) holding the whole
 document as Markdown. These formats are cited by the headings a chunk sits under, not by page
@@ -13,6 +13,12 @@ numbers (see ``Chunk.section``), so the single page number carries no meaning. A
   * DOCX: python-docx walks the body in order. Headings, lists and tables become Markdown.
     (Docling's DOCX route was measured and rejected: it is built on python-docx and adds about
     9 times the download, 9 times the memory and 40 times the start-up time.)
+  * CSV: decoded as a text file is, parsed with Python's own ``csv`` module (strict: a file
+    that does not parse is refused). Each row becomes one line, its cells separated by " | ".
+    The first row is the header when every cell in it is filled and none is a number. Cut by
+    whole rows,
+    with the header repeated at the top of every chunk (``chunk_csv``), and cited by file name
+    and row range.
 
 Safety:
   * A file over ``MAX_FILE_BYTES`` is refused. A DOCX that expands to too much data (a "zip
@@ -30,17 +36,28 @@ HTML hidden by styles, DOCX hidden, white or tiny runs. Its characters are count
 """
 
 import codecs
+import csv
 import importlib.metadata
+import io
 import logging
 import re
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from src.common.interfaces import Parser
 from src.common.types import PageText, ParsedDocument
-from src.ingestion.chunking import Chunker, chunk_pages, chunk_structured
+from src.ingestion.chunking import (
+    Chunk,
+    Chunker,
+    CsvLayout,
+    Encoder,
+    chunk_csv,
+    chunk_pages,
+    chunk_structured,
+)
 from src.ingestion.pdf_text import ExtractionError, PypdfParser
 from src.ingestion.scan import (
     READER_VERSION,
@@ -585,6 +602,65 @@ class DocxParser:
         return "\n".join(seen)
 
 
+# --- CSV -------------------------------------------------------------------------------------
+
+# A cell that looks like a number, an amount, a percentage or a date: digits with only signs,
+# separators and currency marks around them.
+_NUMBER_LIKE = re.compile(r"^[\s$\u20ac\u00a3%+\-.,/:0-9]*[0-9][\s$\u20ac\u00a3%+\-.,/:0-9]*$")
+
+
+def csv_rows(text: str) -> list[tuple[int, list[str]]]:
+    """The rows of a CSV text with their row numbers (1-based, as a spreadsheet counts them,
+    blank rows included in the count but not returned). Raises ExtractionError if the text does
+    not parse as CSV."""
+    rows: list[tuple[int, list[str]]] = []
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+        for number, cells in enumerate(reader, 1):
+            if any(cell.strip() for cell in cells):
+                rows.append((number, cells))
+    except csv.Error:
+        raise ExtractionError("the file does not parse as CSV") from None
+    if not rows:
+        raise ExtractionError("no extractable text")
+    return rows
+
+
+def csv_line(cells: list[str]) -> str:
+    """One row as one line: each cell's whitespace (line breaks included) collapsed, a "|" in a
+    cell escaped, and the cells separated by " | "."""
+    return " | ".join(" ".join(cell.split()).replace("|", "\\|") for cell in cells)
+
+
+def csv_has_header(first_row: list[str]) -> bool:
+    """Whether the first row is a header: every cell filled and none a number (or an amount, a
+    percentage or a date). A guess, made to lean towards a header: repeating a data row costs a
+    line of room, while losing a real header loses the meaning of every column."""
+    cells = [cell.strip() for cell in first_row]
+    return all(cells) and not any(_NUMBER_LIKE.match(cell) for cell in cells)
+
+
+class CsvParser:
+    """A CSV file as one page of lines, one a row. ``layout`` keeps which line is the header and
+    each line's row number, for ``chunk``; a new parser is made for every file."""
+
+    name = f"csv reader {READER_VERSION}"
+    paginated = False
+
+    def __init__(self) -> None:
+        self.layout = CsvLayout(header=False, rows=())
+
+    def parse(self, path: Path) -> ParsedDocument:
+        text = read_text_file(path)
+        rows = csv_rows(text)
+        header = len(rows) > 1 and csv_has_header(rows[0][1])
+        self.layout = CsvLayout(header=header, rows=tuple(number for number, _ in rows))
+        return _one_page("\n".join(csv_line(cells) for _, cells in rows))
+
+    def chunk(self, pages: Sequence[tuple[int, str]], encoder: Encoder) -> list[Chunk]:
+        return chunk_csv(pages, encoder, self.layout)
+
+
 # --- which reader for which file -------------------------------------------------------------
 
 
@@ -610,4 +686,7 @@ def reader_for(path: Path) -> FormatReader:
         return FormatReader("html", HtmlParser(), chunk_structured)
     if suffix == ".docx":
         return FormatReader("docx", DocxParser(), chunk_structured)
+    if suffix == ".csv":
+        parser = CsvParser()
+        return FormatReader("csv", parser, parser.chunk)
     raise ExtractionError(f"unsupported file type: {suffix or 'no extension'}")

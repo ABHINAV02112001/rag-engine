@@ -25,7 +25,7 @@ API_URL = os.environ.get("RAG_API_URL", "http://127.0.0.1:8000")
 VISITOR_HEADER = "X-Visitor-Address"  # the API believes it only from this machine
 REQUEST_TIMEOUT = 180  # seconds: above the answer model's own 120-second limit
 POLL_EVERY = 1  # seconds between progress checks of an upload
-ACCEPTED_TYPES = ["pdf", "docx", "txt", "md", "markdown", "html", "htm"]
+ACCEPTED_TYPES = ["pdf", "docx", "txt", "md", "markdown", "html", "htm", "csv"]
 SAMPLE_EXAMPLE = "What are the four functions of the AI RMF Core?"
 
 UNREACHABLE = "The service cannot be reached right now. Please try again later."

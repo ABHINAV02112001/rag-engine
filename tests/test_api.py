@@ -1508,3 +1508,11 @@ def test_the_sweep_skips_a_busy_session_and_still_deletes_the_others(owner, web_
     assert sessions.sweep(web_factory, T0).sessions_deleted == 1
     assert count(owner, WebSession, workspace_id=busy) == 1
     assert count(owner, WebSession, workspace_id=idle) == 0
+
+
+def test_a_csv_passage_is_located_by_its_file_name_and_rows(asker, web_factory, folder) -> None:
+    table = b"name,count\n" + b"".join(b"item%d,%d\n" % (n, n) for n in range(1, 6))
+    store(folder, "prices.csv", table, web_factory)
+    passages = ask(asker.client).json()["passages"]
+    assert [p["location"] for p in passages] == ["prices.csv, rows 2-6"]
+    assert passages[0]["file_name"] == "prices.csv"

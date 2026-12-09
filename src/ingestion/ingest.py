@@ -30,7 +30,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import func, insert, inspect, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -151,9 +151,12 @@ def prepare_document(
     prepared.report = read.report
     prepared.page_count = read.report.page_count
     # The way of cutting that suits the file type: fixed-size chunks for PDFs and plain text, along
-    # the headings for Markdown, HTML and DOCX (unless the caller gave another one).
+    # the headings for Markdown, HTML and DOCX, by whole rows for CSV (unless the caller gave
+    # another one).
     cut = chunker or (reader.chunker if reader else chunk_pages)
     prepared.chunks = cut([(p.page, p.text) for p in read.pages], encoder)
+    if prepared.source_format == "csv":  # a CSV is cited by file name and row range
+        prepared.chunks = [replace(c, section=(doc.document, *c.section)) for c in prepared.chunks]
     if not prepared.chunks:
         prepared.error = "no extractable text"
     else:

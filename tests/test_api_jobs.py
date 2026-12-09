@@ -532,3 +532,51 @@ def test_the_sample_command_refuses_a_real_run_without_yes(capsys, monkeypatch) 
     monkeypatch.setattr("src.common.db.make_engine", no_database)
     assert jobs.main(["ingest-sample"]) == 2
     assert "--dry-run first" in capsys.readouterr().out
+
+
+# --- CSV uploads -------------------------------------------------------------------------------
+
+CSV_TABLE = b"name,count\n" + b"".join(b"item%d,%d\n" % (n, n) for n in range(1, 41))
+
+
+def csv_upload(tmp_path: Path, content: bytes, named: str = "prices.csv") -> SavedUpload:
+    return save_upload(io.BytesIO(content), named, tmp_path / "uploads")
+
+
+def test_a_csv_upload_is_stored_as_csv_cited_by_file_name_and_rows(
+    tmp_path, owner, web_factory
+) -> None:
+    saved = csv_upload(tmp_path, CSV_TABLE)
+    assert saved.declared_format == "csv" and saved.path.suffix == ".csv"
+    job_id = run(saved, web_factory)
+    assert job(owner, job_id).status == "done"
+    with Session(owner) as s:
+        assert s.scalar(select(Document.source_format)) == "csv"
+        sections = s.scalars(select(Chunk.section).order_by(Chunk.chunk_index)).all()
+    assert sections and all(section[0] == "prices.csv" for section in sections)
+    assert sections[0][1].startswith("rows 2-") and sections[-1][1].endswith("41")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b'name,notes\nalpha,"broken"quote\n', b'a,"never closed\n', b"\x00\x01\x02 binary"],
+)
+def test_a_file_named_csv_that_does_not_parse_is_refused_before_anything_is_embedded(
+    tmp_path, owner, web_factory, content
+) -> None:
+    error = refused(tmp_path, web_factory, csv_upload(tmp_path, content), owner)
+    assert error == (
+        "The file's content does not match its name: it is named as a CSV file, but it is not one."
+    )
+
+
+def test_the_token_limit_applies_to_a_csv_header_repeats_included(
+    tmp_path, owner, web_factory, monkeypatch
+) -> None:
+    monkeypatch.setattr(jobs, "MAX_FILE_TOKENS", 20)
+    error = refused(tmp_path, web_factory, csv_upload(tmp_path, CSV_TABLE), owner)
+    assert error.startswith("The file holds too much text:") and "limit is 20 tokens" in error
+
+
+def test_csv_is_named_among_the_accepted_types() -> None:
+    assert "CSV" in jobs.ACCEPTED and jobs.UPLOAD_FORMATS[".csv"] == "csv"

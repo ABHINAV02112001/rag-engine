@@ -649,9 +649,9 @@ def test_a_document_must_have_a_format(session: Session) -> None:
 
 
 def test_the_format_list_in_the_models_matches_the_migration() -> None:
-    assert SOURCE_FORMATS == ("pdf", "markdown", "text", "html", "docx")
+    assert SOURCE_FORMATS == ("pdf", "markdown", "text", "html", "docx", "csv")
     rule = SOURCE_FORMAT_RULE
-    assert rule == "source_format IN ('pdf', 'markdown', 'text', 'html', 'docx')"
+    assert rule == "source_format IN ('pdf', 'markdown', 'text', 'html', 'docx', 'csv')"
 
 
 def test_a_chunk_section_is_stored_in_order_and_may_be_empty_or_missing(session: Session) -> None:

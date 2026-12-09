@@ -437,3 +437,99 @@ def chunk_children(
                 )
             )
     return chunks
+
+
+# --- CSV: whole rows, the header repeated ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CsvLayout:
+    """What the CSV reader knows about its one page of lines, one a row: whether the first line
+    is the header, and the row number in the file of every line, in order."""
+
+    header: bool
+    rows: tuple[int, ...]
+
+
+def rows_label(first: int, last: int) -> str:
+    return f"row {first}" if first == last else f"rows {first}-{last}"
+
+
+def chunk_csv(
+    pages: Sequence[tuple[int, str]], encoder: Encoder, layout: CsvLayout, cap: int = CHUNK_TOKENS
+) -> list[Chunk]:
+    """Cut the lines of a CSV (one a row) into chunks of whole rows, at most ``cap`` tokens.
+
+    The rules:
+      * Rows are packed in order and never cut, except a single row that is over the limit on
+        its own: it is cut by tokens, each piece labelled "part k of n" in its section.
+      * The header line, if there is one, is repeated at the top of every chunk and counted in
+        the limit. A header longer than half the limit is not repeated (it would leave no room):
+        it is then the first row like any other.
+      * Every chunk's section is its row range ("rows 2-41", or "row 7"), the rows as numbered
+        in the file. The caller puts the file name in front. Its page is 1.
+      * Blank rows add nothing.
+    """
+    if cap < 1:
+        raise ValueError("cap must be at least 1")
+    lines = [line for _, text in pages for line in text.split("\n")]
+    numbers = (
+        list(layout.rows) if len(layout.rows) == len(lines) else list(range(1, len(lines) + 1))
+    )
+
+    def tokens(text: str) -> int:
+        return len(encoder.encode(text))
+
+    header, header_number = "", 0
+    if layout.header and lines and tokens(lines[0]) <= cap // 2:
+        header, header_number = lines[0], numbers[0]
+        lines, numbers = lines[1:], numbers[1:]
+    header_tokens = tokens(header) + 1 if header else 0  # the header and its line break
+
+    chunks: list[Chunk] = []
+
+    def text_of(rows: Sequence[str]) -> str:
+        return "\n".join([header, *rows] if header else rows)
+
+    def emit(rows: list[tuple[int, str]], part: str = "") -> None:
+        text = text_of([line for _, line in rows])
+        count = tokens(text)
+        if count > cap and len(rows) > 1:  # the line breaks joined into more tokens than counted
+            half = len(rows) // 2
+            emit(rows[:half])
+            emit(rows[half:])
+            return
+        chunks.append(
+            Chunk(
+                index=len(chunks),
+                text=text,
+                token_count=count,
+                pages=(1,),
+                section=(rows_label(rows[0][0], rows[-1][0]) + part,),
+            )
+        )
+
+    current: list[tuple[int, str]] = []
+    used = header_tokens
+    for number, line in zip(numbers, lines, strict=True):
+        if not line.strip():
+            continue
+        size = tokens(line) + 1  # the row and its line break
+        if current and used + size > cap:
+            emit(current)
+            current, used = [], header_tokens
+        if header_tokens + size <= cap:
+            current.append((number, line))
+            used += size
+            continue
+        room = max(cap - header_tokens, 1)
+        pieces = _split_tokens(line, encoder, room)
+        for k, piece in enumerate(pieces, 1):
+            emit([(number, piece)], f", part {k} of {len(pieces)}")
+    if current:
+        emit(current)
+    if not chunks and header:  # only blank rows under the header: the header alone
+        chunks.append(
+            Chunk(0, header, tokens(header), (1,), (rows_label(header_number, header_number),))
+        )
+    return chunks

@@ -54,8 +54,8 @@ TEXT_COUNTS_RULE = (
 )
 
 
-# The file formats a document can come from. Only PDFs have real pages.
-SOURCE_FORMATS = ("pdf", "markdown", "text", "html", "docx")
+# The file formats a document can come from. Only PDFs have real pages; a CSV is cited by rows.
+SOURCE_FORMATS = ("pdf", "markdown", "text", "html", "docx", "csv")
 SOURCE_FORMAT_RULE = "source_format IN (" + ", ".join(f"'{f}'" for f in SOURCE_FORMATS) + ")"
 
 

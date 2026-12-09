@@ -1,4 +1,4 @@
-"""Tests for the Markdown, plain text, HTML and DOCX readers. Every sample file is built here,
+"""Tests for the Markdown, plain text, HTML, DOCX and CSV readers. Every sample file is built here,
 inside the test, from a few lines of text: no fixture files are committed."""
 
 import codecs
@@ -14,18 +14,24 @@ from PIL import Image
 
 from src.common.types import PageText
 from src.ingestion import formats
-from src.ingestion.chunking import chunk_pages, chunk_structured
+from src.ingestion.chunking import CsvLayout, chunk_csv, chunk_pages, chunk_structured
+from src.ingestion.corpus import CorpusDocument
 from src.ingestion.formats import (
+    CsvParser,
     DocxParser,
     HtmlParser,
     MarkdownParser,
     TextParser,
     convert_setext_headings,
+    csv_has_header,
+    csv_line,
+    csv_rows,
     decode_text,
     reader_for,
     split_front_matter,
     tidy_tables,
 )
+from src.ingestion.ingest import prepare_document
 from src.ingestion.parsers import read_document
 from src.ingestion.pdf_text import ExtractionError, PypdfParser
 from tests.test_ingestion_chunking import WordEncoder
@@ -678,3 +684,134 @@ def test_a_docx_gives_sections_and_one_page_to_the_chunker(tmp_path) -> None:
     assert [c.section for c in chunks] == [("Report",), ("Report", "Results")]
     assert all(c.pages == (1,) for c in chunks)
     assert read.report.pages_without_text == 0
+
+
+# --- CSV -------------------------------------------------------------------------------------
+
+TABLE = "name,count\n" + "".join(f"item{n},{n}\n" for n in range(1, 101))
+
+
+def csv_chunks(tmp_path: Path, content: str | bytes, cap: int = 40, name: str = "data.csv"):
+    parser = CsvParser()
+    read = read_document(parser, write(tmp_path, name, content))
+    return chunk_csv([(p.page, p.text) for p in read.pages], WordEncoder(), parser.layout, cap)
+
+
+def test_a_csv_is_read_by_the_csv_reader_and_cut_by_rows() -> None:
+    reader = reader_for(Path("a.CSV"))
+    assert reader.source_format == "csv" and isinstance(reader.parser, CsvParser)
+    assert (
+        reader.parser.paginated is False
+        and f"reader {formats.READER_VERSION}" in reader.parser.name
+    )
+    assert reader.chunker == reader.parser.chunk
+
+
+def test_a_csv_is_chunked_by_whole_rows_with_the_header_on_top_of_every_chunk(tmp_path) -> None:
+    chunks = csv_chunks(tmp_path, TABLE)
+    assert len(chunks) > 1
+    assert all(c.text.split("\n")[0] == "name | count" for c in chunks)
+    assert all(c.token_count <= 40 and c.pages == (1,) for c in chunks)
+    rows = [line for c in chunks for line in c.text.split("\n")[1:]]
+    assert rows == [f"item{n} | {n}" for n in range(1, 101)]  # every row once, whole, in order
+    # Each chunk's range names exactly the file rows it holds (the header is row 1).
+    first = 2
+    for c in chunks:
+        last = first + len(c.text.split("\n")) - 2
+        assert c.section == ((f"rows {first}-{last}" if last > first else f"row {first}"),)
+        first = last + 1
+    assert first == 102
+    # Packed as full as the limit allows: no chunk could also have taken the next one's first row,
+    # counted as the chunker counts (each line break one token; the fake tokenizer gives them none).
+    for chunk, following in zip(chunks, chunks[1:], strict=False):
+        lines = len(chunk.text.split("\n"))
+        next_row = following.text.split("\n")[1]
+        assert chunk.token_count + lines + len(next_row.split()) + 1 > 40
+
+
+def test_a_csv_is_cited_by_its_file_name_and_row_range(tmp_path) -> None:
+    path = write(tmp_path, "3f2a.csv", TABLE)  # the saved name; the visitor's name is the document
+    prepared = prepare_document(CorpusDocument("w", "prices 2026.csv", path), WordEncoder())
+    assert prepared.source_format == "csv" and prepared.error is None
+    assert prepared.chunks[0].section[0] == "prices 2026.csv"
+    assert prepared.chunks[0].section[1].startswith("rows 2-")
+
+
+def test_a_csv_with_no_header_repeats_nothing_and_counts_from_row_1(tmp_path) -> None:
+    content = "".join(f"{n},{n * 2}\n" for n in range(1, 61))
+    chunks = csv_chunks(tmp_path, content, cap=30)
+    assert chunks[0].section == ("rows 1-" + str(len(chunks[0].text.split("\n"))),)
+    lines = [line for c in chunks for line in c.text.split("\n")]
+    assert lines == [f"{n} | {n * 2}" for n in range(1, 61)]  # no line repeated
+
+
+def test_a_single_row_is_not_taken_as_a_header(tmp_path) -> None:
+    chunks = csv_chunks(tmp_path, "only,one,row\n")
+    assert [(c.text, c.section) for c in chunks] == [("only | one | row", ("row 1",))]
+
+
+def test_a_row_longer_than_a_chunk_is_cut_into_parts_each_under_the_header(tmp_path) -> None:
+    long_cell = " ".join(f"w{i}" for i in range(100))
+    content = f"name,notes\nfirst,short\nsecond,{long_cell}\nthird,short\n"
+    chunks = csv_chunks(tmp_path, content, cap=30)
+    sections = [c.section[0] for c in chunks]
+    parts = [s for s in sections if s.startswith("row 3, part")]
+    assert len(parts) >= 4 and parts[0] == f"row 3, part 1 of {len(parts)}"
+    assert sections[0] == "row 2" and sections[-1] == "row 4"  # the neighbours stay whole
+    assert all(c.text.startswith("name | notes") and c.token_count <= 30 for c in chunks)
+
+
+def test_a_header_longer_than_half_a_chunk_is_not_repeated(tmp_path) -> None:
+    header = ",".join(f"column{i}" for i in range(12))  # 23 tokens: over half of 40, under 40
+    content = header + "\n" + "".join(",".join(["1"] * 12) + "\n" for _ in range(8))
+    chunks = csv_chunks(tmp_path, content, cap=40)
+    assert len(chunks) > 1
+    starts = [c.text.split("\n")[0] for c in chunks]
+    assert starts.count(csv_line(header.split(","))) == 1
+    assert chunks[0].section == ("row 1",)  # the header is then row 1, here a chunk of its own
+
+
+@pytest.mark.parametrize(
+    ("first_row", "header"),
+    [
+        ("name,count", True),
+        ("red,green", True),  # an all-text first row is taken as a header: a guess, stated
+        ("item1,12", False),  # a number
+        ("2026-01-05,closed", False),  # a date
+        ("$1.20,ok", False),  # an amount
+        ("name,", False),  # an empty cell
+    ],
+)
+def test_the_first_row_is_a_header_when_filled_and_without_numbers(first_row, header) -> None:
+    assert csv_has_header(first_row.split(",")) is header
+
+
+def test_cells_become_one_line_with_pipes_escaped_and_blank_rows_counted(tmp_path) -> None:
+    content = 'name,notes\n\nalpha,"two\nlines"\nbeta,"a | b"\n'
+    chunks = csv_chunks(tmp_path, content)
+    assert chunks[0].text == "name | notes\nalpha | two lines\nbeta | a \\| b"
+    assert chunks[0].section == ("rows 3-4",)  # the blank row 2 counts, as in a spreadsheet
+
+
+def test_invisible_characters_are_stripped_from_a_csv_as_from_every_format(tmp_path) -> None:
+    chunks = csv_chunks(tmp_path, "name,count\nal​pha‮,1\nbeta,2\n")
+    assert "alpha | 1" in chunks[0].text and "​" not in chunks[0].text
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['name,notes\nalpha,"broken"quote\n', 'a,"never closed\n', b"\x00\x01binary,data"],
+)
+def test_a_file_named_csv_that_does_not_parse_is_refused(tmp_path, content) -> None:
+    with pytest.raises(ExtractionError):
+        CsvParser().parse(write(tmp_path, "bad.csv", content))
+
+
+def test_a_csv_of_only_blank_rows_is_refused(tmp_path) -> None:
+    with pytest.raises(ExtractionError, match="no extractable text"):
+        csv_rows("\n,\n , \n")
+
+
+def test_the_csv_chunker_counts_rows_on_its_own_if_the_layout_does_not_fit() -> None:
+    chunks = chunk_csv([(1, "a | b\nc | d")], WordEncoder(), CsvLayout(header=False, rows=(9,)))
+    assert chunks[0].section == ("rows 1-2",)

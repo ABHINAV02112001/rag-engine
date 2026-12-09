@@ -321,10 +321,12 @@ def build_pipeline(
 
 
 def location(hit) -> str:
-    """Where a passage sits in its file, from the passage itself: its pages for a PDF, the
-    headings above it for the other formats, or nothing."""
+    """Where a passage sits in its file, from the passage itself: its pages for a PDF, its file
+    name and rows for a CSV, the headings above it for the other formats, or nothing."""
     if hit.source_format == "pdf":
         return format_pages(hit.pages)
+    if hit.source_format == "csv":
+        return ", ".join(hit.section)
     return "section " + " > ".join(hit.section) if hit.section else ""
 
 

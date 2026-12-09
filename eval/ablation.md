@@ -3331,9 +3331,10 @@ schema), the judge and the classifier would send, before they leave the machine.
 structured replies are asked for through `response_format`, never through a tool call.
 
 **The dump taken before this migration** (`data/backups/rag_before_rls_20261206.dump`,
-820,520,144 bytes) was deleted on 2026-12-07, once the work was confirmed. The dump kept for the
-final cleanup is the one taken before migration `0007`:
-`data/backups/rag_before_web_20261207.dump`, 820,523,422 bytes (782 MiB), git-ignored.
+820,520,144 bytes) was deleted on 2026-12-07, once the work was confirmed. The one taken before
+migration `0007` (`rag_before_web_20261207.dump`, 820,523,422 bytes) was deleted on 2026-12-09.
+The dump kept for the final cleanup is the one taken before migration `0008`:
+`data/backups/rag_before_csv_20261208.dump`, 821,004,682 bytes (783 MiB), git-ignored.
 
 ### The free threshold test
 
@@ -3590,8 +3591,9 @@ text:
 - Each row becomes one line of text, with the cells separated by ` | `.
 - It is cut into chunks of whole rows, up to the usual chunk size, with the header line repeated
   at the top of each chunk.
-- It is cited by file name and row range (for example `sales.csv, rows 2 to 41`), stored in the
-  existing section field, so no table changes.
+- It is cited by file name and row range (for example `sales.csv, rows 2-41`), stored in the
+  existing section field, so no column is added. The rule on `documents.source_format` does
+  have to accept `csv`: that is migration `0008`, which changes only that rule.
 - Invisible characters are stripped, as for every format.
 
 **The limit, stated plainly:** questions that need totalling, counting or comparing across many
@@ -4175,3 +4177,73 @@ No model or embedding call was made, no server was started, and nothing was spen
   reported from the worst case, a real run allowed without `--yes`. The last first reached the
   real database through the test (it spent nothing: the sample was already stored, and the
   model's address was a closed port); the test now refuses any database connection.
+
+### The chunking guard and CSV: result (free)
+
+No model or embedding call was made and nothing was spent.
+
+- **The chunking guard, before any CSV work** (on commit `d41839d`, unchanged): the 87 filings
+  read and chunked again with today's code give **14,224 chunks, the same as the stored scanned
+  copies (`eval-golden-scanned`, `eval-financebench-scanned`), with 0 differing** in text (byte
+  for byte), pages, section, token count or order, and 0 file hashes differing.
+- **Migration `0008`:** the rule on `documents.source_format` also accepts `csv`; nothing else
+  changes. A dump was taken first (`data/backups/rag_before_csv_20261208.dump`, 821 MB, all seven
+  tables, not committed). Run up, down and up again: the rule was right at each step, and
+  documents (1,234), chunks (67,142) and the embedding cache (44,323) hashed the same before and
+  after every step. Downgrade refuses, in plain words, while a CSV document is stored.
+- **The CSV reader** (`CsvParser` in `src/ingestion/formats.py`): decoded as the text reader
+  decodes (`read_text_file`), parsed with Python's own `csv` module in strict mode (a file that
+  does not parse is refused), each row one line with its cells separated by ` | ` (whitespace
+  in a cell, line breaks included, collapsed; a `|` in a cell escaped). Invisible characters are
+  stripped by `read_document`, as for every format. No new dependency.
+- **The header** is the first row when every cell in it is filled and none looks like a
+  number, an amount, a percentage or a date, and only if there is more than one row. This is a
+  guess, made to lean towards a header: it takes the first row of an all-text file with no
+  header for a header, which costs one repeated line a chunk, not lost meaning. `csv.Sniffer`
+  was tried first and dropped: on a file whose columns are all text (`name,notes`) it finds no
+  evidence and says there is no header, so the header was not repeated; two tests showed it.
+- **Chunking** (`chunk_csv` in `src/ingestion/chunking.py`, used only by the CSV reader): whole
+  rows packed up to the usual 800 tokens, the header line repeated at the top of every chunk and
+  counted in the limit. A single row over the limit is cut by tokens, each piece under the header
+  and labelled `row 7, part 1 of 3`. A header longer than half the limit is not repeated. Blank
+  rows add nothing but are counted in the row numbers, as a spreadsheet counts them.
+- **Citation:** the section field holds the file name and the row range, for example
+  `("prices.csv", "rows 2-41")`; `prepare_document` puts the file name in front, for CSV only,
+  because an upload's saved file has a generated name. The API locates a CSV passage as
+  `prices.csv, rows 2-41`. The answer prompt's source line (`src/generation/answer.py`, measured
+  and not touched) names it `prices.csv, section prices.csv > rows 2-41`, with the name twice.
+- **Uploads:** `.csv` is accepted, saved under a generated `.csv` name, and must decode as text
+  and parse as CSV, or it is refused as a file whose content does not match its name. The token
+  limit applies as for every file, the repeated headers included. The UI accepts `.csv`.
+- **The chunking guard, after the change: the same 14,224 chunks, 0 differing.** Both runs
+  matched. That run was on the CSV change before the header rule was replaced (the Sniffer
+  version). The replacement touched only `csv_has_header` and the one line of `CsvParser.parse`
+  that calls it, which no other format reaches. **A third run, on the final code, matched too:
+  14,224 chunks, 0 differing** (a first attempt was stopped by the machine for lack of memory and
+  was run again with two workers instead of four).
+- **Tests: 28 more, all free:** a CSV read and chunked with the header on every chunk, every row
+  once and whole, each chunk's range exactly its rows, and rows packed as full as the limit
+  allows; the header rule on six first rows (two headers, a number, a date, an amount, an empty
+  cell); cited by the visitor's file name and
+  rows; no header (numbers only), counted from row 1 with nothing repeated; a single row not
+  taken for a header; a row longer than a chunk cut into parts under the header with its
+  neighbours whole; a header too long to repeat; cells with line breaks and pipes, and blank rows
+  counted; invisible characters stripped; three files named `.csv` that do not parse refused by
+  the reader and by the upload; a file of blank rows refused; the token limit applied to a CSV;
+  a CSV upload stored through the web login and cited by name and rows; the API's location for a
+  CSV passage. The existing reader and chunking tests pass unchanged for every other format.
+- **One existing test changed:** `tests/test_models_and_migration.py` pins the list of formats in
+  the models to the migrations' list; it now includes `csv`. No reader or chunking test changed.
+- **Breaks: 15 planted, 14 turned a test red and 1 is equivalent,** each file restored, all run
+  against a suite that passed before each break (a first run was not: three new tests failed on
+  the code, which made every break look caught; it was rerun after the fix). Caught: the file-name prefix applied to
+  every format (the CSV path changing another format's chunks; the chunking guard, run with this
+  break planted, also reported all 14,224 chunks of the 87 filings as differing), plain text cut
+  by the CSV chunker, the header not repeated, rows numbered from 0, blank rows not counted, rows
+  packed past the limit, a long row not cut, lenient parsing, the upload not parsing a CSV, the
+  API showing a CSV as a section, the file name left out, the migration leaving `csv` out, every
+  first row taken as a header, and a first row with numbers taken as a header. "Rows packed past
+  the limit" was first missed: the chunker's own safety net halves an over-full chunk, so the
+  limit held and only the packing got worse; a test now checks that no chunk could have taken
+  the next row. Equivalent: a header taken from a single row gives the same one chunk, with the
+  same text and range, as that row taken as a row.

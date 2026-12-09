@@ -6,8 +6,9 @@ The order, fixed in eval/ablation.md ("The web app: decisions and fixed settings
    the visitor gave, and refused at once if it is empty, over the size limit, or of a type that
    is not accepted. The visitor's file name is kept as display text only.
 2. **The real type is checked by content, not by extension:** a PDF must start with the PDF
-   marker, a Word file must be a zip holding ``word/document.xml``, and a text, Markdown or HTML
-   file must decode as text. A file whose name and content disagree is refused.
+   marker, a Word file must be a zip holding ``word/document.xml``, a text, Markdown, HTML or
+   CSV file must decode as text, and a CSV must also parse as CSV. A file whose name and content
+   disagree is refused.
 3. **The limits come before any embedding:** at most 200 pages for a PDF (counted before the
    text is read) and at most 400,000 tokens for any file (counted from its chunks).
 4. **The file is read and cut** by the existing ``prepare_document``, which also runs the
@@ -56,7 +57,7 @@ from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.chunking import Chunk as TextChunk
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.embedder import Embedder, EmbeddingError, EmbeddingResult, embed_texts
-from src.ingestion.formats import MAX_FILE_BYTES, decode_text, read_limited
+from src.ingestion.formats import MAX_FILE_BYTES, csv_rows, decode_text, read_limited
 from src.ingestion.ingest import prepare_document, store_document
 from src.ingestion.pdf_text import ExtractionError
 
@@ -79,17 +80,28 @@ UPLOAD_FORMATS = {
     ".markdown": "markdown",
     ".html": "html",
     ".htm": "html",
+    ".csv": "csv",
 }
-SAVED_SUFFIX = {"pdf": ".pdf", "docx": ".docx", "text": ".txt", "markdown": ".md", "html": ".html"}
+SAVED_SUFFIX = {
+    "pdf": ".pdf",
+    "docx": ".docx",
+    "text": ".txt",
+    "markdown": ".md",
+    "html": ".html",
+    "csv": ".csv",
+}
 LABEL = {
     "pdf": "a PDF",
     "docx": "a Word file",
     "text": "a text file",
     "markdown": "a Markdown file",
     "html": "an HTML file",
+    "csv": "a CSV file",
 }
 
-ACCEPTED = "Accepted file types: PDF, Word (.docx), plain text (.txt), Markdown (.md) and HTML."
+ACCEPTED = (
+    "Accepted file types: PDF, Word (.docx), plain text (.txt), Markdown (.md), HTML and CSV."
+)
 EMBEDDING_FAILED = (
     "The file could not be processed this time. Nothing was retried. You can upload it again."
 )
@@ -173,8 +185,14 @@ def content_format(path: Path) -> str:
 def check_real_type(upload: SavedUpload) -> None:
     """Refuse a file whose content is not the type its name says."""
     actual = content_format(upload.path)
-    expected = "text" if upload.declared_format in ("text", "markdown", "html") else None
-    if actual != (expected or upload.declared_format):
+    textual = upload.declared_format in ("text", "markdown", "html", "csv")
+    expected = "text" if textual else upload.declared_format
+    if actual == expected and upload.declared_format == "csv":
+        try:  # a CSV must also parse as one
+            csv_rows(decode_text(read_limited(upload.path)))
+        except ExtractionError:
+            actual = "other"
+    if actual != expected:
         raise UploadRefused(
             f"The file's content does not match its name: it is named as "
             f"{LABEL[upload.declared_format]}, but it is not one."
