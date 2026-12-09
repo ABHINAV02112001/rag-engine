@@ -1,0 +1,3 @@
+[browser]
+# Streamlit sends usage statistics to its developers by default. They are turned off.
+gatherUsageStats = false

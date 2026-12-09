@@ -3981,8 +3981,13 @@ No model or embedding call was made and nothing was spent.
   sweep removing the session only after the job has stored its file, with the job's rows gone
   and no row of a web session left without its session; an ended session refusing uploads,
   questions on either source, job status and a second delete; an upload or question already
-  past the token check refused under the row lock; an immediate delete with no upload; any
-  other workspace refused.
+  past the token check refused under the row lock, at the API too; an immediate delete with no
+  upload; any other workspace refused. Breaks: 8 of 8 turned a test red (the running upload
+  ignored, the session not ended, the row lock ignoring the end time, the endpoint reporting a
+  pending delete as done, the upload endpoint or the question check dropping the time, the end
+  time moved later, the ended-session handler removed). One was first missed: the upload
+  endpoint dropping the time, since no test let a request pass the token check just before a
+  delete; one was added, with a plain 401 for a session that ends between the two checks.
 - **Tests:** 26 more, all free. They cover:
   - the own files by default and the sample on request, each alone, and the sample asked
     before any upload;
@@ -4012,3 +4017,66 @@ No model or embedding call was made and nothing was spent.
   red. The 34th, the quota row lock, could not be applied, because its line now also appears in
   the delete; it was aimed at the quota lock alone and is caught. The sweep's break was aimed
   again after the sweep's query was reordered, and is caught.
+
+### The UI: result (free)
+
+No model or embedding call was made, no server was started, and nothing was spent.
+
+- **`src/ui/app.py`**, run with `uv run streamlit run src/ui/app.py` beside the API (address in
+  `RAG_API_URL`, by default `http://127.0.0.1:8000`). It holds no rules of its own: every limit
+  and every refusal is the API's, shown in the API's own words.
+  - Upload a file, with a progress bar checked every second while the job runs ("3 of 10 pages
+    done"), and the plain reason if the file is refused or its job fails. One upload at a time.
+  - Ask a question about the session's own files, or press "Try the sample document", which
+    needs no upload and asks the typed question, or a fixed example if none is typed.
+  - Each claim is shown beside the passage it cites: the passage's number, its file name, its
+    own pages or section, and its text. A claim that names no passage says so. Every passage the
+    answer was given is listed below.
+  - "Delete my files" deletes the session, or, during an upload, shows the API's message that
+    the files will be removed once the upload finishes.
+  - A session starts at the first action, not when the page opens. When the API says a session
+    has ended, the UI forgets it and the next action starts a new one.
+- **Plain text only.** Everything from the API or from an uploaded file is shown with `st.text`,
+  which renders neither Markdown nor HTML: answers, claims, passage text, file names, pages and
+  sections, and every message. Markdown is used only for the UI's own fixed headings and
+  captions; a progress caption holds only numbers.
+- **`.streamlit/config.toml`** turns usage statistics off (`browser.gatherUsageStats = false`).
+- **Tests: 26, all free,** in `tests/test_ui.py`, with Streamlit's headless runner and a fake API:
+  - an answer, a claim, a passage, a file name, a location, a question, an uploaded file's name
+    and a refusal, each holding a Markdown link, a bare URL, a Markdown image, an HTML image
+    and tags, all shown unchanged as text, with no image, HTML or link element anywhere and no
+    element that renders Markdown holding any of it;
+  - a guard on the code: no Markdown, HTML, image, link or alert call anywhere in the UI;
+  - progress rising (0, 30, 70 percent) during an upload, the upload button disabled meanwhile,
+    and the file listed once done; a job's own refusal shown;
+  - each quota, rate, cap and type message shown plainly (ten of them);
+  - the sample button asking the sample with no upload; the other button asking the own files;
+    an empty question not sent; a model error showing the plain message;
+  - the delete button deleting and forgetting the session; the delete-during-upload message;
+    an ended session forgotten, with the next action starting a new one; no session at page
+    open;
+  - the HTTP client turning an unreachable API, an HTML error page and an unreadable refusal
+    into plain sentences, and run against the real API app (fake model and embedder, a
+    throwaway database): a session, an upload and its job, a question, the 3-second refusal,
+    the delete and the token refused after it;
+  - the usage statistics setting.
+- **Not done, and needed before visitors use it:** the UI calls the API from the server, so
+  every visitor reaches the API from the same local address, and the limit of 5 new sessions an
+  hour from one address would then count all visitors together. The plan has the UI pass the
+  visitor's address to the API; that needs the API to accept it, from the local UI only, which
+  is a change to the API and is left for a decision. Until then the limit is shared.
+- **What the runner cannot see:** it checks the page's elements, not what a browser draws. That
+  `st.text` shows a URL without making it a link is checked by eye in the end-to-end run.
+- **Breaks:** 28 of 28 turned a test red with the code guard left out, each file restored: the
+  answer, a claim, a passage's text, its file name, its location or an uploaded file's name
+  rendered as Markdown; the answer as HTML; messages shown as alerts; a file name in the
+  expander's label or in the progress caption; progress stuck at zero or not checked again; a
+  second upload allowed during one; a finished file not listed; a job's reason dropped; either
+  ask button sending the wrong source; the sample button needing a typed question; refusals
+  swallowed; an ended session kept; the delete keeping the token or doing nothing; a session
+  started when the page opens; an empty question sent; a claim shown without its passage; the
+  pending delete's message replaced; a server's HTML error page shown; usage statistics on.
+  Two were first missed. The file name in the progress caption: the test's upload ended at its
+  first check and the page was checked only at the end; it now runs for two checks and the page
+  is checked after every step. The pending delete's message: only the fake API was used; the
+  test against the real API now deletes a session during an upload too.
