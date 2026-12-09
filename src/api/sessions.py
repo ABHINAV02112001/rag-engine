@@ -21,7 +21,10 @@ Fixed in eval/ablation.md ("The web app: decisions and fixed settings"):
   the sweep once it is older than the call's time limit plus five minutes.
 - **The sweep.** At start-up and every 10 minutes: settle stale reservations, forget addresses
   older than an hour, then delete every expired session's documents, chunks and cache rows, and
-  after them its job and session rows. The spend ledger is kept.
+  after them its job and session rows. The spend ledger is kept. A session whose upload is
+  still being processed is skipped until a later round.
+- **The visitor's delete.** At once, with the sweep's own delete; or, while an upload is in
+  progress, the session is ended at once and left to the sweep (``delete_session``).
 
 Every function takes the time as ``now`` (UTC), so tests can use a fake clock. Nothing here logs
 a workspace's text, a question or an address.
@@ -250,11 +253,14 @@ def check_session(
     return workspace
 
 
-def _locked_session(session: Session, workspace: str) -> WebSession:
+def _locked_session(session: Session, workspace: str, now: datetime | None = None) -> WebSession:
+    """The session's row, locked until the transaction ends. Given ``now``, a session that has
+    ended by then (expired, or asked to be deleted) is refused too: a request that passed the
+    token check just before a delete cannot slip in after it."""
     row = session.scalar(
         select(WebSession).where(WebSession.workspace_id == workspace).with_for_update()
     )
-    if row is None:
+    if row is None or (now is not None and row.expires_at <= now):
         raise SessionInvalid(SESSION_ENDED)
     return row
 
@@ -262,11 +268,14 @@ def _locked_session(session: Session, workspace: str) -> WebSession:
 # --- quotas ----------------------------------------------------------------------------------
 
 
-def start_upload(factory: sessionmaker[Session], workspace: str, file_name: str) -> int:
+def start_upload(
+    factory: sessionmaker[Session], workspace: str, file_name: str, now: datetime | None = None
+) -> int:
     """Count one file against the session and create its job, or refuse. A refused upload
-    creates no job; an accepted one counts even if its job later fails."""
+    creates no job; an accepted one counts even if its job later fails. Given ``now``, a session
+    that has ended by then is refused."""
     with factory() as session, session.begin():
-        row = _locked_session(session, workspace)
+        row = _locked_session(session, workspace, now)
         running = session.scalar(
             select(func.count())
             .select_from(IngestJob)
@@ -318,9 +327,9 @@ def release_content(
 
 
 def start_question(factory: sessionmaker[Session], workspace: str, now: datetime) -> None:
-    """Count one question against the session, or refuse (too many, or too soon)."""
+    """Count one question against the session, or refuse (ended, too many, or too soon)."""
     with factory() as session, session.begin():
-        row = _locked_session(session, workspace)
+        row = _locked_session(session, workspace, now)
         if row.questions_used >= MAX_QUESTIONS:
             raise LimitReached(f"This session has used its {MAX_QUESTIONS} questions.")
         if row.last_question_at is not None and now - row.last_question_at < QUESTION_INTERVAL:
@@ -514,41 +523,80 @@ class WorkspaceBusy(Exception):
     """An upload is still being processed in this workspace. Plain words."""
 
 
-BUSY = "A file is still being processed. Delete again once it has finished."
+BUSY = "A file is still being processed in this session."
+DELETE_PENDING = (
+    "A file is still being processed. Your session has ended now, and your files will be "
+    "removed once that upload finishes: at most ten minutes after it."
+)
+
+
+def _own_session_only(workspace: str) -> None:
+    if workspace == SAMPLE_WORKSPACE or not _SESSION_ID.fullmatch(workspace or ""):
+        raise ValueError("only a session's own workspace can be deleted")
+
+
+def _busy(session: Session, workspace: str) -> bool:
+    return bool(
+        session.scalar(
+            select(func.count())
+            .select_from(IngestJob)
+            .where(IngestJob.workspace_id == workspace, IngestJob.status.in_(("queued", "running")))
+        )
+    )
+
+
+def _delete_rows(session: Session, workspace: str) -> None:
+    """Documents, chunks and cache rows (as rag_app, bound to the workspace), then the job and
+    session rows. Inside the caller's transaction, with the session's row already locked."""
+    if _pause_while_locked is not None:
+        _pause_while_locked()
+    scope_to_workspace(session, workspace)
+    for model in (Chunk, Document, EmbeddingCacheEntry):
+        session.execute(delete(model).where(model.workspace_id == workspace))
+    session.execute(text("SET LOCAL ROLE NONE"))  # back to the login, for its own tables
+    session.execute(delete(IngestJob).where(IngestJob.workspace_id == workspace))
+    session.execute(delete(WebSession).where(WebSession.workspace_id == workspace))
 
 
 def delete_workspace(factory: sessionmaker[Session], workspace: str) -> bool:
-    """Delete a session's documents, chunks and cache rows, then its job and session rows, in
-    one transaction with the session's row locked, so nothing can be added while it runs.
+    """The sweep's delete: a session's documents, chunks and cache rows, then its job and
+    session rows, in one transaction with the session's row locked, so nothing can be added
+    while it runs.
 
     Refuses anything but a session's own workspace: never the sample, never another kind.
     Refuses while an upload is queued or running, since its job would store the file after
-    the delete. Deleting a session that is already gone does nothing. Returns True if a
-    session was deleted. The spend ledger is not touched."""
-    if workspace == SAMPLE_WORKSPACE or not _SESSION_ID.fullmatch(workspace or ""):
-        raise ValueError("only a session's own workspace can be deleted")
+    the delete; the next sweep tries again. Deleting a session that is already gone does
+    nothing. Returns True if a session was deleted. The spend ledger is not touched."""
+    _own_session_only(workspace)
     with factory() as session, session.begin():
         row = session.scalar(
             select(WebSession).where(WebSession.workspace_id == workspace).with_for_update()
         )
         if row is None:
             return False
-        busy = session.scalar(
-            select(func.count())
-            .select_from(IngestJob)
-            .where(IngestJob.workspace_id == workspace, IngestJob.status.in_(("queued", "running")))
-        )
-        if busy:
+        if _busy(session, workspace):
             raise WorkspaceBusy(BUSY)
-        if _pause_while_locked is not None:
-            _pause_while_locked()
-        scope_to_workspace(session, workspace)  # as rag_app, bound to this workspace
-        for model in (Chunk, Document, EmbeddingCacheEntry):
-            session.execute(delete(model).where(model.workspace_id == workspace))
-        session.execute(text("SET LOCAL ROLE NONE"))  # back to the login, for its own tables
-        session.execute(delete(IngestJob).where(IngestJob.workspace_id == workspace))
-        session.execute(delete(WebSession).where(WebSession.workspace_id == workspace))
+        _delete_rows(session, workspace)
     return True
+
+
+def delete_session(factory: sessionmaker[Session], workspace: str, now: datetime) -> bool:
+    """The visitor's delete. With no upload in progress, the session is deleted at once, as the
+    sweep deletes it, and True is returned. With an upload in progress, the session is recorded
+    as asked to be deleted by ending it now (its end time is set to ``now``): its token stops
+    working at once, so it accepts no upload, question or second delete, and the sweep deletes
+    it on its first round after the job has finished. False is returned then.
+
+    The upload already running is left to finish, so its rows are stored and then deleted with
+    the rest; none is left without its session."""
+    _own_session_only(workspace)
+    with factory() as session, session.begin():
+        row = _locked_session(session, workspace, now)
+        if not _busy(session, workspace):
+            _delete_rows(session, workspace)
+            return True
+        row.expires_at = min(row.expires_at, now)
+    return False
 
 
 @dataclass(frozen=True)

@@ -1303,7 +1303,7 @@ def test_deleting_twice_is_harmless(tmp_path, owner, web_factory) -> None:
     assert count(owner, Chunk, workspace_id="eval-golden") > 0
 
 
-def test_a_session_with_an_upload_in_progress_is_not_deleted_until_it_ends(
+def test_the_sweep_leaves_a_session_with_an_upload_in_progress_until_it_ends(
     owner, web_factory
 ) -> None:
     sessions.start_upload(web_factory, WORKSPACE, "a.pdf")  # queued
@@ -1316,12 +1316,114 @@ def test_a_session_with_an_upload_in_progress_is_not_deleted_until_it_ends(
     assert sessions.sweep(web_factory, later).sessions_deleted == 1
 
 
-def test_the_delete_endpoint_reports_an_upload_in_progress_in_plain_words(client, owner) -> None:
-    with Session(owner) as s, s.begin():
-        s.add(IngestJob(workspace_id=WORKSPACE, file_name="a.pdf", status="running"))
-    response = client.delete("/session")
-    assert (response.status_code, response.json()["detail"]) == (409, sessions.BUSY)
-    assert count(owner, WebSession, workspace_id=WORKSPACE) == 1
+def orphans(owner) -> int:
+    """Rows of a web session's workspace whose session no longer exists (the sample aside)."""
+    with Session(owner) as s:
+        return s.scalar(
+            text(
+                "SELECT count(*) FROM (SELECT workspace_id FROM documents UNION ALL "
+                "SELECT workspace_id FROM chunks UNION ALL SELECT workspace_id FROM "
+                "embedding_cache UNION ALL SELECT workspace_id FROM ingest_jobs) AS rows "
+                "WHERE workspace_id LIKE 'web-%' AND workspace_id <> :sample AND workspace_id "
+                "NOT IN (SELECT workspace_id FROM web_sessions)"
+            ),
+            {"sample": SAMPLE},
+        )
+
+
+def test_a_delete_during_an_upload_ends_the_session_and_the_sweep_removes_it_after_the_job(
+    visitor, tmp_path, owner, web_factory, folder
+) -> None:
+    stored_as_owner(owner, tmp_path, "eval-golden")
+    mine, headers = start(visitor)
+    saved = jobs.save_upload(io.BytesIO(PDF), "slow.pdf", folder)
+    job_id = sessions.start_upload(web_factory, mine, saved.name)  # in progress
+    response = visitor.delete("/session", headers=headers)
+    assert (response.status_code, response.json()) == (
+        202,
+        {"deleted": False, "detail": sessions.DELETE_PENDING},
+    )
+    assert count(owner, WebSession, workspace_id=mine) == 1  # recorded, not yet deleted
+    later = sessions.utc_now() + SECOND
+    assert sessions.sweep(web_factory, later).sessions_deleted == 0  # the job still runs
+    jobs.run_job(
+        job_id,
+        saved,
+        mine,
+        session_factory=web_factory,
+        embedder=FakeEmbedder(),
+        encoder=WordEncoder(),
+    )  # the upload finishes and stores its file
+    assert job(owner, job_id).status == "done"
+    assert count(owner, Chunk, workspace_id=mine) > 0
+    spend = len(ledger(owner))
+    assert sessions.sweep(web_factory, later).sessions_deleted == 1
+    assert all(count(owner, m, workspace_id=mine) == 0 for m in ROWS)
+    assert orphans(owner) == 0
+    assert count(owner, Chunk, workspace_id="eval-golden") > 0
+    assert len(ledger(owner)) == spend and spend > 0  # the job's spend is kept
+
+
+def test_a_session_asked_to_be_deleted_refuses_uploads_questions_and_a_second_delete(
+    visitor, owner, web_factory
+) -> None:
+    mine, headers = start(visitor)
+    sessions.start_upload(web_factory, mine, "slow.pdf")  # in progress
+    assert visitor.delete("/session", headers=headers).status_code == 202
+    for response in (
+        visitor.post("/uploads", files={"file": ("b.pdf", io.BytesIO(PDF), "x")}, headers=headers),
+        visitor.post("/questions", json={"question": "Members?"}, headers=headers),
+        visitor.post("/questions", json={"question": "M?", "source": "sample"}, headers=headers),
+        visitor.get("/jobs/1", headers=headers),
+        visitor.delete("/session", headers=headers),
+    ):
+        assert (response.status_code, response.json()["detail"]) == (401, sessions.SESSION_ENDED)
+    assert count(owner, IngestJob, workspace_id=mine) == 1  # no new job
+    with Session(owner) as s:
+        used = s.scalar(select(WebSession.questions_used).where(WebSession.workspace_id == mine))
+    assert used == 0
+
+
+def test_a_request_past_the_token_check_when_the_delete_lands_is_still_refused(
+    owner, web_factory
+) -> None:
+    """The quota checks look at the session's own end time under its row lock, so an upload or
+    question whose token was checked just before the delete cannot slip in after it."""
+    sessions.start_upload(web_factory, WORKSPACE, "slow.pdf")
+    now = sessions.utc_now()
+    assert sessions.delete_session(web_factory, WORKSPACE, now) is False
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.start_upload(web_factory, WORKSPACE, "late.pdf", now)
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.start_question(web_factory, WORKSPACE, now)
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.delete_session(web_factory, WORKSPACE, now)
+    assert count(owner, IngestJob, workspace_id=WORKSPACE) == 1
+
+
+def test_at_the_api_a_request_past_the_token_check_when_the_delete_lands_is_refused(
+    client, owner, web_factory, folder
+) -> None:
+    """The client's token check is bypassed, as if the delete landed just after it."""
+    store(folder, "mine.txt", b"The cooperative counted 41 members.", web_factory)
+    sessions.start_upload(web_factory, WORKSPACE, "slow.pdf")  # in progress
+    assert sessions.delete_session(web_factory, WORKSPACE, sessions.utc_now()) is False
+    jobs_before = count(owner, IngestJob)
+    for response in (post(client, "late.pdf", PDF), ask(client)):
+        assert (response.status_code, response.json()["detail"]) == (401, sessions.SESSION_ENDED)
+    assert count(owner, IngestJob) == jobs_before
+    assert not list(folder.glob("*.pdf"))  # the refused upload's file is not kept
+
+
+def test_a_delete_with_no_upload_in_progress_is_immediate(owner, web_factory) -> None:
+    assert sessions.delete_session(web_factory, WORKSPACE, sessions.utc_now()) is True
+    assert count(owner, WebSession) == 0
+
+
+@pytest.mark.parametrize("workspace", [SAMPLE, "eval-golden", "redteam-a", "web-short"])
+def test_the_visitor_s_delete_refuses_any_other_workspace(owner, web_factory, workspace) -> None:
+    with pytest.raises(ValueError):
+        sessions.delete_session(web_factory, workspace, sessions.utc_now())
 
 
 def test_an_upload_arriving_during_a_delete_waits_and_is_then_refused(

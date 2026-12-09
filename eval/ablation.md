@@ -3578,7 +3578,9 @@ it at once. A sweep runs when the API starts and every 10 minutes. For each expi
 deletes the workspace's documents, chunks and embedding-cache rows, then the session's job and
 session rows. The sweep and the delete button share one delete, which refuses any workspace
 whose id does not start with `web-`, and refuses the sample's workspace. The raw uploaded file is
-not kept: it is deleted when its job ends, whether the job succeeded or failed.
+not kept: it is deleted when its job ends, whether the job succeeded or failed. A delete asked
+for while an upload is in progress is recorded and finished by the sweep (below, "A delete while
+an upload is in progress").
 
 **E. CSV: read as plain table text.** A CSV file goes through the existing pipeline like any other
 text:
@@ -3677,6 +3679,26 @@ cache, so uploading the same file again does not pay twice for them.
   reservation errs high. Each answer is settled afterwards to the cost the reply reports, so the
   approximation moves only how much of the cap a call holds while it runs, never what is
   recorded as spent.
+
+### A delete while an upload is in progress
+
+The delete button is never refused because a file is still being processed. Deleting at once
+would let the running job store its file afterwards, under a session that no longer exists,
+where no sweep would find it. So:
+
+- **The session is recorded as asked to be deleted** by ending it at once: its end time is set
+  to the moment of the request. No new column is needed: an ended session is exactly what the
+  token check, the quota checks and the sweep already look for.
+- **Its token stops working at once.** The session accepts no new upload, no question (on its
+  own files or the sample) and no second delete. The quota checks also read the session's end
+  time under its row lock, so a request whose token was checked just before the delete cannot
+  slip in after it.
+- **The visitor is told plainly:** "A file is still being processed. Your session has ended
+  now, and your files will be removed once that upload finishes: at most ten minutes after it."
+  The ten minutes are the sweep's interval.
+- **The upload already running is left to finish.** Its rows are stored and then deleted with
+  the rest by the sweep's first round after the job has ended, so no row is left without its
+  session. Its spend stays in the ledger.
 
 ### Secrets
 
@@ -3949,10 +3971,18 @@ No model or embedding call was made and nothing was spent.
 - **The shared delete was tightened.** It was two transactions; a failure between them could
   have left a session row without its files, or files without their session. It is now one
   transaction with the session's row locked: the documents, chunks and cache rows first, then
-  the job and session rows. It also refuses while an upload is queued or running, because the
-  job would store its file after the delete and leave rows that no sweep finds. The endpoint
-  says so in plain words; the sweep skips such a session and deletes it at a later round.
-  Deleting a session that is already gone does nothing.
+  the job and session rows. The sweep's delete waits while an upload is queued or running,
+  because the job would store its file after the delete and leave rows that no sweep finds;
+  the sweep skips such a session and deletes it at a later round. Deleting a session that is
+  already gone does nothing.
+- **A delete during an upload** is not refused: the session is ended at once and the sweep
+  deletes it once the job has finished (above, "A delete while an upload is in progress").
+  The endpoint answers 202 with that plain message. Tests: a delete during an upload, then the
+  sweep removing the session only after the job has stored its file, with the job's rows gone
+  and no row of a web session left without its session; an ended session refusing uploads,
+  questions on either source, job status and a second delete; an upload or question already
+  past the token check refused under the row lock; an immediate delete with no upload; any
+  other workspace refused.
 - **Tests:** 26 more, all free. They cover:
   - the own files by default and the sample on request, each alone, and the sample asked
     before any upload;

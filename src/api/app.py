@@ -9,7 +9,8 @@ Endpoints so far:
   background. Answers at once with the job's id.
 - ``GET /jobs/{job_id}``: the job's status and progress in pages, and the plain reason if it
   failed. A session sees only its own jobs.
-- ``DELETE /session``: delete the session's own files and rows at once (the sweep's delete).
+- ``DELETE /session``: delete the session's own files and rows at once (the sweep's delete);
+  while an upload is in progress, end the session at once and leave the delete to the sweep.
 - ``POST /questions``: answer a question with the measured pipeline (``PIPELINE_SETTINGS``
   from src/ask.py, imported, not copied), from the session's own files or, if the question
   asks for it, from the sample document; never both. The answer, each claim, each passage and
@@ -169,6 +170,12 @@ async def limit_reached(request: Request, exc: LimitReached) -> JSONResponse:
     return JSONResponse(status_code=429, content={"detail": str(exc)})
 
 
+@app.exception_handler(SessionInvalid)
+async def session_invalid(request: Request, exc: SessionInvalid) -> JSONResponse:
+    """A session that ended between the token check and the quota check (a delete landed)."""
+    return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+
 @app.exception_handler(Exception)
 async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     log.error("request failed (%s)", type(exc).__name__)
@@ -198,6 +205,7 @@ def upload(
     background: BackgroundTasks,
     workspace: Workspace,
     state: State,
+    now: Now,
 ) -> dict[str, object]:
     try:
         saved = save_upload(file.file, file.filename, state.upload_folder)
@@ -205,7 +213,7 @@ def upload(
         too_large = "too large" in str(exc)
         raise HTTPException(status_code=413 if too_large else 400, detail=str(exc)) from None
     try:
-        job_id = sessions.start_upload(state.session_factory, workspace, saved.name)
+        job_id = sessions.start_upload(state.session_factory, workspace, saved.name, now)
     except BaseException:
         saved.path.unlink(missing_ok=True)
         raise
@@ -366,12 +374,14 @@ def ask(body: Question, workspace: Workspace, state: State, now: Now) -> dict[st
 
 
 @app.delete("/session")
-def delete_session(workspace: Workspace, state: State) -> dict[str, object]:
-    """Delete the session's own workspace and its rows at once, with the sweep's own delete.
-    The workspace comes from the token only, so no other workspace can be named; the spend
-    ledger is kept. The token stops working."""
-    try:
-        sessions.delete_workspace(state.session_factory, workspace)
-    except sessions.WorkspaceBusy as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
-    return {"deleted": True}
+def delete_session(workspace: Workspace, state: State, now: Now) -> JSONResponse:
+    """Delete the session's own workspace and its rows at once, with the sweep's own delete
+    (200). While an upload is in progress the session is ended at once and the sweep deletes it
+    once the upload has finished (202, with a plain message). Either way the token stops
+    working. The workspace comes from the token only, so no other workspace can be named; the
+    spend ledger is kept."""
+    if sessions.delete_session(state.session_factory, workspace, now):
+        return JSONResponse(status_code=200, content={"deleted": True})
+    return JSONResponse(
+        status_code=202, content={"deleted": False, "detail": sessions.DELETE_PENDING}
+    )
