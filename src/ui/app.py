@@ -237,7 +237,7 @@ def ask(ss, question: str, source: str) -> None:
 
     def asking() -> None:
         token = ensure_session(ss)
-        ss.answer = {"question": question, "reply": ss.api.ask(token, question, source)}
+        ss.answer = {"reply": ss.api.ask(token, question, source)}
 
     act(ss, asking)
     st.rerun()
@@ -248,7 +248,6 @@ def answer_section(ss) -> None:
         return
     reply = ss.answer["reply"]
     st.subheader("Answer")
-    st.text(str(ss.answer["question"]))
     st.text(str(reply.get("answer", "")))
     if reply.get("abstained"):
         st.text(ABSTAINED)

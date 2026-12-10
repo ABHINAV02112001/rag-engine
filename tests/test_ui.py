@@ -196,7 +196,6 @@ def test_links_images_and_tags_from_the_api_are_shown_as_plain_text_only() -> No
         "passage",
         "file",
         "location",
-        "question",
         "uploaded name",
         "refusal",
     ):
@@ -281,6 +280,16 @@ def test_a_file_refused_by_its_job_shows_the_job_s_plain_reason() -> None:
 
 
 # --- questions ------------------------------------------------------------------------------
+
+
+def test_the_answer_area_shows_the_answer_but_not_the_question() -> None:
+    at = page(FakeApi())
+    at.text_input[0].input("What did it count, exactly?")
+    button(at, "Ask about my files").click().run()
+    shown = texts(at)
+    assert "The cooperative counted 41 members." in shown  # the answer is shown
+    assert not any("What did it count, exactly?" in value for value in shown)
+    assert at.text_input[0].value == "What did it count, exactly?"  # only in the input box
 
 
 def test_each_claim_is_shown_beside_its_passage_with_the_file_name_and_pages() -> None:
