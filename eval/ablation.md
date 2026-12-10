@@ -4247,3 +4247,28 @@ No model or embedding call was made and nothing was spent.
   limit held and only the packing got worse; a test now checks that no chunk could have taken
   the next row. Equivalent: a header taken from a single row gives the same one chunk, with the
   same text and range, as that row taken as a row.
+
+### Decision: the browser UI in React instead of Streamlit (a departure from the written plan)
+
+The written plan built the browser UI in Streamlit, and it was built and tested that way
+(`src/ui/app.py`, `tests/test_ui.py`, `.streamlit/config.toml`). It is to be replaced by a React
+app, because the aim is an interface that looks like a professional product, and Streamlit's
+fixed page layout and widgets give the look of a data demo that its theme settings cannot change
+enough. **The Streamlit UI and its tests are replaced:** they stay in use until the React app
+covers everything they do and its tests prove the same rules, and are then removed. The display
+rules do not change: everything from the API and from an uploaded file is shown as plain text,
+nothing in it is clickable, and nothing is loaded on its own. Decided on 2026-12-09. The
+step-by-step plan, the stack and the five display guards (lint rules, a dependency allowlist,
+rendering tests with hostile text, a Content-Security-Policy header pinned by a test, and the
+checks by eye in a browser) were fixed before any React code was written.
+
+**The visitor-address header goes with Streamlit.** The API believes `X-Visitor-Address` only
+from a loopback connection, because today only the Streamlit server, on the same machine, talks
+to it. With React the browser talks to the API directly, so the header is no longer needed, and
+keeping it would be a hole: behind a proxy on the same machine every request arrives from
+loopback, and any visitor could send a made-up address with each new session and escape the
+limit of 5 sessions per address. The API then counts the connection's own address (behind a
+proxy, the proxy's forwarded address, trusted only from the proxy).
+
+The measured pipeline, the API's endpoints and replies, the quotas, the spend caps and the stored
+data are not changed by this decision.
