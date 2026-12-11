@@ -14,7 +14,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -231,3 +231,7 @@ __marimo__/
 
 # Eval run outputs and the judge cache stay local
 /eval/results/
+
+# The React app: installed packages and built files
+web/node_modules/
+web/dist/
