@@ -61,7 +61,9 @@ const pages = (count: number) => `${count} ${count === 1 ? 'page' : 'pages'}`
 const reasonOf = (error: unknown) => (error instanceof ApiError ? error.message : UNREADABLE)
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
+type Props = { pollMs?: number; disabled?: boolean; disabledReason?: string }
+
+export function Documents({ pollMs = 1000, disabled = false, disabledReason }: Props) {
   const [rows, setRows] = useState<Row[]>([])
   const queue = useRef<{ id: number; file: File }[]>([])
   const running = useRef(false)
@@ -161,7 +163,7 @@ export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setDragging(false)
-    add(event.dataTransfer.files)
+    if (!disabled) add(event.dataTransfer.files)
   }
 
   return (
@@ -172,21 +174,24 @@ export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
 
       <div
         data-testid="drop-zone"
+        aria-disabled={disabled}
+        title={disabled ? disabledReason : undefined}
         onDragOver={(event) => {
           event.preventDefault()
-          setDragging(true)
+          if (!disabled) setDragging(true)
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={onDrop}
         className={cn(
           'flex flex-col items-center gap-3 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors',
           dragging ? 'border-primary bg-muted' : 'border-border',
+          disabled && 'opacity-50',
         )}
       >
         <Upload aria-hidden className="size-6 text-muted-foreground" />
         <p className="text-sm">
           Drop a file here or{' '}
-          <Button variant="outline" size="sm" onClick={() => picker.current?.click()}>
+          <Button variant="outline" size="sm" disabled={disabled} onClick={() => picker.current?.click()}>
             choose one
           </Button>
         </p>
@@ -198,6 +203,7 @@ export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
           aria-label="Choose files to upload"
           className="sr-only"
           tabIndex={-1}
+          disabled={disabled}
           onChange={(event) => {
             add(Array.from(event.target.files ?? []))
             event.target.value = ''
@@ -211,6 +217,7 @@ export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
           ))}
         </ul>
         <p className="text-xs text-muted-foreground">{LIMITS}</p>
+        {disabled && disabledReason && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
       </div>
 
       {rows.length > 0 && (

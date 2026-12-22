@@ -8,8 +8,14 @@
 //
 // The reply types follow src/api/app.py exactly. Each reply is checked against its type before
 // it is used, so a reply of the wrong shape becomes a plain error, never something drawn.
+//
+// The client also keeps what the page shows about the session (its time left and what it has
+// used) and the states the whole page reacts to: the server unreachable, the session ended, a
+// spending limit reached. Screens follow these with subscribe and sessionState.
 
 const TOKEN_KEY = 'rag-session-token'
+const USAGE_KEY = 'rag-session-usage'
+const REQUEST_TIMEOUT_MS = 180_000
 const TOKEN_HEADER = 'X-Session-Token'
 
 // Said in our own words only when the API's own cannot be had.
@@ -68,6 +74,13 @@ export const MAX_PDF_PAGES = 200
 export const MAX_FILES = 5
 export const TYPE_NOT_ACCEPTED = 'This file type is not accepted. Accepted file types: PDF, Word (.docx), plain text (.txt), Markdown (.md), HTML and CSV.'
 export const TOO_LARGE = 'The file is too large. The limit is 20 MB.'
+// The session's other limits and the spending caps, in the API's words (src/api/sessions.py),
+// so the page can show its meters and recognise a cap. Pinned by tests/test_api.py too.
+export const MAX_QUESTIONS = 30
+export const FILES_USED = 'This session has used its 5 files.'
+export const QUESTIONS_USED = 'This session has used its 30 questions.'
+export const DAILY_CAP_REACHED = 'The demo has reached its spending limit for today. Please come back tomorrow.'
+export const TOTAL_CAP_REACHED = 'The demo has reached its spending limit and is paused.'
 const MAX_NAME_CHARACTERS = 200
 
 /** The file's name as the API cleans it before reading its extension (display_name): no
@@ -116,8 +129,88 @@ function keepToken(token: string | null) {
   }
 }
 
+// --- what the page shows about the session -------------------------------------------------
+
+/** What this tab's session has used, counted here as the API counts it: a file once its job is
+ * created, a question once the API has started on it. The API keeps the real count and refuses
+ * past it; these numbers only draw the meters. */
+export type Usage = { expiresAt: string; files: number; questions: number }
+
+export type SessionState = {
+  usage: Usage | null // null: no session
+  unreachable: boolean // the last request got no reply at all
+  ended: boolean // the API refused the session's token: it has ended or expired
+  capReached: string | null // the API's words for a spending limit reached
+}
+
+function readUsage(): Usage | null {
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(USAGE_KEY) ?? 'null')
+    if (
+      isObject(value) &&
+      isString(value.expiresAt) &&
+      isCount(value.files) &&
+      isCount(value.questions)
+    ) {
+      return { expiresAt: value.expiresAt, files: value.files, questions: value.questions }
+    }
+  } catch {
+    // Unreadable or refused: the meters start again from nothing.
+  }
+  return null
+}
+
+function writeUsage(usage: Usage | null) {
+  try {
+    if (usage === null) sessionStorage.removeItem(USAGE_KEY)
+    else sessionStorage.setItem(USAGE_KEY, JSON.stringify(usage))
+  } catch {
+    // Kept in memory only.
+  }
+}
+
+const startingState = (): SessionState => ({
+  usage: storedToken() === null ? null : readUsage(),
+  unreachable: false,
+  ended: false,
+  capReached: null,
+})
+
+let state: SessionState = startingState()
+const listeners = new Set<() => void>()
+
+function setState(change: Partial<SessionState>) {
+  state = { ...state, ...change }
+  for (const listener of listeners) listener()
+}
+
+/** For useSyncExternalStore: call `listener` whenever the session state changes. */
+export function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+export function sessionState(): SessionState {
+  return state
+}
+
+/** Start again from what this tab has kept: the banners cleared. */
+export function resetSessionState() {
+  state = startingState()
+  for (const listener of listeners) listener()
+}
+
+function count(kind: 'files' | 'questions') {
+  if (state.usage === null) return
+  const usage = { ...state.usage, [kind]: state.usage[kind] + 1 }
+  writeUsage(usage)
+  setState({ usage })
+}
+
 export function forgetSession() {
   keepToken(null)
+  writeUsage(null)
+  setState({ usage: null })
 }
 
 // --- checking replies -----------------------------------------------------------------------
@@ -182,10 +275,14 @@ async function send<T>(
   if (typeof body === 'string') headers['Content-Type'] = 'application/json'
   let response: Response
   try {
-    response = await fetch(path, { method, headers, body, credentials: 'same-origin' })
+    // Given up after 180 seconds, above the answer model's own 120-second limit.
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    response = await fetch(path, { method, headers, body, credentials: 'same-origin', signal })
   } catch {
+    setState({ unreachable: true })
     throw new ApiError(0, UNREACHABLE)
   }
+  if (state.unreachable) setState({ unreachable: false })
   let reply: unknown = undefined
   try {
     reply = await response.json()
@@ -194,6 +291,7 @@ async function send<T>(
   }
   if (!response.ok) {
     const detail = isObject(reply) && isString(reply.detail) ? reply.detail : null
+    if (detail === DAILY_CAP_REACHED || detail === TOTAL_CAP_REACHED) setState({ capReached: detail })
     throw new ApiError(response.status, detail ?? UNREADABLE)
   }
   if (!check(reply)) throw new ApiError(response.status, UNREADABLE)
@@ -204,6 +302,9 @@ async function send<T>(
 export async function startSession(): Promise<string> {
   const reply = await send('POST', '/sessions', isSession)
   keepToken(reply.token)
+  const usage = { expiresAt: reply.expires_at, files: 0, questions: 0 }
+  writeUsage(usage)
+  setState({ usage, ended: false })
   return reply.token
 }
 
@@ -232,16 +333,21 @@ async function withSession<T>(
   try {
     return await send(method, path, check, { body, token })
   } catch (error) {
-    if (error instanceof ApiError && error.sessionEnded && storedToken() === token) forgetSession()
+    if (error instanceof ApiError && error.sessionEnded && storedToken() === token) {
+      forgetSession()
+      setState({ ended: true })
+    }
     throw error
   }
 }
 
 /** POST /uploads: send one file; its job runs on the server. */
-export function uploadFile(file: File): Promise<UploadReply> {
+export async function uploadFile(file: File): Promise<UploadReply> {
   const form = new FormData()
   form.append('file', file, file.name)
-  return withSession('POST', '/uploads', isUpload, form)
+  const reply = await withSession('POST', '/uploads', isUpload, form)
+  count('files') // the job is created: the file counts, even if the job later fails
+  return reply
 }
 
 /** GET /jobs/{id}: the upload job's status and progress in pages. */
@@ -250,8 +356,16 @@ export function getJob(jobId: number): Promise<JobReply> {
 }
 
 /** POST /questions: ask about the session's own files, or the sample document. */
-export function askQuestion(question: string, source: Source): Promise<AnswerReply> {
-  return withSession('POST', '/questions', isAnswer, JSON.stringify({ question, source }))
+export async function askQuestion(question: string, source: Source): Promise<AnswerReply> {
+  try {
+    const reply = await withSession('POST', '/questions', isAnswer, JSON.stringify({ question, source }))
+    count('questions')
+    return reply
+  } catch (error) {
+    // A model that failed (502) was asked after the question was counted.
+    if (error instanceof ApiError && error.status === 502) count('questions')
+    throw error
+  }
 }
 
 /** DELETE /session: delete the session's files and rows. With no session there is nothing to
@@ -262,10 +376,14 @@ export async function deleteSession(): Promise<DeleteReply | null> {
   try {
     const reply = await send('DELETE', '/session', isDelete, { token })
     forgetSession() // deleted, or ended with the delete to follow: the token stops working
+    setState({ ended: false })
     return reply
   } catch (error) {
     // An ended session is gone already; any other failure keeps the token, to try again.
-    if (error instanceof ApiError && error.sessionEnded) forgetSession()
+    if (error instanceof ApiError && error.sessionEnded) {
+      forgetSession()
+      setState({ ended: true })
+    }
     throw error
   }
 }

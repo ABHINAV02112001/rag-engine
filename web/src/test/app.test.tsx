@@ -5,12 +5,9 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import App from '@/App'
 import { MAX_UPLOAD_BYTES, TOO_LARGE, TYPE_NOT_ACCEPTED, UNREACHABLE, UNREADABLE, type JobReply } from '@/api'
-import { installFakeApi, type FakeReplies, type FakeReply } from './hostile'
+import { gate, installFakeApi, sessionReply, type FakeReplies, type FakeReply } from './hostile'
 
-const SESSION: FakeReply = {
-  status: 201,
-  body: { token: 'tab-token', expires_at: '2026-12-21T13:00:00+00:00' },
-}
+const SESSION = sessionReply()
 const queued = (jobId: number): FakeReply => ({ status: 202, body: { job_id: jobId, status: 'queued' } })
 const job = (change: Partial<JobReply> = {}): FakeReply => ({
   status: 200,
@@ -25,20 +22,6 @@ const job = (change: Partial<JobReply> = {}): FakeReply => ({
   } satisfies JobReply,
 })
 const refusal = (status: number, detail: string): FakeReply => ({ status, body: { detail } })
-
-// Replies the test hands out one at a time, once each request has arrived.
-function gate() {
-  const waiting: ((reply: FakeReply) => void)[] = []
-  return {
-    answer: () => new Promise<FakeReply>((resolve) => waiting.push(resolve)),
-    get pending() {
-      return waiting.length
-    },
-    release(reply: FakeReply) {
-      waiting.shift()!(reply)
-    },
-  }
-}
 
 const pdf = (name = 'report.pdf') => new File(['%PDF-1.7'], name, { type: 'application/pdf' })
 const row = (name: string) => screen.getByRole('listitem', { name })

@@ -47,7 +47,7 @@ function fakeFetch(replies: Record<string, FakeReply | FakeReply[]>) {
 
 const SESSION = (token: string): FakeReply => ({
   status: 201,
-  body: { token, expires_at: '2026-12-21T13:00:00+00:00' },
+  body: { token, expires_at: new Date(Date.now() + 86_400_000).toISOString() },
 })
 const JOB = HOSTILE_REPLIES['GET /jobs/1'] as FakeReply
 const file = () => new File(['text'], 'notes.txt', { type: 'text/plain' })

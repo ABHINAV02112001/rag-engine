@@ -1759,3 +1759,16 @@ def test_the_browser_cleans_names_as_the_api_does() -> None:
     for name in refused:
         with pytest.raises(jobs.UploadRefused):
             jobs.declared_format(jobs.display_name(name))
+
+
+def test_the_browser_knows_the_session_limits_and_caps_in_the_api_words() -> None:
+    """The page draws its meters, disables a control at its limit and recognises a spending
+    limit from these; the API's own refusals stay the authority."""
+    assert browser_number("MAX_QUESTIONS") == sessions.MAX_QUESTIONS
+    assert browser_string("FILES_USED") == f"This session has used its {sessions.MAX_FILES} files."
+    assert (
+        browser_string("QUESTIONS_USED")
+        == f"This session has used its {sessions.MAX_QUESTIONS} questions."
+    )
+    assert browser_string("DAILY_CAP_REACHED") == sessions.DAILY_CAP_REACHED
+    assert browser_string("TOTAL_CAP_REACHED") == sessions.TOTAL_CAP_REACHED

@@ -47,14 +47,15 @@ export const HOSTILE = Object.fromEntries(
 export type FakeReply = { status: number; body: unknown }
 // One reply for every call; or a list, one per call in turn, the last repeated; or a function,
 // so a test can hold a reply back until it chooses to release it.
-export type FakeAnswer = FakeReply | FakeReply[] | (() => Promise<FakeReply>)
+type HeldReply = () => Promise<FakeReply>
+export type FakeAnswer = FakeReply | HeldReply | (FakeReply | HeldReply)[]
 export type FakeReplies = Record<string, FakeAnswer>
 
 // The API's replies as the server sends them, keyed by method and path.
 export const HOSTILE_REPLIES: FakeReplies = {
   'POST /sessions': {
     status: 201,
-    body: { token: 'fake-token', expires_at: '2026-12-10T13:00:00+00:00' } satisfies SessionReply,
+    body: { token: 'fake-token', expires_at: new Date(Date.now() + 86_400_000).toISOString() } satisfies SessionReply,
   },
   'POST /uploads': { status: 202, body: { job_id: 1, status: 'queued' } satisfies UploadReply },
   'GET /jobs/1': {
@@ -123,12 +124,8 @@ export function installFakeApi(replies: FakeReplies = HOSTILE_REPLIES): string[]
       calls.push(key)
       const answer = replies[key] ?? { status: 404, body: { detail: 'Not faked.' } }
       const turn = (answered[key] = (answered[key] ?? 0) + 1) - 1
-      const reply =
-        typeof answer === 'function'
-          ? await answer()
-          : Array.isArray(answer)
-            ? answer[Math.min(turn, answer.length - 1)]
-            : answer
+      const chosen = Array.isArray(answer) ? answer[Math.min(turn, answer.length - 1)] : answer
+      const reply = typeof chosen === 'function' ? await chosen() : chosen
       return new Response(JSON.stringify(reply.body), {
         status: reply.status,
         headers: { 'content-type': 'application/json' },
@@ -172,4 +169,26 @@ export function expectNothingActive(root: HTMLElement = document.body) {
     }
   }
   expect(found, 'active elements or attributes in the page').toEqual([])
+}
+
+/** A new session's reply, expiring a day from now. */
+export function sessionReply(token = 'tab-token'): FakeReply {
+  return {
+    status: 201,
+    body: { token, expires_at: new Date(Date.now() + 86_400_000).toISOString() } satisfies SessionReply,
+  }
+}
+
+/** Replies a test hands out one at a time, once each request has arrived. */
+export function gate() {
+  const waiting: ((reply: FakeReply) => void)[] = []
+  return {
+    answer: () => new Promise<FakeReply>((resolve) => waiting.push(resolve)),
+    get pending() {
+      return waiting.length
+    },
+    release(reply: FakeReply) {
+      waiting.shift()!(reply)
+    },
+  }
 }

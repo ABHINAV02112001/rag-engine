@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import App from '@/App'
+import { resetSessionState } from '@/api'
 import {
   HOSTILE,
   HOSTILE_REPLIES,
@@ -129,8 +131,56 @@ describe('the screens, with hostile text in every field they receive', () => {
     expectNothingActive()
   })
 
-  // The asking screen does not exist yet. When it does, it is tested here, with every field
-  // it receives: the answer, each claim, each passage's file name, location and text, the
-  // question's refusal and the delete's pending message.
-  test.todo('the asking and answer screens show every field they receive exactly, with nothing active')
+  test("an answer: the answer, each claim and every passage's file name, location and text, shown exactly", async () => {
+    installFakeApi()
+    const user = userEvent.setup()
+    render(<App pollMs={1} />)
+    await user.type(screen.getByRole('textbox', { name: 'Your question' }), 'q')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+    await waitFor(() => expectShownExactly(['answer', 'claim1', 'claim2', 'passage1FileName', 'passage1Location', 'passage1Text']))
+    expectNothingActive()
+    // The passage no claim cites is listed with every passage the answer was given.
+    await user.click(screen.getByRole('button', { name: /passages the answer was given/ }))
+    expectShownExactly(['passage2FileName', 'passage2Location', 'passage2Text'])
+    // Unfolding a passage changes nothing in what is shown.
+    for (const button of screen.queryAllByRole('button', { name: 'Show all' })) await user.click(button)
+    expectShownExactly(['answer', 'claim1', 'claim2', 'passage1Text', 'passage2Text'])
+    expectNothingActive()
+  })
+
+  test("a refused question: the API's reason next to Ask, shown exactly", async () => {
+    installFakeApi(REFUSAL_REPLIES)
+    const user = userEvent.setup()
+    render(<App pollMs={1} />)
+    await user.type(screen.getByRole('textbox', { name: 'Your question' }), 'q')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+    await waitFor(() => expectShownExactly(['questionRefused']))
+    expectNothingActive()
+  })
+
+  test("a delete during an upload: the API's message in the dialog, shown exactly", async () => {
+    installFakeApi(REFUSAL_REPLIES)
+    sessionStorage.setItem('rag-session-token', 'held')
+    sessionStorage.setItem(
+      'rag-session-usage',
+      JSON.stringify({ expiresAt: new Date(Date.now() + 3_600_000).toISOString(), files: 0, questions: 0 }),
+    )
+    resetSessionState()
+    const user = userEvent.setup()
+    render(<App pollMs={1} />)
+    await user.click(screen.getByRole('button', { name: 'Delete session' }))
+    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expectShownExactly(['deletePending']))
+    // The dialog is drawn outside the page's container: the whole body is checked.
+    expectNothingActive(document.body)
+  })
+
+  test('every field the fake API sends is covered by a screen test above', () => {
+    const covered: Field[] = [
+      'uploadName', 'jobFileName', 'jobError', 'uploadRefused', 'answer', 'claim1', 'claim2',
+      'passage1FileName', 'passage1Location', 'passage1Text', 'passage2FileName',
+      'passage2Location', 'passage2Text', 'questionRefused', 'deletePending',
+    ]
+    expect([...covered].sort()).toEqual([...ALL_FIELDS].sort())
+  })
 })
