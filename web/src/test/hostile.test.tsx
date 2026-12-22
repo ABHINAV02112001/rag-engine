@@ -1,5 +1,6 @@
-import { render } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, test } from 'vitest'
+import App from '@/App'
 import {
   HOSTILE,
   HOSTILE_REPLIES,
@@ -9,6 +10,7 @@ import {
   expectShownExactly,
   hostileFile,
   installFakeApi,
+  type FakeReply,
   type Field,
 } from './hostile'
 
@@ -57,7 +59,7 @@ describe('the hostile-render harness', () => {
   })
 
   test('the file being uploaded keeps its hostile name', () => {
-    expect(hostileFile().name).toBe(HOSTILE.uploadName)
+    expect(hostileFile().name).toBe(`${HOSTILE.uploadName}.txt`)
   })
 
   test('the fake API answers each call the app makes with its hostile reply', async () => {
@@ -78,5 +80,57 @@ describe('the hostile-render harness', () => {
     expectNothingActive()
   })
 
-  test.todo('each screen shows every field it receives exactly, with nothing active in the page')
+})
+
+// The screens themselves, against the fake API. The hostile file is dropped on the page, as a
+// visitor could, rather than picked through the file dialog.
+function dropHostileFile() {
+  fireEvent.drop(screen.getByTestId('drop-zone'), { dataTransfer: { files: [hostileFile()] } })
+}
+
+function held() {
+  let release: () => void = () => {}
+  const released = new Promise<void>((resolve) => (release = resolve))
+  return { released, release: () => release() }
+}
+
+describe('the screens, with hostile text in every field they receive', () => {
+  test('the first view, before anything is uploaded: nothing active in the page', () => {
+    installFakeApi()
+    render(<App pollMs={1} />)
+    expectNothingActive()
+  })
+
+  test("uploading: the visitor's file name, then the API's name and the job's reason, shown exactly", async () => {
+    const upload = held()
+    installFakeApi({
+      ...HOSTILE_REPLIES,
+      'POST /uploads': async () => {
+        await upload.released
+        return HOSTILE_REPLIES['POST /uploads'] as FakeReply
+      },
+    })
+    render(<App pollMs={1} />)
+    dropHostileFile()
+    // While it is being sent, the row shows the name from the visitor's own computer.
+    await waitFor(() => expectShownExactly(['uploadName']))
+    expectNothingActive()
+    upload.release()
+    // Once the job reports, its name and its reason (the job failed) are the API's.
+    await waitFor(() => expectShownExactly(['jobFileName', 'jobError']))
+    expectNothingActive()
+  })
+
+  test("a refused upload: the API's reason and the file's name, shown exactly", async () => {
+    installFakeApi(REFUSAL_REPLIES)
+    render(<App pollMs={1} />)
+    dropHostileFile()
+    await waitFor(() => expectShownExactly(['uploadName', 'uploadRefused']))
+    expectNothingActive()
+  })
+
+  // The asking screen does not exist yet. When it does, it is tested here, with every field
+  // it receives: the answer, each claim, each passage's file name, location and text, the
+  // question's refusal and the delete's pending message.
+  test.todo('the asking and answer screens show every field they receive exactly, with nothing active')
 })

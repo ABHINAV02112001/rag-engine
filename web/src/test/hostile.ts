@@ -3,6 +3,7 @@
 // checks that prove it did not. Screens are tested against this: they render with the fake API
 // installed, and must show every value exactly while the page holds nothing active.
 import { expect, vi } from 'vitest'
+import type { AnswerReply, DeleteReply, JobReply, SessionReply, UploadReply } from '@/api'
 
 const PAYLOADS = [
   'https://evil.example/bare',
@@ -44,15 +45,18 @@ export const HOSTILE = Object.fromEntries(
 ) as Record<Field, string>
 
 export type FakeReply = { status: number; body: unknown }
-export type FakeReplies = Record<string, FakeReply>
+// One reply for every call; or a list, one per call in turn, the last repeated; or a function,
+// so a test can hold a reply back until it chooses to release it.
+export type FakeAnswer = FakeReply | FakeReply[] | (() => Promise<FakeReply>)
+export type FakeReplies = Record<string, FakeAnswer>
 
 // The API's replies as the server sends them, keyed by method and path.
 export const HOSTILE_REPLIES: FakeReplies = {
   'POST /sessions': {
     status: 201,
-    body: { token: 'fake-token', expires_at: '2026-12-10T13:00:00+00:00' },
+    body: { token: 'fake-token', expires_at: '2026-12-10T13:00:00+00:00' } satisfies SessionReply,
   },
-  'POST /uploads': { status: 202, body: { job_id: 1, status: 'queued' } },
+  'POST /uploads': { status: 202, body: { job_id: 1, status: 'queued' } satisfies UploadReply },
   'GET /jobs/1': {
     status: 200,
     body: {
@@ -62,7 +66,7 @@ export const HOSTILE_REPLIES: FakeReplies = {
       pages_done: 0,
       pages_total: 1,
       error: HOSTILE.jobError,
-    },
+    } satisfies JobReply,
   },
   'POST /questions': {
     status: 200,
@@ -88,9 +92,9 @@ export const HOSTILE_REPLIES: FakeReplies = {
           text: HOSTILE.passage2Text,
         },
       ],
-    },
+    } satisfies AnswerReply,
   },
-  'DELETE /session': { status: 200, body: { deleted: true } },
+  'DELETE /session': { status: 200, body: { deleted: true } satisfies DeleteReply },
 }
 
 // The same API refusing: each refusal carries its message in "detail".
@@ -98,7 +102,10 @@ export const REFUSAL_REPLIES: FakeReplies = {
   ...HOSTILE_REPLIES,
   'POST /uploads': { status: 400, body: { detail: HOSTILE.uploadRefused } },
   'POST /questions': { status: 429, body: { detail: HOSTILE.questionRefused } },
-  'DELETE /session': { status: 202, body: { deleted: false, detail: HOSTILE.deletePending } },
+  'DELETE /session': {
+    status: 202,
+    body: { deleted: false, detail: HOSTILE.deletePending } satisfies DeleteReply,
+  },
 }
 
 // Fields the API sends that are never shown, so they need not be hostile.
@@ -107,13 +114,21 @@ export const NOT_SHOWN = ['token', 'expires_at', 'status']
 /** Replace fetch with the fake API. Returns the "METHOD /path" of every call made. */
 export function installFakeApi(replies: FakeReplies = HOSTILE_REPLIES): string[] {
   const calls: string[] = []
+  const answered: Record<string, number> = {}
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input), 'http://localhost')
       const key = `${(init?.method ?? 'GET').toUpperCase()} ${url.pathname}`
       calls.push(key)
-      const reply = replies[key] ?? { status: 404, body: { detail: 'Not faked.' } }
+      const answer = replies[key] ?? { status: 404, body: { detail: 'Not faked.' } }
+      const turn = (answered[key] = (answered[key] ?? 0) + 1) - 1
+      const reply =
+        typeof answer === 'function'
+          ? await answer()
+          : Array.isArray(answer)
+            ? answer[Math.min(turn, answer.length - 1)]
+            : answer
       return new Response(JSON.stringify(reply.body), {
         status: reply.status,
         headers: { 'content-type': 'application/json' },
@@ -123,9 +138,10 @@ export function installFakeApi(replies: FakeReplies = HOSTILE_REPLIES): string[]
   return calls
 }
 
-/** A file the visitor picks, named with hostile text. */
+/** A file the visitor picks, named with hostile text. It ends in an accepted extension, so the
+ * check before sending lets it through to the screens under test. */
 export function hostileFile(): File {
-  return new File(['plain text'], HOSTILE.uploadName, { type: 'text/plain' })
+  return new File(['plain text'], `${HOSTILE.uploadName}.txt`, { type: 'text/plain' })
 }
 
 /** Each value must appear in the page character for character. */

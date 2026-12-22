@@ -2,8 +2,9 @@ import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
 
-// Each test starts with an empty page and the real fetch.
+// Each test starts with an empty page, the real fetch and no session token.
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  sessionStorage.clear()
 })

@@ -1,0 +1,293 @@
+// The left panel: the drop zone and one row per file. Files are sent one after another, because
+// the API runs one upload job at a time in a session; each row follows its job's progress in
+// pages. Every limit and refusal is the API's: this panel holds no rules of its own, and shows
+// the API's reason in its own words, kept until the visitor dismisses it. File names, from the
+// visitor's computer or from the API, are shown as plain text only.
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+import { Check, CircleAlert, File as AnyFile, FileCode, FileSpreadsheet, FileText, Upload, X } from 'lucide-react'
+import { cn } from 'cn'
+import {
+  ACCEPTED_EXTENSIONS,
+  ApiError,
+  MAX_FILES,
+  MAX_PDF_PAGES,
+  MAX_UPLOAD_MB,
+  UNREADABLE,
+  getJob,
+  refusedBeforeSending,
+  uploadFile,
+} from '@/api'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Progress } from '@/components/ui/progress'
+
+// The type and size are checked before sending, so an obvious refusal comes at once; the API
+// checks them again, and every other limit, itself (src/api/jobs.py, sessions.py).
+const ACCEPT = ACCEPTED_EXTENSIONS.join(',')
+const TYPES = ['PDF', 'Word', 'TXT', 'Markdown', 'HTML', 'CSV']
+const LIMITS = `Up to ${MAX_UPLOAD_MB} MB and ${MAX_PDF_PAGES} pages a file, ${MAX_FILES} files a session.`
+// How long a job is followed through a lost connection before its row says so.
+const MAX_MISSED_CHECKS = 30
+
+type Phase = 'waiting' | 'sending' | 'reading' | 'done' | 'refused'
+
+type Row = {
+  id: number
+  name: string // the visitor's own file name, then the API's once the job reports it
+  phase: Phase
+  pagesDone: number
+  pagesTotal: number | null
+  reason: string | null
+}
+
+const ICONS: Record<string, typeof AnyFile> = {
+  pdf: FileText,
+  docx: FileText,
+  txt: FileText,
+  md: FileText,
+  markdown: FileText,
+  html: FileCode,
+  htm: FileCode,
+  csv: FileSpreadsheet,
+}
+
+function FileIcon({ name }: { name: string }) {
+  const extension = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+  const Icon = ICONS[extension] ?? AnyFile
+  return <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+}
+
+const pages = (count: number) => `${count} ${count === 1 ? 'page' : 'pages'}`
+const reasonOf = (error: unknown) => (error instanceof ApiError ? error.message : UNREADABLE)
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function Documents({ pollMs = 1000 }: { pollMs?: number }) {
+  const [rows, setRows] = useState<Row[]>([])
+  const queue = useRef<{ id: number; file: File }[]>([])
+  const running = useRef(false)
+  const alive = useRef(true)
+  const nextId = useRef(1)
+  const picker = useRef<HTMLInputElement>(null)
+  const [dragging, setDragging] = useState(false)
+
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
+  const update = useCallback((id: number, change: Partial<Row>) => {
+    setRows((current) => current.map((row) => (row.id === id ? { ...row, ...change } : row)))
+  }, [])
+
+  const refuse = useCallback(
+    (id: number, reason: string) => update(id, { phase: 'refused', reason }),
+    [update],
+  )
+
+  // One file: send it, then follow its job until it is done or failed.
+  const process = useCallback(
+    async (id: number, file: File) => {
+      update(id, { phase: 'sending' })
+      let jobId: number
+      try {
+        jobId = (await uploadFile(file)).job_id
+      } catch (error) {
+        refuse(id, reasonOf(error))
+        return error
+      }
+      update(id, { phase: 'reading' })
+      let missed = 0
+      while (alive.current) {
+        try {
+          const job = await getJob(jobId)
+          missed = 0
+          update(id, { name: job.file_name, pagesDone: job.pages_done, pagesTotal: job.pages_total })
+          if (job.status === 'done') return update(id, { phase: 'done' })
+          if (job.status === 'failed') return refuse(id, job.error ?? UNREADABLE)
+        } catch (error) {
+          // A lost connection is waited out for a while; any refusal ends the row at once.
+          if (!(error instanceof ApiError && error.status === 0) || ++missed > MAX_MISSED_CHECKS) {
+            refuse(id, reasonOf(error))
+            return error
+          }
+        }
+        await sleep(pollMs)
+      }
+    },
+    [pollMs, refuse, update],
+  )
+
+  // Works through the queue, one file at a time, until it is empty.
+  const pump = useCallback(async () => {
+    if (running.current) return
+    running.current = true
+    try {
+      while (alive.current && queue.current.length > 0) {
+        const { id, file } = queue.current.shift()!
+        const failure = await process(id, file)
+        if (failure instanceof ApiError && failure.sessionEnded) {
+          // The session is gone, and its files with it: the files still waiting are not sent
+          // into a new session behind the visitor's back.
+          for (const waiting of queue.current.splice(0)) refuse(waiting.id, failure.message)
+        }
+      }
+    } finally {
+      running.current = false
+    }
+  }, [process, refuse])
+
+  const add = useCallback(
+    (files: Iterable<File>) => {
+      const added: Row[] = []
+      for (const file of files) {
+        const id = nextId.current++
+        // A file the API would refuse for its type or size is refused here, and never sent.
+        const reason = refusedBeforeSending(file)
+        if (reason === null) queue.current.push({ id, file })
+        const phase: Phase = reason === null ? 'waiting' : 'refused'
+        added.push({ id, name: file.name, phase, pagesDone: 0, pagesTotal: null, reason })
+      }
+      if (added.length === 0) return
+      setRows((current) => [...current, ...added])
+      void pump()
+    },
+    [pump],
+  )
+
+  const dismiss = (id: number) => setRows((current) => current.filter((row) => row.id !== id))
+
+  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setDragging(false)
+    add(event.dataTransfer.files)
+  }
+
+  return (
+    <section aria-labelledby="documents-heading" className="flex flex-col gap-4">
+      <h2 id="documents-heading" className="text-sm font-semibold">
+        Your documents
+      </h2>
+
+      <div
+        data-testid="drop-zone"
+        onDragOver={(event) => {
+          event.preventDefault()
+          setDragging(true)
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        className={cn(
+          'flex flex-col items-center gap-3 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors',
+          dragging ? 'border-primary bg-muted' : 'border-border',
+        )}
+      >
+        <Upload aria-hidden className="size-6 text-muted-foreground" />
+        <p className="text-sm">
+          Drop a file here or{' '}
+          <Button variant="outline" size="sm" onClick={() => picker.current?.click()}>
+            choose one
+          </Button>
+        </p>
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          accept={ACCEPT}
+          aria-label="Choose files to upload"
+          className="sr-only"
+          tabIndex={-1}
+          onChange={(event) => {
+            add(Array.from(event.target.files ?? []))
+            event.target.value = ''
+          }}
+        />
+        <ul aria-label="Accepted file types" className="flex flex-wrap justify-center gap-1">
+          {TYPES.map((type) => (
+            <li key={type}>
+              <Badge variant="secondary">{type}</Badge>
+            </li>
+          ))}
+        </ul>
+        <p className="text-xs text-muted-foreground">{LIMITS}</p>
+      </div>
+
+      {rows.length > 0 && (
+        <ul aria-label="Uploads" className="flex flex-col gap-2">
+          {rows.map((row) => (
+            <FileRow key={row.id} row={row} onDismiss={() => dismiss(row.id)} />
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function FileRow({ row, onDismiss }: { row: Row; onDismiss: () => void }) {
+  const refused = row.phase === 'refused'
+  return (
+    <li
+      aria-label={row.name}
+      data-phase={row.phase}
+      className={cn(
+        'flex flex-col gap-2 rounded-lg border px-3 py-2',
+        refused ? 'border-destructive/60' : 'border-border',
+      )}
+    >
+      <div className="flex items-center gap-2">
+        <FileIcon name={row.name} />
+        <p className="min-w-0 flex-1 truncate text-sm" title={row.name}>
+          {row.name}
+        </p>
+        {row.phase === 'done' && (
+          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <Check aria-hidden className="size-3.5" />
+            {pages(row.pagesTotal ?? row.pagesDone)}
+          </span>
+        )}
+        {refused && (
+          <Button variant="ghost" size="icon-xs" aria-label="Dismiss" onClick={onDismiss}>
+            <X aria-hidden />
+          </Button>
+        )}
+      </div>
+      <Status row={row} />
+    </li>
+  )
+}
+
+function Status({ row }: { row: Row }) {
+  switch (row.phase) {
+    case 'waiting':
+      return <p className="text-xs text-muted-foreground">Waiting</p>
+    case 'sending':
+      return (
+        <>
+          <Progress value={null} aria-label="Upload progress" />
+          <p className="text-xs text-muted-foreground">Uploading</p>
+        </>
+      )
+    case 'reading': {
+      const total = row.pagesTotal
+      const percent = total ? Math.round((100 * row.pagesDone) / total) : null
+      return (
+        <>
+          <Progress value={percent} aria-label="Upload progress" />
+          <p className="text-xs text-muted-foreground">
+            {total ? `${row.pagesDone} of ${pages(total)}` : 'Reading the file'}
+          </p>
+        </>
+      )
+    }
+    case 'done':
+      return null
+    case 'refused':
+      return (
+        <p role="alert" className="flex items-start gap-1.5 text-xs text-destructive">
+          <CircleAlert aria-hidden className="mt-px size-3.5 shrink-0" />
+          <span>{row.reason}</span>
+        </p>
+      )
+  }
+}

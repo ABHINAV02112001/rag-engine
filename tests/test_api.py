@@ -1692,3 +1692,70 @@ def test_the_api_starts_and_answers_when_the_page_has_not_been_built(
 
 def test_the_real_page_folder_is_web_dist() -> None:
     assert app_module.PAGE_FOLDER == Path(app_module.__file__).resolve().parents[2] / "web" / "dist"
+
+
+# --- the browser's copy of the upload rules ---------------------------------------------------
+
+# The page refuses a file of a type not accepted, or over the size limit, before sending it, so
+# the visitor need not wait for an obvious refusal. The API checks again and is the authority.
+# These tests read the page's copy and fail if it differs from the API's, in either direction.
+BROWSER_CLIENT = Path(__file__).resolve().parents[1] / "web" / "src" / "api.ts"
+
+
+def browser_constant(name: str) -> str:
+    """The value of ``export const NAME = ...`` in the page's client, as written."""
+    found = re.findall(rf"^export const {name} = (.+)$", BROWSER_CLIENT.read_text("utf-8"), re.M)
+    assert len(found) == 1, f"{name} is not defined once in {BROWSER_CLIENT.name}"
+    return found[0].strip()
+
+
+def browser_string(name: str) -> str:
+    value = browser_constant(name)
+    assert value[0] == value[-1] == "'" and "\\" not in value, f"{name} is not a plain string"
+    return value[1:-1]
+
+
+def browser_number(name: str) -> int:
+    value = browser_constant(name)
+    assert value.isdigit(), f"{name} is not a plain number"
+    return int(value)
+
+
+def test_the_browser_accepts_exactly_the_api_extensions() -> None:
+    listed = re.fullmatch(r"\[(.*)\]", browser_constant("ACCEPTED_EXTENSIONS"))
+    assert listed is not None
+    extensions = [item.strip().strip("'") for item in listed.group(1).split(",")]
+    assert sorted(extensions) == sorted(jobs.UPLOAD_FORMATS)
+    assert len(extensions) == len(set(extensions))
+
+
+def test_the_browser_size_limit_is_the_api_limit() -> None:
+    assert browser_constant("MAX_UPLOAD_BYTES") == "MAX_UPLOAD_MB * 2 ** 20"
+    assert browser_number("MAX_UPLOAD_MB") * 2**20 == jobs.MAX_UPLOAD_BYTES
+
+
+def test_the_browser_refuses_in_the_api_words() -> None:
+    assert browser_string("TYPE_NOT_ACCEPTED") == f"This file type is not accepted. {jobs.ACCEPTED}"
+    assert browser_string("TOO_LARGE") == app_module.TOO_LARGE
+    with pytest.raises(jobs.UploadRefused) as type_refused:
+        jobs.declared_format("tool.exe")
+    assert str(type_refused.value) == browser_string("TYPE_NOT_ACCEPTED")
+
+
+def test_the_limits_the_page_shows_are_the_api_limits() -> None:
+    assert browser_number("MAX_PDF_PAGES") == jobs.MAX_PDF_PAGES
+    assert browser_number("MAX_FILES") == sessions.MAX_FILES
+
+
+def test_the_browser_cleans_names_as_the_api_does() -> None:
+    """The page's tests check its name cleaning on these names; here the API's own cleaning
+    gives the same verdicts, so the page refuses none the API would accept."""
+    accepted = ["REPORT.PDF", "notes.markdown", "C:\\docs\\  notes.htm\u200b", "a.tar.csv"]
+    accepted.append("a" * 196 + ".pdfxyz")  # cut at 200 characters, it ends in .pdf
+    refused = ["tool.exe", "README", ".pdf", "a.pdf.", "a.p\u200bdf"]
+    refused.append("a" * 197 + ".pdf")  # cut at 200 characters, it ends in .pd
+    for name in accepted:
+        jobs.declared_format(jobs.display_name(name))
+    for name in refused:
+        with pytest.raises(jobs.UploadRefused):
+            jobs.declared_format(jobs.display_name(name))

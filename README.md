@@ -275,6 +275,12 @@ The file's extension picks the reader and the way of cutting the text:
 | Plain text (`.txt`) | our own reader | fixed pieces, as for PDF | file name |
 | HTML (`.html`, `.htm`) | trafilatura (keeps the article; drops menus, footers, scripts and hidden elements) | along headings; tables kept whole | file name and section |
 | Word (`.docx`) | python-docx (headings, lists, tables, inserted tracked changes; headers and footers set aside) | along headings; tables kept whole | file name and section |
+| CSV (`.csv`) | Python's own `csv` module, strictly (a file that does not parse is refused); each row one line, its cells separated by ` \| ` | whole rows up to 800 tokens, the header row repeated at the top of every chunk | file name and rows, for example `prices.csv, rows 2-41` |
+
+A CSV file is read as text, not as a table of values: a question is answered from the few
+chunks of rows that search finds. **Questions that need a total, an average or a count across
+many rows will not work**, because no calculation is made and most rows are never shown to the
+model.
 
 A section is the path of headings above the passage, for example `report.docx, section
 Annual report > Results`. A file with no headings is cited by its name alone, never as
