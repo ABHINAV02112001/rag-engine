@@ -8,6 +8,7 @@ import {
   askQuestion,
   deleteSession,
   getJob,
+  startSession,
   MAX_UPLOAD_BYTES,
   TOO_LARGE,
   TYPE_NOT_ACCEPTED,
@@ -15,7 +16,16 @@ import {
   storedToken,
   uploadFile,
 } from '@/api'
-import { HOSTILE, HOSTILE_REPLIES, type FakeReply } from './hostile'
+import {
+  CAPTURED,
+  HOSTILE,
+  HOSTILE_REPLIES,
+  REFUSAL_REPLIES,
+  installFakeApi,
+  unlikeTheApi,
+  type CapturedReply,
+  type FakeReply,
+} from './hostile'
 
 const TOKEN_KEY = 'rag-session-token'
 
@@ -252,5 +262,67 @@ describe('the check before sending', () => {
   test('a name cut at 200 characters is judged as the API cuts it', () => {
     expect(refusedBeforeSending(sized(`${'a'.repeat(196)}.pdfxyz`))).toBeNull()
     expect(refusedBeforeSending(sized(`${'a'.repeat(197)}.pdf`))).toBe(TYPE_NOT_ACCEPTED)
+  })
+})
+
+// --- the real API's replies --------------------------------------------------------------------
+
+// Captured from the real app by tests/test_api.py, which fails if the live replies change shape.
+// Here each one goes through the client as the real API would send it.
+describe("the real API's replies", () => {
+  const ENDPOINTS = ['POST /sessions', 'POST /uploads', 'GET /jobs/{job_id}', 'POST /questions', 'DELETE /session']
+  const session = CAPTURED.find((r) => r.endpoint === 'POST /sessions' && r.status === 201)!
+
+  // The captured reply, served at the path the client asks for; a session first, if it needs one.
+  function call(reply: CapturedReply): Promise<unknown> {
+    const path = reply.endpoint === 'GET /jobs/{job_id}' ? 'GET /jobs/1' : reply.endpoint
+    installFakeApi({ 'POST /sessions': session, [path]: { status: reply.status, body: reply.body } })
+    if (reply.endpoint === 'POST /sessions') return startSession()
+    if (reply.endpoint === 'POST /uploads') return uploadFile(new File(['notes'], 'notes.txt'))
+    if (reply.endpoint === 'GET /jobs/{job_id}') return getJob(1)
+    if (reply.endpoint === 'POST /questions') return askQuestion('A question?', 'own')
+    return startSession().then(() => deleteSession())
+  }
+
+  test('cover all five endpoints, each with a reply the client accepts', () => {
+    expect(new Set(CAPTURED.map((r) => r.endpoint))).toEqual(new Set(ENDPOINTS))
+    for (const endpoint of ENDPOINTS) {
+      expect(CAPTURED.some((r) => r.endpoint === endpoint && r.status < 400)).toBe(true)
+    }
+  })
+
+  const accepted = CAPTURED.filter((r) => r.status < 400).map((r) => [`${r.endpoint} ${r.status} (${r.case})`, r] as const)
+  test.each(accepted)('%s is accepted by the client as the API sends it', async (_name, reply) => {
+    const result = await call(reply)
+    expect(result).toEqual(reply.endpoint === 'POST /sessions' ? (reply.body as { token: string }).token : reply.body)
+  })
+
+  const refused = CAPTURED.filter((r) => r.status >= 400).map((r) => [`${r.endpoint} ${r.status} (${r.case})`, r] as const)
+  test.each(refused)("%s is refused in the API's own words", async (_name, reply) => {
+    const error = await call(reply).then(
+      () => null,
+      (e: unknown) => e,
+    )
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error).toMatchObject({ status: reply.status, message: (reply.body as { detail: string }).detail })
+  })
+
+  test('every reply the shared fake API holds has the shape of a real one', () => {
+    const fakes = { ...HOSTILE_REPLIES, ...Object.fromEntries(Object.entries(REFUSAL_REPLIES).map(([k, v]) => [`${k} refused`, v])) }
+    for (const [name, fake] of Object.entries(fakes)) {
+      const key = name.replace(/ refused$/, '')
+      expect(unlikeTheApi(key, fake as FakeReply), name).toBeNull()
+    }
+  })
+
+  test('a fake reply with a field the API does not send, or of another type, is told apart', () => {
+    const done = CAPTURED.find((r) => r.case === 'done')!.body as Record<string, unknown>
+    expect(unlikeTheApi('GET /jobs/1', { status: 200, body: done })).toBeNull()
+    expect(unlikeTheApi('GET /jobs/1', { status: 200, body: { ...done, pages: 3 } })).toMatch(/keys/)
+    expect(unlikeTheApi('GET /jobs/1', { status: 200, body: { ...done, pages_done: '3' } })).toMatch(/pages_done is a string/)
+    const missing = Object.fromEntries(Object.entries(done).filter(([key]) => key !== 'error'))
+    expect(unlikeTheApi('GET /jobs/1', { status: 200, body: missing })).toMatch(/keys/)
+    expect(unlikeTheApi('POST /uploads', { status: 200, body: { job_id: 1, status: 'queued' } })).toMatch(/never seen to answer 200/)
+    expect(unlikeTheApi('POST /questions', { status: 409, body: { message: 'No.' } })).toMatch(/keys/)
   })
 })

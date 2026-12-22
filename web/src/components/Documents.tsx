@@ -9,6 +9,7 @@ import { cn } from 'cn'
 import {
   ACCEPTED_EXTENSIONS,
   ApiError,
+  FILES_DELETED,
   MAX_FILES,
   MAX_PDF_PAGES,
   MAX_UPLOAD_MB,
@@ -217,6 +218,7 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
           ))}
         </ul>
         <p className="text-xs text-muted-foreground">{LIMITS}</p>
+        <p className="text-xs text-muted-foreground">{FILES_DELETED}</p>
         {disabled && disabledReason && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
       </div>
 

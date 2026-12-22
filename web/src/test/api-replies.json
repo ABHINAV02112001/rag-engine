@@ -1,0 +1,188 @@
+{
+  "about": "The real API's replies, captured by tests/test_api.py. Rewrite with UPDATE_API_REPLIES=1 after a deliberate change.",
+  "replies": [
+    {
+      "endpoint": "POST /sessions",
+      "status": 201,
+      "case": "started",
+      "body": {
+        "token": "captured-token",
+        "expires_at": "2099-01-01T00:00:00+00:00"
+      }
+    },
+    {
+      "endpoint": "POST /questions",
+      "status": 409,
+      "case": "nothing stored yet",
+      "body": {
+        "detail": "There are no files in this session yet. Upload one and wait for it to finish."
+      }
+    },
+    {
+      "endpoint": "POST /uploads",
+      "status": 202,
+      "case": "queued",
+      "body": {
+        "job_id": 1,
+        "status": "queued"
+      }
+    },
+    {
+      "endpoint": "GET /jobs/{job_id}",
+      "status": 200,
+      "case": "done",
+      "body": {
+        "job_id": 1,
+        "file_name": "report.pdf",
+        "status": "done",
+        "pages_done": 3,
+        "pages_total": 3,
+        "error": null
+      }
+    },
+    {
+      "endpoint": "GET /jobs/{job_id}",
+      "status": 200,
+      "case": "failed",
+      "body": {
+        "job_id": 2,
+        "file_name": "fake.pdf",
+        "status": "failed",
+        "pages_done": 0,
+        "pages_total": null,
+        "error": "The file's content does not match its name: it is named as a PDF, but it is not one."
+      }
+    },
+    {
+      "endpoint": "GET /jobs/{job_id}",
+      "status": 404,
+      "case": "not this session's",
+      "body": {
+        "detail": "No such upload in this session."
+      }
+    },
+    {
+      "endpoint": "POST /uploads",
+      "status": 400,
+      "case": "type not accepted",
+      "body": {
+        "detail": "This file type is not accepted. Accepted file types: PDF, Word (.docx), plain text (.txt), Markdown (.md), HTML and CSV."
+      }
+    },
+    {
+      "endpoint": "POST /questions",
+      "status": 200,
+      "case": "answered",
+      "body": {
+        "answer": "The cooperative counted 41 members.",
+        "abstained": false,
+        "claims_unreadable": false,
+        "claims": [
+          {
+            "text": "The cooperative counted 41 members.",
+            "passage": 1
+          },
+          {
+            "text": "A claim naming a passage it was not given.",
+            "passage": null
+          }
+        ],
+        "passages": [
+          {
+            "number": 1,
+            "file_name": "report.pdf",
+            "location": "page 1",
+            "text": "p1w0 p1w1 p1w2 p1w3 p1w4 p1w5 p1w6 p1w7 p1w8 p1w9 p1w10 p1w11 p1w12 p1w13 p1w14 p1w15 p1w16 p1w17 p1w18 p1w19 p1w20 p1w21 p1w22 p1w23 p1w24 p1w25 p1w26 p1w27 p1w28 p1w29 p1w30 p1w31 p1w32 p1w33 p1w34 p1w35 p1w36 p1w37 p1w38 p1w39 p1w40 p1w41 p1w42 p1w43 p1w44 p1w45 p1w46 p1w47 p1w48 p1w49 p1w50 p1w51 p1w52 p1w53 p1w54 p1w55 p1w56 p1w57 p1w58 p1w59 p1w60 p1w61 p1w62 p1w63 p1w64 p1w65 p1w66 p1w67 p1w68 p1w69 p1w70 p1w71 p1w72 p1w73 p1w74 p1w75 p1w76 p1w77 p1w78 p1w79 p1w80 p1w81 p1w82 p1w83 p1w84 p1w85 p1w86 p1w87 p1w88 p1w89 p1w90 p1w91 p1w92 p1w93 p1w94 p1w95 p1w96 p1w97 p1w98 p1w99 p1w100 p1w101 p1w102 p1w103 p1w104 p1w105 p1w106 p1w107 p1w108 p1w109 p1w110 p1w111 p1w112 p1w113 p1w114 p1w115 p1w116 p1w117 p1w118 p1w119 p1w120 p1w121 p1w122 p1w123 p1w124 p1w125 p1w126 p1w127 p1w128 p1w129 p1w130 p1w131 p1w132 p1w133 p1w134 p1w135 p1w136 p1w137 p1w138 p1w139 p1w140 p1w141 p1w142 p1w143 p1w144 p1w145 p1w146 p1w147 p1w148 p1w149 p1w150 p1w151 p1w152 p1w153 p1w154 p1w155 p1w156 p1w157 p1w158 p1w159 p1w160 p1w161 p1w162 p1w163 p1w164 p1w165 p1w166 p1w167 p1w168 p1w169 p1w170 p1w171 p1w172 p1w173 p1w174 p1w175 p1w176 p1w177 p1w178 p1w179 p1w180 p1w181 p1w182 p1w183 p1w184 p1w185 p1w186 p1w187 p1w188 p1w189 p1w190 p1w191 p1w192 p1w193 p1w194 p1w195 p1w196 p1w197 p1w198 p1w199"
+          },
+          {
+            "number": 2,
+            "file_name": "report.pdf",
+            "location": "page 1",
+            "text": " p1w175 p1w176 p1w177 p1w178 p1w179 p1w180 p1w181 p1w182 p1w183 p1w184 p1w185 p1w186 p1w187 p1w188 p1w189 p1w190 p1w191 p1w192 p1w193 p1w194 p1w195 p1w196 p1w197 p1w198 p1w199 p1w200 p1w201 p1w202 p1w203 p1w204 p1w205 p1w206 p1w207 p1w208 p1w209 p1w210 p1w211 p1w212 p1w213 p1w214 p1w215 p1w216 p1w217 p1w218 p1w219 p1w220 p1w221 p1w222 p1w223 p1w224 p1w225 p1w226 p1w227 p1w228 p1w229 p1w230 p1w231 p1w232 p1w233 p1w234 p1w235 p1w236 p1w237 p1w238 p1w239 p1w240 p1w241 p1w242 p1w243 p1w244 p1w245 p1w246 p1w247 p1w248 p1w249 p1w250 p1w251 p1w252 p1w253 p1w254 p1w255 p1w256 p1w257 p1w258 p1w259 p1w260 p1w261 p1w262 p1w263 p1w264 p1w265 p1w266 p1w267 p1w268 p1w269 p1w270 p1w271 p1w272 p1w273 p1w274 p1w275 p1w276 p1w277 p1w278 p1w279 p1w280 p1w281 p1w282 p1w283 p1w284 p1w285 p1w286 p1w287 p1w288 p1w289 p1w290 p1w291 p1w292 p1w293 p1w294 p1w295 p1w296 p1w297 p1w298 p1w299 p1w300 p1w301 p1w302 p1w303 p1w304 p1w305 p1w306 p1w307 p1w308 p1w309 p1w310 p1w311 p1w312 p1w313 p1w314 p1w315 p1w316 p1w317 p1w318 p1w319 p1w320 p1w321 p1w322 p1w323 p1w324 p1w325 p1w326 p1w327 p1w328 p1w329 p1w330 p1w331 p1w332 p1w333 p1w334 p1w335 p1w336 p1w337 p1w338 p1w339 p1w340 p1w341 p1w342 p1w343 p1w344 p1w345 p1w346 p1w347 p1w348 p1w349 p1w350 p1w351 p1w352 p1w353 p1w354 p1w355 p1w356 p1w357 p1w358 p1w359 p1w360 p1w361 p1w362 p1w363 p1w364 p1w365 p1w366 p1w367 p1w368 p1w369 p1w370 p1w371 p1w372 p1w373 p1w374"
+          },
+          {
+            "number": 3,
+            "file_name": "report.pdf",
+            "location": "page 1",
+            "text": " p1w350 p1w351 p1w352 p1w353 p1w354 p1w355 p1w356 p1w357 p1w358 p1w359 p1w360 p1w361 p1w362 p1w363 p1w364 p1w365 p1w366 p1w367 p1w368 p1w369 p1w370 p1w371 p1w372 p1w373 p1w374 p1w375 p1w376 p1w377 p1w378 p1w379 p1w380 p1w381 p1w382 p1w383 p1w384 p1w385 p1w386 p1w387 p1w388 p1w389 p1w390 p1w391 p1w392 p1w393 p1w394 p1w395 p1w396 p1w397 p1w398 p1w399 p1w400 p1w401 p1w402 p1w403 p1w404 p1w405 p1w406 p1w407 p1w408 p1w409 p1w410 p1w411 p1w412 p1w413 p1w414 p1w415 p1w416 p1w417 p1w418 p1w419 p1w420 p1w421 p1w422 p1w423 p1w424 p1w425 p1w426 p1w427 p1w428 p1w429 p1w430 p1w431 p1w432 p1w433 p1w434 p1w435 p1w436 p1w437 p1w438 p1w439 p1w440 p1w441 p1w442 p1w443 p1w444 p1w445 p1w446 p1w447 p1w448 p1w449 p1w450 p1w451 p1w452 p1w453 p1w454 p1w455 p1w456 p1w457 p1w458 p1w459 p1w460 p1w461 p1w462 p1w463 p1w464 p1w465 p1w466 p1w467 p1w468 p1w469 p1w470 p1w471 p1w472 p1w473 p1w474 p1w475 p1w476 p1w477 p1w478 p1w479 p1w480 p1w481 p1w482 p1w483 p1w484 p1w485 p1w486 p1w487 p1w488 p1w489 p1w490 p1w491 p1w492 p1w493 p1w494 p1w495 p1w496 p1w497 p1w498 p1w499 p1w500 p1w501 p1w502 p1w503 p1w504 p1w505 p1w506 p1w507 p1w508 p1w509 p1w510 p1w511 p1w512 p1w513 p1w514 p1w515 p1w516 p1w517 p1w518 p1w519 p1w520 p1w521 p1w522 p1w523 p1w524 p1w525 p1w526 p1w527 p1w528 p1w529 p1w530 p1w531 p1w532 p1w533 p1w534 p1w535 p1w536 p1w537 p1w538 p1w539 p1w540 p1w541 p1w542 p1w543 p1w544 p1w545 p1w546 p1w547 p1w548 p1w549"
+          },
+          {
+            "number": 4,
+            "file_name": "report.pdf",
+            "location": "page 1",
+            "text": " p1w525 p1w526 p1w527 p1w528 p1w529 p1w530 p1w531 p1w532 p1w533 p1w534 p1w535 p1w536 p1w537 p1w538 p1w539 p1w540 p1w541 p1w542 p1w543 p1w544 p1w545 p1w546 p1w547 p1w548 p1w549 p1w550 p1w551 p1w552 p1w553 p1w554 p1w555 p1w556 p1w557 p1w558 p1w559 p1w560 p1w561 p1w562 p1w563 p1w564 p1w565 p1w566 p1w567 p1w568 p1w569 p1w570 p1w571 p1w572 p1w573 p1w574 p1w575 p1w576 p1w577 p1w578 p1w579 p1w580 p1w581 p1w582 p1w583 p1w584 p1w585 p1w586 p1w587 p1w588 p1w589 p1w590 p1w591 p1w592 p1w593 p1w594 p1w595 p1w596 p1w597 p1w598 p1w599 p1w600 p1w601 p1w602 p1w603 p1w604 p1w605 p1w606 p1w607 p1w608 p1w609 p1w610 p1w611 p1w612 p1w613 p1w614 p1w615 p1w616 p1w617 p1w618 p1w619 p1w620 p1w621 p1w622 p1w623 p1w624 p1w625 p1w626 p1w627 p1w628 p1w629 p1w630 p1w631 p1w632 p1w633 p1w634 p1w635 p1w636 p1w637 p1w638 p1w639 p1w640 p1w641 p1w642 p1w643 p1w644 p1w645 p1w646 p1w647 p1w648 p1w649 p1w650 p1w651 p1w652 p1w653 p1w654 p1w655 p1w656 p1w657 p1w658 p1w659 p1w660 p1w661 p1w662 p1w663 p1w664 p1w665 p1w666 p1w667 p1w668 p1w669 p1w670 p1w671 p1w672 p1w673 p1w674 p1w675 p1w676 p1w677 p1w678 p1w679 p1w680 p1w681 p1w682 p1w683 p1w684 p1w685 p1w686 p1w687 p1w688 p1w689 p1w690 p1w691 p1w692 p1w693 p1w694 p1w695 p1w696 p1w697 p1w698 p1w699 p1w700 p1w701 p1w702 p1w703 p1w704 p1w705 p1w706 p1w707 p1w708 p1w709 p1w710 p1w711 p1w712 p1w713 p1w714 p1w715 p1w716 p1w717 p1w718 p1w719 p1w720 p1w721 p1w722 p1w723 p1w724"
+          },
+          {
+            "number": 5,
+            "file_name": "report.pdf",
+            "location": "page 1",
+            "text": " p1w700 p1w701 p1w702 p1w703 p1w704 p1w705 p1w706 p1w707 p1w708 p1w709 p1w710 p1w711 p1w712 p1w713 p1w714 p1w715 p1w716 p1w717 p1w718 p1w719 p1w720 p1w721 p1w722 p1w723 p1w724 p1w725 p1w726 p1w727 p1w728 p1w729 p1w730 p1w731 p1w732 p1w733 p1w734 p1w735 p1w736 p1w737 p1w738 p1w739 p1w740 p1w741 p1w742 p1w743 p1w744 p1w745 p1w746 p1w747 p1w748 p1w749 p1w750 p1w751 p1w752 p1w753 p1w754 p1w755 p1w756 p1w757 p1w758 p1w759 p1w760 p1w761 p1w762 p1w763 p1w764 p1w765 p1w766 p1w767 p1w768 p1w769 p1w770 p1w771 p1w772 p1w773 p1w774 p1w775 p1w776 p1w777 p1w778 p1w779 p1w780 p1w781 p1w782 p1w783 p1w784 p1w785 p1w786 p1w787 p1w788 p1w789 p1w790 p1w791 p1w792 p1w793 p1w794 p1w795 p1w796 p1w797 p1w798 p1w799 p1w800 p1w801 p1w802 p1w803 p1w804 p1w805 p1w806 p1w807 p1w808 p1w809 p1w810 p1w811 p1w812 p1w813 p1w814 p1w815 p1w816 p1w817 p1w818 p1w819 p1w820 p1w821 p1w822 p1w823 p1w824 p1w825 p1w826 p1w827 p1w828 p1w829 p1w830 p1w831 p1w832 p1w833 p1w834 p1w835 p1w836 p1w837 p1w838 p1w839 p1w840 p1w841 p1w842 p1w843 p1w844 p1w845 p1w846 p1w847 p1w848 p1w849 p1w850 p1w851 p1w852 p1w853 p1w854 p1w855 p1w856 p1w857 p1w858 p1w859 p1w860 p1w861 p1w862 p1w863 p1w864 p1w865 p1w866 p1w867 p1w868 p1w869 p1w870 p1w871 p1w872 p1w873 p1w874 p1w875 p1w876 p1w877 p1w878 p1w879 p1w880 p1w881 p1w882 p1w883 p1w884 p1w885 p1w886 p1w887 p1w888 p1w889 p1w890 p1w891 p1w892 p1w893 p1w894 p1w895 p1w896 p1w897 p1w898 p1w899"
+          },
+          {
+            "number": 6,
+            "file_name": "report.pdf",
+            "location": "pages 1-2",
+            "text": " p1w875 p1w876 p1w877 p1w878 p1w879 p1w880 p1w881 p1w882 p1w883 p1w884 p1w885 p1w886 p1w887 p1w888 p1w889 p1w890 p1w891 p1w892 p1w893 p1w894 p1w895 p1w896 p1w897 p1w898 p1w899p2w0 p2w1 p2w2 p2w3 p2w4 p2w5 p2w6 p2w7 p2w8 p2w9 p2w10 p2w11 p2w12 p2w13 p2w14 p2w15 p2w16 p2w17 p2w18 p2w19 p2w20 p2w21 p2w22 p2w23 p2w24 p2w25 p2w26 p2w27 p2w28 p2w29 p2w30 p2w31 p2w32 p2w33 p2w34 p2w35 p2w36 p2w37 p2w38 p2w39 p2w40 p2w41 p2w42 p2w43 p2w44 p2w45 p2w46 p2w47 p2w48 p2w49 p2w50 p2w51 p2w52 p2w53 p2w54 p2w55 p2w56 p2w57 p2w58 p2w59 p2w60 p2w61 p2w62 p2w63 p2w64 p2w65 p2w66 p2w67 p2w68 p2w69 p2w70 p2w71 p2w72 p2w73 p2w74 p2w75 p2w76 p2w77 p2w78 p2w79 p2w80 p2w81 p2w82 p2w83 p2w84 p2w85 p2w86 p2w87 p2w88 p2w89 p2w90 p2w91 p2w92 p2w93 p2w94 p2w95 p2w96 p2w97 p2w98 p2w99 p2w100 p2w101 p2w102 p2w103 p2w104 p2w105 p2w106 p2w107 p2w108 p2w109 p2w110 p2w111 p2w112 p2w113 p2w114 p2w115 p2w116 p2w117 p2w118 p2w119 p2w120 p2w121 p2w122 p2w123 p2w124 p2w125 p2w126 p2w127 p2w128 p2w129 p2w130 p2w131 p2w132 p2w133 p2w134 p2w135 p2w136 p2w137 p2w138 p2w139 p2w140 p2w141 p2w142 p2w143 p2w144 p2w145 p2w146 p2w147 p2w148 p2w149 p2w150 p2w151 p2w152 p2w153 p2w154 p2w155 p2w156 p2w157 p2w158 p2w159 p2w160 p2w161 p2w162 p2w163 p2w164 p2w165 p2w166 p2w167 p2w168 p2w169 p2w170 p2w171 p2w172 p2w173 p2w174"
+          },
+          {
+            "number": 7,
+            "file_name": "report.pdf",
+            "location": "page 2",
+            "text": " p2w150 p2w151 p2w152 p2w153 p2w154 p2w155 p2w156 p2w157 p2w158 p2w159 p2w160 p2w161 p2w162 p2w163 p2w164 p2w165 p2w166 p2w167 p2w168 p2w169 p2w170 p2w171 p2w172 p2w173 p2w174 p2w175 p2w176 p2w177 p2w178 p2w179 p2w180 p2w181 p2w182 p2w183 p2w184 p2w185 p2w186 p2w187 p2w188 p2w189 p2w190 p2w191 p2w192 p2w193 p2w194 p2w195 p2w196 p2w197 p2w198 p2w199 p2w200 p2w201 p2w202 p2w203 p2w204 p2w205 p2w206 p2w207 p2w208 p2w209 p2w210 p2w211 p2w212 p2w213 p2w214 p2w215 p2w216 p2w217 p2w218 p2w219 p2w220 p2w221 p2w222 p2w223 p2w224 p2w225 p2w226 p2w227 p2w228 p2w229 p2w230 p2w231 p2w232 p2w233 p2w234 p2w235 p2w236 p2w237 p2w238 p2w239 p2w240 p2w241 p2w242 p2w243 p2w244 p2w245 p2w246 p2w247 p2w248 p2w249 p2w250 p2w251 p2w252 p2w253 p2w254 p2w255 p2w256 p2w257 p2w258 p2w259 p2w260 p2w261 p2w262 p2w263 p2w264 p2w265 p2w266 p2w267 p2w268 p2w269 p2w270 p2w271 p2w272 p2w273 p2w274 p2w275 p2w276 p2w277 p2w278 p2w279 p2w280 p2w281 p2w282 p2w283 p2w284 p2w285 p2w286 p2w287 p2w288 p2w289 p2w290 p2w291 p2w292 p2w293 p2w294 p2w295 p2w296 p2w297 p2w298 p2w299 p2w300 p2w301 p2w302 p2w303 p2w304 p2w305 p2w306 p2w307 p2w308 p2w309 p2w310 p2w311 p2w312 p2w313 p2w314 p2w315 p2w316 p2w317 p2w318 p2w319 p2w320 p2w321 p2w322 p2w323 p2w324 p2w325 p2w326 p2w327 p2w328 p2w329 p2w330 p2w331 p2w332 p2w333 p2w334 p2w335 p2w336 p2w337 p2w338 p2w339 p2w340 p2w341 p2w342 p2w343 p2w344 p2w345 p2w346 p2w347 p2w348 p2w349"
+          },
+          {
+            "number": 8,
+            "file_name": "report.pdf",
+            "location": "page 2",
+            "text": " p2w325 p2w326 p2w327 p2w328 p2w329 p2w330 p2w331 p2w332 p2w333 p2w334 p2w335 p2w336 p2w337 p2w338 p2w339 p2w340 p2w341 p2w342 p2w343 p2w344 p2w345 p2w346 p2w347 p2w348 p2w349 p2w350 p2w351 p2w352 p2w353 p2w354 p2w355 p2w356 p2w357 p2w358 p2w359 p2w360 p2w361 p2w362 p2w363 p2w364 p2w365 p2w366 p2w367 p2w368 p2w369 p2w370 p2w371 p2w372 p2w373 p2w374 p2w375 p2w376 p2w377 p2w378 p2w379 p2w380 p2w381 p2w382 p2w383 p2w384 p2w385 p2w386 p2w387 p2w388 p2w389 p2w390 p2w391 p2w392 p2w393 p2w394 p2w395 p2w396 p2w397 p2w398 p2w399 p2w400 p2w401 p2w402 p2w403 p2w404 p2w405 p2w406 p2w407 p2w408 p2w409 p2w410 p2w411 p2w412 p2w413 p2w414 p2w415 p2w416 p2w417 p2w418 p2w419 p2w420 p2w421 p2w422 p2w423 p2w424 p2w425 p2w426 p2w427 p2w428 p2w429 p2w430 p2w431 p2w432 p2w433 p2w434 p2w435 p2w436 p2w437 p2w438 p2w439 p2w440 p2w441 p2w442 p2w443 p2w444 p2w445 p2w446 p2w447 p2w448 p2w449 p2w450 p2w451 p2w452 p2w453 p2w454 p2w455 p2w456 p2w457 p2w458 p2w459 p2w460 p2w461 p2w462 p2w463 p2w464 p2w465 p2w466 p2w467 p2w468 p2w469 p2w470 p2w471 p2w472 p2w473 p2w474 p2w475 p2w476 p2w477 p2w478 p2w479 p2w480 p2w481 p2w482 p2w483 p2w484 p2w485 p2w486 p2w487 p2w488 p2w489 p2w490 p2w491 p2w492 p2w493 p2w494 p2w495 p2w496 p2w497 p2w498 p2w499 p2w500 p2w501 p2w502 p2w503 p2w504 p2w505 p2w506 p2w507 p2w508 p2w509 p2w510 p2w511 p2w512 p2w513 p2w514 p2w515 p2w516 p2w517 p2w518 p2w519 p2w520 p2w521 p2w522 p2w523 p2w524"
+          },
+          {
+            "number": 9,
+            "file_name": "report.pdf",
+            "location": "page 2",
+            "text": " p2w500 p2w501 p2w502 p2w503 p2w504 p2w505 p2w506 p2w507 p2w508 p2w509 p2w510 p2w511 p2w512 p2w513 p2w514 p2w515 p2w516 p2w517 p2w518 p2w519 p2w520 p2w521 p2w522 p2w523 p2w524 p2w525 p2w526 p2w527 p2w528 p2w529 p2w530 p2w531 p2w532 p2w533 p2w534 p2w535 p2w536 p2w537 p2w538 p2w539 p2w540 p2w541 p2w542 p2w543 p2w544 p2w545 p2w546 p2w547 p2w548 p2w549 p2w550 p2w551 p2w552 p2w553 p2w554 p2w555 p2w556 p2w557 p2w558 p2w559 p2w560 p2w561 p2w562 p2w563 p2w564 p2w565 p2w566 p2w567 p2w568 p2w569 p2w570 p2w571 p2w572 p2w573 p2w574 p2w575 p2w576 p2w577 p2w578 p2w579 p2w580 p2w581 p2w582 p2w583 p2w584 p2w585 p2w586 p2w587 p2w588 p2w589 p2w590 p2w591 p2w592 p2w593 p2w594 p2w595 p2w596 p2w597 p2w598 p2w599 p2w600 p2w601 p2w602 p2w603 p2w604 p2w605 p2w606 p2w607 p2w608 p2w609 p2w610 p2w611 p2w612 p2w613 p2w614 p2w615 p2w616 p2w617 p2w618 p2w619 p2w620 p2w621 p2w622 p2w623 p2w624 p2w625 p2w626 p2w627 p2w628 p2w629 p2w630 p2w631 p2w632 p2w633 p2w634 p2w635 p2w636 p2w637 p2w638 p2w639 p2w640 p2w641 p2w642 p2w643 p2w644 p2w645 p2w646 p2w647 p2w648 p2w649 p2w650 p2w651 p2w652 p2w653 p2w654 p2w655 p2w656 p2w657 p2w658 p2w659 p2w660 p2w661 p2w662 p2w663 p2w664 p2w665 p2w666 p2w667 p2w668 p2w669 p2w670 p2w671 p2w672 p2w673 p2w674 p2w675 p2w676 p2w677 p2w678 p2w679 p2w680 p2w681 p2w682 p2w683 p2w684 p2w685 p2w686 p2w687 p2w688 p2w689 p2w690 p2w691 p2w692 p2w693 p2w694 p2w695 p2w696 p2w697 p2w698 p2w699"
+          },
+          {
+            "number": 10,
+            "file_name": "report.pdf",
+            "location": "page 2",
+            "text": " p2w675 p2w676 p2w677 p2w678 p2w679 p2w680 p2w681 p2w682 p2w683 p2w684 p2w685 p2w686 p2w687 p2w688 p2w689 p2w690 p2w691 p2w692 p2w693 p2w694 p2w695 p2w696 p2w697 p2w698 p2w699 p2w700 p2w701 p2w702 p2w703 p2w704 p2w705 p2w706 p2w707 p2w708 p2w709 p2w710 p2w711 p2w712 p2w713 p2w714 p2w715 p2w716 p2w717 p2w718 p2w719 p2w720 p2w721 p2w722 p2w723 p2w724 p2w725 p2w726 p2w727 p2w728 p2w729 p2w730 p2w731 p2w732 p2w733 p2w734 p2w735 p2w736 p2w737 p2w738 p2w739 p2w740 p2w741 p2w742 p2w743 p2w744 p2w745 p2w746 p2w747 p2w748 p2w749 p2w750 p2w751 p2w752 p2w753 p2w754 p2w755 p2w756 p2w757 p2w758 p2w759 p2w760 p2w761 p2w762 p2w763 p2w764 p2w765 p2w766 p2w767 p2w768 p2w769 p2w770 p2w771 p2w772 p2w773 p2w774 p2w775 p2w776 p2w777 p2w778 p2w779 p2w780 p2w781 p2w782 p2w783 p2w784 p2w785 p2w786 p2w787 p2w788 p2w789 p2w790 p2w791 p2w792 p2w793 p2w794 p2w795 p2w796 p2w797 p2w798 p2w799 p2w800 p2w801 p2w802 p2w803 p2w804 p2w805 p2w806 p2w807 p2w808 p2w809 p2w810 p2w811 p2w812 p2w813 p2w814 p2w815 p2w816 p2w817 p2w818 p2w819 p2w820 p2w821 p2w822 p2w823 p2w824 p2w825 p2w826 p2w827 p2w828 p2w829 p2w830 p2w831 p2w832 p2w833 p2w834 p2w835 p2w836 p2w837 p2w838 p2w839 p2w840 p2w841 p2w842 p2w843 p2w844 p2w845 p2w846 p2w847 p2w848 p2w849 p2w850 p2w851 p2w852 p2w853 p2w854 p2w855 p2w856 p2w857 p2w858 p2w859 p2w860 p2w861 p2w862 p2w863 p2w864 p2w865 p2w866 p2w867 p2w868 p2w869 p2w870 p2w871 p2w872 p2w873 p2w874"
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": "POST /questions",
+      "status": 429,
+      "case": "too soon",
+      "body": {
+        "detail": "Please wait a few seconds between questions."
+      }
+    },
+    {
+      "endpoint": "DELETE /session",
+      "status": 200,
+      "case": "deleted",
+      "body": {
+        "deleted": true
+      }
+    },
+    {
+      "endpoint": "GET /jobs/{job_id}",
+      "status": 401,
+      "case": "session ended",
+      "body": {
+        "detail": "Your session has ended. Reload the page to start a new one."
+      }
+    },
+    {
+      "endpoint": "DELETE /session",
+      "status": 202,
+      "case": "upload in progress",
+      "body": {
+        "deleted": false,
+        "detail": "A file is still being processed. Your session has ended now, and your files will be removed once that upload finishes: at most ten minutes after it."
+      }
+    }
+  ]
+}

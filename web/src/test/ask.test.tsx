@@ -5,7 +5,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import App from '@/App'
-import { UNREACHABLE, UNREADABLE, type AnswerReply } from '@/api'
+import { SAMPLE_DOCUMENT, UNREACHABLE, UNREADABLE, type AnswerReply } from '@/api'
 import { ABSTAINED, CLAIMS_UNREADABLE, NO_PASSAGE } from '@/components/Answer'
 import { EXAMPLES } from '@/components/Ask'
 import { gate, installFakeApi, sessionReply, type FakeReplies, type FakeReply } from './hostile'
@@ -93,6 +93,16 @@ describe('the question box', () => {
     await user.keyboard('{Control>}{Enter}{/Control}')
     await screen.findByText('The framework has four functions.')
     expect(sent()).toEqual([{ question: 'First line\n', source: 'own' }])
+  })
+
+  test('while the sample is picked the box says which document answers, and only then', async () => {
+    const { user } = renderApp({})
+    const named = `Answers come from the sample document, ${SAMPLE_DOCUMENT}.`
+    expect(screen.queryByText(named)).toBeNull()
+    await user.click(screen.getByRole('radio', { name: 'Sample document' }))
+    expect(within(screen.getByRole('region', { name: 'Ask a question' })).getByText(named)).toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: 'My files' }))
+    expect(screen.queryByText(named)).toBeNull()
   })
 
   test('the switch sends the question to the sample document', async () => {
@@ -233,7 +243,7 @@ describe('refusals of a question', () => {
     ['asking too fast', refusal(429, 'Please wait a few seconds between questions.')],
     ['the model failing', refusal(502, 'The answer could not be produced this time. Nothing was retried. You can ask again; it counts as a new question.')],
     ['a server error', refusal(500, 'Something went wrong on the server. Please try again later.')],
-    ['an error page that is not the API\'s', { status: 502, body: '<html>Bad gateway</html>' }],
+    ['an error page that is not the API\'s', { status: 502, body: '<html>Bad gateway</html>', notTheApi: true }],
   ]
 
   test.each(REFUSALS)("%s: shown next to Ask in the API's words, until the next question", async (_, reply) => {

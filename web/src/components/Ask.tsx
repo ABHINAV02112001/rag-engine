@@ -5,7 +5,7 @@
 // own words, until the next question.
 import { useState, type KeyboardEvent } from 'react'
 import { CircleAlert } from 'lucide-react'
-import { ApiError, UNREADABLE, askQuestion, type AnswerReply, type Source } from '@/api'
+import { ApiError, SAMPLE_DOCUMENT, UNREADABLE, askQuestion, type AnswerReply, type Source } from '@/api'
 import { Answer } from '@/components/Answer'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -13,7 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 
-// Questions about the sample document (the NIST AI Risk Management Framework 1.0).
+// Questions about the sample document, SAMPLE_DOCUMENT.
 export const EXAMPLES = [
   'What are the four functions of the AI RMF Core?',
   'What makes an AI system trustworthy, according to the framework?',
@@ -91,6 +91,9 @@ export function Ask({ disabled = false, disabledReason }: Props) {
             {working ? 'Working…' : 'Ask'}
           </Button>
         </div>
+        {source === 'sample' && (
+          <p className="text-xs text-muted-foreground">Answers come from the sample document, {SAMPLE_DOCUMENT}.</p>
+        )}
         {refusal !== null && (
           <p role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
             <CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -115,7 +118,8 @@ export function Ask({ disabled = false, disabledReason }: Props) {
             </CardTitle>
             <CardDescription>
               Upload a file and ask about it. Each answer cites the passages it comes from, and
-              when the documents do not hold the answer, it says so instead of guessing.
+              when the documents do not hold the answer, it says so instead of guessing. The sample
+              document is {SAMPLE_DOCUMENT}.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col items-start gap-4">

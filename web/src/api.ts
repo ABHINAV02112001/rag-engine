@@ -77,6 +77,10 @@ export const TOO_LARGE = 'The file is too large. The limit is 20 MB.'
 // The session's other limits and the spending caps, in the API's words (src/api/sessions.py),
 // so the page can show its meters and recognise a cap. Pinned by tests/test_api.py too.
 export const MAX_QUESTIONS = 30
+// The hours are the API's SESSION_LIFETIME, and the button is the one the page shows.
+export const FILES_DELETED = 'Uploaded files are deleted 24 hours after the session starts, and at once if you press Delete session.'
+// The sample document the API answers from (its file is NIST.AI.100-1.pdf).
+export const SAMPLE_DOCUMENT = 'NIST AI 100-1, the AI Risk Management Framework'
 export const FILES_USED = 'This session has used its 5 files.'
 export const QUESTIONS_USED = 'This session has used its 30 questions.'
 export const DAILY_CAP_REACHED = 'The demo has reached its spending limit for today. Please come back tomorrow.'

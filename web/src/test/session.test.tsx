@@ -7,6 +7,7 @@ import { describe, expect, test } from 'vitest'
 import App from '@/App'
 import {
   DAILY_CAP_REACHED,
+  FILES_DELETED,
   FILES_USED,
   QUESTIONS_USED,
   TOTAL_CAP_REACHED,
@@ -72,6 +73,8 @@ describe('the meters', () => {
     expect(screen.getByText('23 h left')).toBeInTheDocument()
     expect(within(meter('Files')).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '20')
     expect(deleteButton()).toBeEnabled()
+    expect(FILES_DELETED).toContain(`press ${deleteButton().textContent}.`) // the note names this button
+    expect(screen.getByText(FILES_DELETED)).toBeInTheDocument() // and stays once there is a session
   })
 
   test('a question counts once answered, and once the model has failed, but not when refused', async () => {

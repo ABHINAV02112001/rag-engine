@@ -4,8 +4,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import App from '@/App'
-import { MAX_UPLOAD_BYTES, TOO_LARGE, TYPE_NOT_ACCEPTED, UNREACHABLE, UNREADABLE, type JobReply } from '@/api'
-import { gate, installFakeApi, sessionReply, type FakeReplies, type FakeReply } from './hostile'
+import { FILES_DELETED, MAX_UPLOAD_BYTES, SAMPLE_DOCUMENT, TOO_LARGE, TYPE_NOT_ACCEPTED, UNREACHABLE, UNREADABLE, type JobReply } from '@/api'
+import { expectNothingActive, gate, installFakeApi, sessionReply, type FakeReplies, type FakeReply } from './hostile'
 
 const SESSION = sessionReply()
 const queued = (jobId: number): FakeReply => ({ status: 202, body: { job_id: jobId, status: 'queued' } })
@@ -61,6 +61,24 @@ describe('the first view', () => {
     expect(screen.getByText('Up to 20 MB and 200 pages a file, 5 files a session.')).toBeInTheDocument()
     expect(screen.getByText('Ask questions about your documents')).toBeInTheDocument()
     expect(screen.queryByRole('list', { name: 'Uploads' })).toBeNull()
+  })
+
+  test('says, before anything is uploaded, when the files are deleted, as plain text', () => {
+    renderApp({})
+    const note = screen.getByText(FILES_DELETED)
+    expect(note.tagName).toBe('P')
+    expect(note.textContent).toBe(
+      'Uploaded files are deleted 24 hours after the session starts, and at once if you press Delete session.',
+    )
+    expectNothingActive()
+  })
+
+  test('names the sample document in what the app does, as plain text', () => {
+    renderApp({})
+    expect(SAMPLE_DOCUMENT).toBe('NIST AI 100-1, the AI Risk Management Framework')
+    const intro = screen.getByText(/The sample document is NIST AI 100-1/)
+    expect(intro).toHaveTextContent(`The sample document is ${SAMPLE_DOCUMENT}.`)
+    expectNothingActive()
   })
 
   test('the file picker offers the accepted types and several files at once', () => {
@@ -317,7 +335,7 @@ describe('refusals', () => {
   test("a server error page that is not the API's: the plain sentence, never the page", async () => {
     const { choose } = renderApp({
       'POST /sessions': SESSION,
-      'POST /uploads': { status: 502, body: '<html>Bad gateway</html>' },
+      'POST /uploads': { status: 502, body: '<html>Bad gateway</html>', notTheApi: true },
     })
     await choose(pdf())
     expect((await within(await findRow('report.pdf')).findByRole('alert')).textContent).toBe(UNREADABLE)

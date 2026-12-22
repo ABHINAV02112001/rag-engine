@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -1772,3 +1773,199 @@ def test_the_browser_knows_the_session_limits_and_caps_in_the_api_words() -> Non
     )
     assert browser_string("DAILY_CAP_REACHED") == sessions.DAILY_CAP_REACHED
     assert browser_string("TOTAL_CAP_REACHED") == sessions.TOTAL_CAP_REACHED
+
+
+def test_the_browser_says_when_files_are_deleted_and_names_the_sample_as_the_api_has_them() -> None:
+    hours = sessions.SESSION_LIFETIME.total_seconds() / 3600
+    assert hours == int(hours)
+    deleted = browser_string("FILES_DELETED")
+    assert f"deleted {int(hours)} hours after the session starts" in deleted
+    assert "at once if you press Delete session" in deleted  # the button the page shows
+    # The API answers sample questions from NIST.AI.100-1.pdf; the page names that document.
+    assert jobs.SAMPLE_FILE.name == "NIST.AI.100-1.pdf"
+    assert browser_string("SAMPLE_DOCUMENT") == "NIST AI 100-1, the AI Risk Management Framework"
+
+
+# --- the real API's replies, captured for the browser's tests --------------------------------
+
+# The browser's tests use a fake API written by hand. So that a change in a real reply cannot
+# pass unnoticed, this test drives the real app through all five endpoints, with the fake model
+# and embedder, and keeps each reply in a fixture the browser's tests read too: there, every
+# captured reply must pass the client's own checks, and every hand-written fake must have the
+# shape of a real one. Here, the live replies must have the shapes the fixture holds.
+# After a deliberate change to a reply, rewrite the fixture with UPDATE_API_REPLIES=1.
+API_REPLIES = Path(__file__).resolve().parents[1] / "web" / "src" / "test" / "api-replies.json"
+ENDPOINTS = {
+    "POST /sessions",
+    "POST /uploads",
+    "GET /jobs/{job_id}",
+    "POST /questions",
+    "DELETE /session",
+}
+CAPTURED_TOKEN = "captured-token"
+CAPTURED_EXPIRY = "2099-01-01T00:00:00+00:00"
+
+
+def reply_shape(value: object) -> object:
+    """A reply's shape: its keys and value types, with an array's element shapes as a set."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int | float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        shapes = {json.dumps(reply_shape(item), sort_keys=True) for item in value}
+        return {"array of": sorted(shapes)}
+    assert isinstance(value, dict)
+    return {key: reply_shape(item) for key, item in sorted(value.items())}
+
+
+def capture_api_replies(web_factory, tmp_path) -> list[dict]:
+    llm = FakeLLM(
+        reply={
+            "answer": "The cooperative counted 41 members.",
+            "claims": [
+                {"claim": "The cooperative counted 41 members.", "source": 1, "page": WRONG_PAGE},
+                {"claim": "A claim naming a passage it was not given.", "source": 99, "page": 1},
+            ],
+        }
+    )
+    state = WebState(web_factory, FakeEmbedder(), tmp_path / "uploads", SECRET, llm)
+    captured: list[dict] = []
+    job_ids: dict[int, int] = {}
+
+    def keep(endpoint: str, case: str, response) -> dict:
+        body = response.json()
+
+        def steady(value):
+            if isinstance(value, dict):
+                out = {}
+                for key, item in value.items():
+                    if key == "token":
+                        out[key] = CAPTURED_TOKEN
+                    elif key == "expires_at":
+                        out[key] = CAPTURED_EXPIRY
+                    elif key == "job_id":
+                        out[key] = job_ids.setdefault(item, len(job_ids) + 1)
+                    else:
+                        out[key] = steady(item)
+                return out
+            return [steady(item) for item in value] if isinstance(value, list) else value
+
+        captured.append(
+            {
+                "endpoint": endpoint,
+                "status": response.status_code,
+                "case": case,
+                "body": steady(body),
+            }
+        )
+        return body
+
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[current_time] = sessions.utc_now
+    try:
+        with TestClient(app, raise_server_exceptions=False) as http:
+            token = keep("POST /sessions", "started", http.post("/sessions"))["token"]
+            mine = {"X-Session-Token": token}
+            question = {"question": "What did the cooperative count?", "source": "own"}
+            keep(
+                "POST /questions",
+                "nothing stored yet",
+                http.post("/questions", json=question, headers=mine),
+            )
+            stored = keep(
+                "POST /uploads",
+                "queued",
+                http.post(
+                    "/uploads", files={"file": ("report.pdf", PDF, "application/pdf")}, headers=mine
+                ),
+            )["job_id"]
+            keep("GET /jobs/{job_id}", "done", http.get(f"/jobs/{stored}", headers=mine))
+            failed = http.post(
+                "/uploads",
+                files={"file": ("fake.pdf", b"not a pdf", "application/pdf")},
+                headers=mine,
+            )
+            keep(
+                "GET /jobs/{job_id}",
+                "failed",
+                http.get(f"/jobs/{failed.json()['job_id']}", headers=mine),
+            )
+            keep("GET /jobs/{job_id}", "not this session's", http.get("/jobs/999999", headers=mine))
+            keep(
+                "POST /uploads",
+                "type not accepted",
+                http.post(
+                    "/uploads",
+                    files={"file": ("tool.exe", b"MZ", "application/octet-stream")},
+                    headers=mine,
+                ),
+            )
+            keep(
+                "POST /questions", "answered", http.post("/questions", json=question, headers=mine)
+            )
+            keep(
+                "POST /questions", "too soon", http.post("/questions", json=question, headers=mine)
+            )
+            keep("DELETE /session", "deleted", http.delete("/session", headers=mine))
+            keep("GET /jobs/{job_id}", "session ended", http.get(f"/jobs/{stored}", headers=mine))
+            busy = http.post("/sessions").json()["token"]
+            sessions.start_upload(web_factory, busy.split(".")[0], "slow.pdf")  # still in progress
+            keep(
+                "DELETE /session",
+                "upload in progress",
+                http.delete("/session", headers={"X-Session-Token": busy}),
+            )
+    finally:
+        app.dependency_overrides.clear()
+    return captured
+
+
+def test_the_browser_fixture_holds_the_real_api_replies(web_factory, tmp_path, owner) -> None:
+    captured = capture_api_replies(web_factory, tmp_path)
+    assert {entry["endpoint"] for entry in captured} == ENDPOINTS
+    statuses = [(entry["case"], entry["status"]) for entry in captured]
+    assert statuses == [
+        ("started", 201),
+        ("nothing stored yet", 409),
+        ("queued", 202),
+        ("done", 200),
+        ("failed", 200),
+        ("not this session's", 404),
+        ("type not accepted", 400),
+        ("answered", 200),
+        ("too soon", 429),
+        ("deleted", 200),
+        ("session ended", 401),
+        ("upload in progress", 202),
+    ]
+    answered = next(entry["body"] for entry in captured if entry["case"] == "answered")
+    assert [claim["passage"] for claim in answered["claims"]] == [1, None]  # both forms captured
+    if os.environ.get("UPDATE_API_REPLIES") == "1":
+        API_REPLIES.write_text(
+            json.dumps(
+                {
+                    "about": "The real API's replies, captured by tests/test_api.py. "
+                    "Rewrite with UPDATE_API_REPLIES=1 after a deliberate change.",
+                    "replies": captured,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    kept = json.loads(API_REPLIES.read_text("utf-8"))["replies"]
+
+    def shapes(entries):
+        return [(e["endpoint"], e["status"], e["case"], reply_shape(e["body"])) for e in entries]
+
+    assert shapes(kept) == shapes(captured), (
+        "A reply of the real API no longer has the shape the browser's tests were written "
+        "against. Update the client and its tests, then rewrite the fixture with "
+        "UPDATE_API_REPLIES=1."
+    )
