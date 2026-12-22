@@ -5,8 +5,8 @@ weak, the system abstains instead of guessing.
 
 **Status: the evaluation harness, ingestion, the question-answering pipeline and its security
 defences are built and measured. The web app's API (uploading your own files, sessions,
-questions, delete) is built and was tested end to end; its browser screen is being rebuilt in
-React. Deployment is not built yet.** Every change was scored on the same 197 questions against the
+questions, delete) is built and was tested end to end; its browser screen, in React, is built,
+and its checks by eye in a browser are still to do. Deployment is not built yet.** Every change was scored on the same 197 questions against the
 last setup kept, one change at a time, and a change that did not help was dropped and written
 up. The pipeline the measurements kept: fixed chunks, vector search for the top 10 passages, an
 answer that cites a passage for each claim, "I don't know." when the evidence is weak, and an
@@ -293,7 +293,8 @@ The API (`src/api/`) gives each visitor an anonymous session with its own worksp
 uploads, questions about the visitor's files or a sample document, and a delete. A session has
 quotas (5 files, 500 PDF pages, 1,000,000 tokens, 30 questions), and every paid request is
 reserved against a daily cap of $1.00 and a total cap of $15.00 before it is sent. The browser
-screen is being rebuilt in React (`web/`); the runs below used the first screen, in Streamlit.
+screen is a React app (`web/`), which replaced a first screen built in Streamlit; the runs
+below used the Streamlit screen.
 
 Two runs through the real API and the real models:
 
@@ -371,8 +372,7 @@ src/agent/     the pipeline as a graph (graph.py) and the question router
 src/ask.py     ask one question:  uv run python -m src.ask --workspace eval-golden "..."
 src/api/       the web app's API: uploads and their jobs, sessions, quotas, spend caps, questions,
                delete, and serving the built page
-src/ui/        the first browser screen (Streamlit), to be replaced by web/
-web/           the browser screen in React (in progress)
+web/           the browser screen in React, built into files the API serves
 migrations/    the database tables (Alembic), one numbered file per change
 eval/          question sets, metrics, judge, answer cache, the run command, ablation.md,
                bakeoff.py (the parser comparison), bakeoff_parsers.py (the two parsers only that
