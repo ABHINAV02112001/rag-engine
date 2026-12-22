@@ -12,6 +12,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -439,11 +440,6 @@ def from_address(peer: str) -> TestClient:
     return TestClient(app, raise_server_exceptions=False, client=(peer, 50000))
 
 
-def new_sessions(client: TestClient, reported: str | None, times: int = 6) -> list[int]:
-    headers = {app_module.VISITOR_HEADER: reported} if reported is not None else {}
-    return [client.post("/sessions", headers=headers).status_code for _ in range(times)]
-
-
 def stored_hashes(owner) -> set[str]:
     with Session(owner) as s:
         return set(
@@ -451,33 +447,17 @@ def stored_hashes(owner) -> set[str]:
         )
 
 
-@pytest.mark.parametrize("loopback", ["127.0.0.1", "::1"])
-def test_from_the_local_ui_the_visitor_s_reported_address_is_counted(
-    visitor, owner, loopback
-) -> None:
-    ui = from_address(loopback)
-    assert new_sessions(ui, "198.51.100.7") == [201] * 5 + [429]
-    assert new_sessions(ui, "198.51.100.8", times=1) == [201]  # another visitor: own count
-    assert new_sessions(ui, "2001:db8::1", times=1) == [201]
-    assert sessions.address_hash(SECRET, "198.51.100.7") in stored_hashes(owner)
-    assert sessions.address_hash(SECRET, loopback) not in stored_hashes(owner)
-
-
-def test_a_reported_address_from_any_other_connection_is_ignored(visitor, owner) -> None:
-    """Anyone reaching the API directly cannot pick the address the limit counts."""
-    direct = from_address("203.0.113.9")
+@pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "203.0.113.9"])
+def test_the_visitor_header_is_ignored_even_from_loopback(visitor, owner, peer) -> None:
+    """The browser talks to the API directly, so the connection's own address is counted and no
+    header can name another, not even from this machine."""
+    connection = from_address(peer)
     forged = [f"198.51.100.{n}" for n in range(6)]
     codes = [
-        direct.post("/sessions", headers={app_module.VISITOR_HEADER: a}).status_code for a in forged
+        connection.post("/sessions", headers={"X-Visitor-Address": a}).status_code for a in forged
     ]
     assert codes == [201] * 5 + [429]
-    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "203.0.113.9")}
-
-
-@pytest.mark.parametrize("reported", ["", "not-an-address", "198.51.100.7, 10.0.0.1", "unknown"])
-def test_a_reported_address_that_is_not_an_ip_address_is_ignored(visitor, owner, reported) -> None:
-    assert new_sessions(from_address("127.0.0.1"), reported, times=1) == [201]
-    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "127.0.0.1")}
+    assert stored_hashes(owner) == {sessions.address_hash(SECRET, peer)}
 
 
 def test_at_start_up_open_reservations_are_settled_and_unfinished_jobs_fail(
@@ -1516,3 +1496,199 @@ def test_a_csv_passage_is_located_by_its_file_name_and_rows(asker, web_factory, 
     passages = ask(asker.client).json()["passages"]
     assert [p["location"] for p in passages] == ["prices.csv, rows 2-6"]
     assert passages[0]["file_name"] == "prices.csv"
+
+
+# --- the page, the security headers and no CORS ---------------------------------------------------
+
+# Pinned here as text, not imported, so any change to the policy fails this test.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+    "frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+EXPECTED_HEADERS = {
+    "content-security-policy": CONTENT_SECURITY_POLICY,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+    "cross-origin-resource-policy": "same-origin",
+}
+PAGE_FILES = {
+    "index.html": b"<!doctype html><title>RAG Engine</title>",
+    "favicon.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+    "assets/index-abc123.js": b"console.log(1)",
+    "assets/index-abc123.css": b"body{}",
+    "assets/inter-latin-abc123.woff2": b"wOF2",
+    "assets/notes.txt": b"a file type the page never serves",
+    "secret.txt": b"outside the served paths",
+    # Files named like the API's paths: they must never answer in place of the API.
+    "sessions": b"page file",
+    "uploads": b"page file",
+    "questions": b"page file",
+    "session": b"page file",
+    "jobs/1": b"page file",
+}
+
+
+@pytest.fixture
+def built(tmp_path):
+    """A built page in a folder of its own, served in place of web/dist."""
+    folder = tmp_path / "dist"
+    for name, content in PAGE_FILES.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(content)
+    # A file of a served type just outside the page's folder: no path may reach it.
+    (tmp_path / "private.js").write_bytes(b"outside the served paths")
+    app.dependency_overrides[app_module.page_folder] = lambda: folder
+    return folder
+
+
+def test_the_page_and_its_files_are_served_at_the_root(client, built) -> None:
+    for path, name, media_type, cache in [
+        ("/", "index.html", "text/html; charset=utf-8", "no-cache"),
+        ("/favicon.svg", "favicon.svg", "image/svg+xml", "no-cache"),
+        (
+            "/assets/index-abc123.js",
+            "assets/index-abc123.js",
+            "text/javascript; charset=utf-8",
+            "public, max-age=31536000, immutable",
+        ),
+        (
+            "/assets/index-abc123.css",
+            "assets/index-abc123.css",
+            "text/css; charset=utf-8",
+            "public, max-age=31536000, immutable",
+        ),
+        (
+            "/assets/inter-latin-abc123.woff2",
+            "assets/inter-latin-abc123.woff2",
+            "font/woff2",
+            "public, max-age=31536000, immutable",
+        ),
+    ]:
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.content == PAGE_FILES[name]
+        assert response.headers["content-type"] == media_type
+        assert response.headers["cache-control"] == cache
+        head = client.head(path)
+        assert (head.status_code, head.content) == (200, b""), path
+        assert head.headers["content-type"] == media_type
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/index.html",
+        "/secret.txt",
+        "/assets/notes.txt",
+        "/assets/missing.js",
+        "/assets/.hidden.js",
+        "/assets/..%5Csecret.txt",
+        "/assets/..%5C..%5Cpyproject.toml",
+        "/assets/%2E%2E%2Fsecret.txt",
+        "/assets/../secret.txt",
+        "/assets/..%5C..%5Cprivate.js",
+        "/assets/..%2F..%2Fprivate.js",
+        "/assets/%2E%2E%5C%2E%2E%5Cprivate.js",
+        "/jobs",
+        "/anything",
+    ],
+)
+def test_nothing_outside_the_built_page_s_own_files_is_served(client, built, path) -> None:
+    response = client.get(path)
+    assert response.status_code == 404
+    assert b"outside the served paths" not in response.content
+    assert b"never serves" not in response.content
+
+
+def test_every_api_path_still_answers_and_is_not_shadowed_by_the_page(visitor, built) -> None:
+    started = visitor.post("/sessions")
+    assert started.status_code == 201 and set(started.json()) == {"token", "expires_at"}
+    token = {"X-Session-Token": started.json()["token"]}
+    uploaded = visitor.post(
+        "/uploads",
+        files={"file": ("report.pdf", io.BytesIO(PDF), "application/pdf")},
+        headers=token,
+    )
+    assert uploaded.status_code == 202 and uploaded.json()["status"] == "queued"
+    job_id = uploaded.json()["job_id"]
+    seen = visitor.get(f"/jobs/{job_id}", headers=token)
+    assert seen.status_code == 200 and seen.json()["job_id"] == job_id
+    asked = visitor.post("/questions", json={"question": "Why?", "source": "x"}, headers=token)
+    assert (asked.status_code, asked.json()["detail"]) == (400, app_module.BAD_SOURCE)
+    # A GET on an API path is still the API's refusal, never a page file.
+    for path in ("/sessions", "/uploads", "/questions", "/session"):
+        response = visitor.get(path, headers=token)
+        assert response.status_code == 405, path
+        assert b"page file" not in response.content
+    assert visitor.delete("/session", headers=token).json()["deleted"] is True
+
+
+def test_every_response_carries_the_exact_security_headers(
+    client, built, folder, monkeypatch
+) -> None:
+    monkeypatch.setattr(app_module, "MAX_REQUEST_BYTES", 500)
+    responses = {
+        "the page": client.get("/"),
+        "a script": client.get("/assets/index-abc123.js"),
+        "an API reply": client.get("/jobs/999"),
+        "a refused method": client.get("/sessions"),
+        "an unknown path": client.get("/anything"),
+        "a request over the size limit": post(client, "big.txt", b"word " * 200),
+    }
+    app.dependency_overrides[current_workspace] = lambda: WORKSPACE
+
+    def broken_factory():
+        raise RuntimeError("broken")
+
+    app.dependency_overrides[web_state] = lambda: WebState(
+        broken_factory, FakeEmbedder(), folder, SECRET, FakeLLM()
+    )
+    responses["an unexpected error"] = client.get("/jobs/1")
+    assert responses["an unexpected error"].status_code == 500
+    assert responses["a request over the size limit"].status_code == 413
+    for name, response in responses.items():
+        sent = {key: response.headers.get(key) for key in EXPECTED_HEADERS}
+        assert sent == EXPECTED_HEADERS, name
+
+
+def test_no_cors_header_is_ever_sent(visitor, built) -> None:
+    origin = {"Origin": "https://evil.example"}
+    preflight = {
+        **origin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "x-session-token",
+    }
+    responses = [
+        visitor.get("/", headers=origin),
+        visitor.post("/sessions", headers=origin),
+        visitor.get("/jobs/1", headers=origin),
+        visitor.options("/sessions", headers=preflight),
+        visitor.options("/questions", headers=preflight),
+        visitor.options("/", headers=preflight),
+    ]
+    for response in responses:
+        assert not [key for key in response.headers if key.lower().startswith("access-control-")]
+    assert all(response.status_code == 405 for response in responses[3:])
+
+
+def test_the_api_starts_and_answers_when_the_page_has_not_been_built(
+    web_factory, folder, tmp_path
+) -> None:
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
+    app.dependency_overrides[web_state] = lambda: state
+    app.dependency_overrides[app_module.page_folder] = lambda: tmp_path / "never-built"
+    try:
+        with TestClient(app, raise_server_exceptions=False) as started:  # runs the start-up
+            assert started.post("/sessions").status_code == 201
+            page = started.get("/")
+            assert (page.status_code, page.json()["detail"]) == (404, app_module.PAGE_NOT_BUILT)
+            assert page.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+            assert started.get("/assets/index-abc123.js").status_code == 404
+            assert started.get("/favicon.svg").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_the_real_page_folder_is_web_dist() -> None:
+    assert app_module.PAGE_FOLDER == Path(app_module.__file__).resolve().parents[2] / "web" / "dist"

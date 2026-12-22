@@ -2,9 +2,9 @@
 
 Endpoints so far:
 
+- ``GET /``: the React app's built page; its files at ``/assets/...`` and ``/favicon.svg``.
 - ``POST /sessions``: start an anonymous session (at most 5 an hour from one network address:
-  the visitor's, as the local UI reports it in ``X-Visitor-Address``, believed only from a
-  loopback connection).
+  the connection's own; no header can name another).
   Answers with a signed token; every other request carries it in the ``X-Session-Token``
   header. The workspace a request belongs to comes only from that token, never from the request.
 - ``POST /uploads``: save one file and start its upload job (src/api/jobs.py) in the
@@ -27,12 +27,15 @@ are in src/api/sessions.py; the sweep runs at start-up and every 10 minutes.
 No error reaches the visitor as a stack trace or an internal message: refusals carry the plain
 reason from the job's rules, and anything unexpected is answered with one fixed sentence and
 logged by its type only. Nothing here logs a file name, file text or a question.
+
+Every response carries the security headers below, the content security policy among them.
+No CORS header is ever sent: the page and the API share one address.
 """
 
 import asyncio
 import contextlib
-import ipaddress
 import logging
+import re
 import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -42,7 +45,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -180,9 +183,33 @@ async def session_invalid(request: Request, exc: SessionInvalid) -> JSONResponse
 
 
 @app.exception_handler(Exception)
-async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+async def unexpected_error(request: Request, exc: Exception) -> Response:
     log.error("request failed (%s)", type(exc).__name__)
-    return JSONResponse(status_code=500, content={"detail": SERVER_ERROR})
+    # This handler runs outside the middleware, so it adds the headers itself.
+    return with_security_headers(JSONResponse(status_code=500, content={"detail": SERVER_ERROR}))
+
+
+# Sent with every response, the page's and the API's alike. The policy lets the page load
+# scripts, styles, fonts and images and make requests only from its own address, so even a
+# future bug that drew an image or a link from elsewhere could not make the browser fetch it.
+# Inline styles are allowed (styles only, never scripts): the dialog components set them while
+# running. No Access-Control-Allow-Origin is ever sent: the page and the API share one
+# address, so no other website can call the API from a visitor's browser.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+        "frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+def with_security_headers(response: Response) -> Response:
+    response.headers.update(SECURITY_HEADERS)
+    return response
 
 
 @app.middleware("http")
@@ -195,31 +222,16 @@ async def refuse_oversized_requests(request: Request, call_next):
     return await call_next(request)
 
 
-# The UI calls the API from the server, so the connection's address is the UI's, the same for
-# every visitor. The UI passes the visitor's own address in this header. It is believed only
-# from a loopback connection, where the UI runs; from any other connection it is ignored, so
-# nobody reaching the API directly can forge it. A value that is not an IP address is ignored.
-VISITOR_HEADER = "X-Visitor-Address"
+# Added last, so it runs outermost and also covers replies the middleware above gives itself.
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    return with_security_headers(await call_next(request))
 
 
 def visitor_address(request: Request) -> str:
-    """The address the new-session limit counts: the visitor's, as the local UI reports it, or
-    else the connection's own."""
-    peer = request.client.host if request.client else "unknown"
-    reported = request.headers.get(VISITOR_HEADER, "").strip()
-    if not reported or not _is_loopback(peer):
-        return peer
-    try:
-        return str(ipaddress.ip_address(reported))
-    except ValueError:
-        return peer
-
-
-def _is_loopback(address: str) -> bool:
-    try:
-        return ipaddress.ip_address(address).is_loopback
-    except ValueError:
-        return False
+    """The address the new-session limit counts: the connection's own. The browser talks to
+    the API directly, so no header can name another address, not even from this machine."""
+    return request.client.host if request.client else "unknown"
 
 
 @app.post("/sessions", status_code=201)
@@ -417,3 +429,62 @@ def delete_session(workspace: Workspace, state: State, now: Now) -> JSONResponse
     return JSONResponse(
         status_code=202, content={"deleted": False, "detail": sessions.DELETE_PENDING}
     )
+
+
+# --- the page -------------------------------------------------------------------------------
+
+# The React app's built files (``npm run build`` in web/). Served from three fixed paths only,
+# so no file can ever answer in place of an API path. If the page has not been built, the API
+# still starts and answers; only these paths say so.
+PAGE_FOLDER = Path(__file__).resolve().parents[2] / "web" / "dist"
+PAGE_NOT_BUILT = "The page has not been built."
+NOT_FOUND = "Not found."
+# Set here rather than guessed from the system, which on Windows can get them wrong.
+MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+}
+ASSET_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+
+
+def page_folder() -> Path:
+    """Where the built page is. A dependency, so tests can point it elsewhere."""
+    return PAGE_FOLDER
+
+
+Page = Annotated[Path, Depends(page_folder)]
+
+
+def page_file(folder: Path, name: str, cache: str) -> FileResponse:
+    path = folder / name
+    media_type = MEDIA_TYPES.get(path.suffix)
+    if (
+        not ASSET_NAME.fullmatch(name)
+        or media_type is None
+        or not path.is_file()
+        or path.resolve().parent != folder.resolve()
+    ):
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    return FileResponse(path, media_type=media_type, headers={"Cache-Control": cache})
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+def page(folder: Page) -> FileResponse:
+    if not (folder / "index.html").is_file():
+        raise HTTPException(status_code=404, detail=PAGE_NOT_BUILT)
+    return page_file(folder, "index.html", "no-cache")
+
+
+@app.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+def favicon(folder: Page) -> FileResponse:
+    return page_file(folder, "favicon.svg", "no-cache")
+
+
+@app.api_route("/assets/{name}", methods=["GET", "HEAD"], include_in_schema=False)
+def asset(name: str, folder: Page) -> FileResponse:
+    """A built script, style sheet or font. Their names carry a hash of their content, so a
+    browser may keep them for a year."""
+    return page_file(folder / "assets", name, "public, max-age=31536000, immutable")
