@@ -4316,3 +4316,5 @@ proxy, the proxy's forwarded address, trusted only from the proxy).
 
 The measured pipeline, the API's endpoints and replies, the quotas, the spend caps and the stored
 data are not changed by this decision.
+
+**An incident while building the screens (2026-12-21):** `npx` was run from the wrong folder, so npm fetched and ran a deprecated stub package named `tsc` (2.0.4); its code was read and only printed a warning, and it was cleared from the npm cache without touching the project.
