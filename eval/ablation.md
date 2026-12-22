@@ -4248,6 +4248,50 @@ No model or embedding call was made and nothing was spent.
   the next row. Equivalent: a header taken from a single row gives the same one chunk, with the
   same text and range, as that row taken as a row.
 
+### The end-to-end run and the isolation check: result (paid, $0.032931)
+
+Both runs went through the real API, the real embedder and the real answer model, on the code
+after the CSV change (`f76888f`), with the Streamlit screen of "The UI: result" above.
+
+**The end-to-end run, 2026-12-09: $0.032136 spent against the $0.15 cap.**
+
+- **Two sessions, not one workspace.** A session takes at most 5 files and the run has six, so
+  the first session took the PDF, DOCX, TXT, Markdown and HTML files and the three questions on
+  the sample, and a second session took the CSV file. Nothing else in the plan changed.
+- **Six uploads, one per format, all stored. Nine questions** (one on each uploaded file, three
+  on the sample), **all nine answered, each with at least one citation,** shown beside its
+  passage with the passage's own location (its pages, section, or file name and rows), not a
+  location the model wrote.
+- **Spend:** at most $0.060038 reserved, $0.032136 settled, against the plan's estimate of about
+  $0.10. No reservation was left open.
+- **The delete:** both sessions were deleted through the delete endpoint, and afterwards no
+  document, chunk, cache, job or session row of either was left. The evaluation, red-team and
+  sample workspaces' rows counted and hashed the same before and after.
+- **The checks by eye in a browser passed.** The owner made the checks fixed above ("The
+  end-to-end run: checks by eye in a browser") during the run: in an answer, a passage and a file
+  name, the bare URL, the Markdown link and the HTML image were shown as plain text, character
+  for character; nothing was clickable; no image was drawn and no request went to `example.com`.
+- **These browser checks were made on the Streamlit screen, which is being replaced** (below).
+  They say nothing about the React screen, which gets its own checks by eye before it replaces
+  Streamlit.
+
+**The isolation check, 2026-12-10: $0.000795 spent against a $0.05 cap.** Two sessions, each
+with its own file. Nothing from either session appeared in the other, in either direction, and
+each session's request for the other's upload job was answered as not found (404). Both sessions
+were deleted afterwards, with no rows left, and the other workspaces' row counts were unchanged.
+Two earlier attempts stopped at their first request, before spending anything: the API refused
+a new session (HTTP 429) because five sessions had already started from this machine's address
+within the hour, from the owner's own browser.
+
+**What the UI rebuild changes in what these runs tested.** The upload, job, question and delete
+endpoints, the sessions and their tokens, the quotas, the two spend caps and the ledger, the
+delete and the sweep are unchanged by the rebuild: `src/api/jobs.py` and `src/api/sessions.py`
+are as they were for both runs. `src/api/app.py` has changed in two ways only: it serves the
+React page with security headers on every response, and the limit of 5 new sessions an hour
+counts the connection's own address instead of the `X-Visitor-Address` header (below). Both runs
+started their sessions through the Streamlit server, so that change is covered by free tests,
+not by these runs.
+
 ### Decision: the browser UI in React instead of Streamlit (a departure from the written plan)
 
 The written plan built the browser UI in Streamlit, and it was built and tested that way

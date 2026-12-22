@@ -4,8 +4,9 @@ Upload your own documents, ask questions, and get answers with citations. When t
 weak, the system abstains instead of guessing.
 
 **Status: the evaluation harness, ingestion, the question-answering pipeline and its security
-defences are built and measured. The web app (and with it uploading your own files) and
-deployment are not built yet.** Every change was scored on the same 197 questions against the
+defences are built and measured. The web app's API (uploading your own files, sessions,
+questions, delete) is built and was tested end to end; its browser screen is being rebuilt in
+React. Deployment is not built yet.** Every change was scored on the same 197 questions against the
 last setup kept, one change at a time, and a change that did not help was dropped and written
 up. The pipeline the measurements kept: fixed chunks, vector search for the top 10 passages, an
 answer that cites a passage for each claim, "I don't know." when the evidence is weak, and an
@@ -243,8 +244,7 @@ other computers on your network cannot reach it.
 
 The ingest command reads the evaluation documents listed in the two question files (download
 them as described in [`eval/sources.md`](eval/sources.md)), cuts them into chunks, embeds the
-chunks and stores them. Uploading your own files is not possible yet: that comes with the web
-app. The readers for the other file types below are used by the same code and are covered by
+chunks and stores them. Your own files are uploaded through the web app (below). The readers for the other file types below are used by the same code and are covered by
 tests, but no command ingests an arbitrary file yet.
 
 ```bash
@@ -280,6 +280,31 @@ A section is the path of headings above the passage, for example `report.docx, s
 Annual report > Results`. A file with no headings is cited by its name alone, never as
 "page 1". Other types (`.doc`, `.rtf` and so on) are refused with a clear message, as are files
 over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read, in any format.
+
+## The web app (in progress)
+
+The API (`src/api/`) gives each visitor an anonymous session with its own workspace, and takes
+uploads, questions about the visitor's files or a sample document, and a delete. A session has
+quotas (5 files, 500 PDF pages, 1,000,000 tokens, 30 questions), and every paid request is
+reserved against a daily cap of $1.00 and a total cap of $15.00 before it is sent. The browser
+screen is being rebuilt in React (`web/`); the runs below used the first screen, in Streamlit.
+
+Two runs through the real API and the real models:
+
+- **End to end (2026-12-09, $0.032):** two sessions (a session takes 5 files), six uploads, one
+  per file type (PDF, Word, plain text, Markdown, HTML, CSV), all stored; nine questions, each
+  answered with at least one citation shown with its passage's own location. Both sessions were
+  deleted with no rows left, and the evaluation, red-team and sample data were unchanged. An
+  answer, a passage and a file name holding a URL, a Markdown link and an HTML image were checked
+  by eye in a browser: shown as plain text, nothing clickable, no image drawn and no request
+  made. Those checks were made on the Streamlit screen; the React screen gets its own.
+- **Isolation between sessions (2026-12-10, $0.0008):** nothing from either session appeared in
+  the other, in either direction, and neither could see the other's upload job. Both were deleted
+  afterwards.
+
+The rebuild changes only how the API serves the page and which address the limit on new
+sessions counts. The uploads, questions, sessions, quotas, caps and delete these runs tested
+are unchanged.
 
 ## The evaluation harness
 
@@ -338,7 +363,10 @@ src/generation/ prompts, LLM wrapper, answers with citations, the output cleanin
                the naive pipeline
 src/agent/     the pipeline as a graph (graph.py) and the question router
 src/ask.py     ask one question:  uv run python -m src.ask --workspace eval-golden "..."
-src/api/       (empty: the web app is not built yet)
+src/api/       the web app's API: uploads and their jobs, sessions, quotas, spend caps, questions,
+               delete, and serving the built page
+src/ui/        the first browser screen (Streamlit), to be replaced by web/
+web/           the browser screen in React (in progress)
 migrations/    the database tables (Alembic), one numbered file per change
 eval/          question sets, metrics, judge, answer cache, the run command, ablation.md,
                bakeoff.py (the parser comparison), bakeoff_parsers.py (the two parsers only that
