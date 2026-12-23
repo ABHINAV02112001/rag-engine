@@ -52,8 +52,8 @@ function timeLeft(minutes: number): string {
 function Meter({ label, used, limit }: { label: string; used: number; limit: number }) {
   const shown = Math.min(used, limit)
   return (
-    <div className="flex w-24 flex-col gap-1" aria-label={`${label}: ${shown} of ${limit}`} role="group">
-      <span className="text-xs text-muted-foreground">
+    <div className="flex min-w-24 flex-col gap-1" aria-label={`${label}: ${shown} of ${limit}`} role="group">
+      <span className="text-xs whitespace-nowrap text-muted-foreground">
         {label} {shown} of {limit}
       </span>
       <Progress value={(100 * shown) / limit} aria-label={label} />
@@ -64,7 +64,7 @@ function Meter({ label, used, limit }: { label: string; used: number; limit: num
 /** The meters and the time left, shown once a session exists. */
 export function SessionBar({ usage, minutes }: { usage: Usage; minutes: number }) {
   return (
-    <div className="flex items-center gap-4">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
       <Meter label="Files" used={usage.files} limit={MAX_FILES} />
       <Meter label="Questions" used={usage.questions} limit={MAX_QUESTIONS} />
       <span className="text-xs whitespace-nowrap text-muted-foreground">{timeLeft(minutes)}</span>
@@ -151,7 +151,12 @@ export function DeleteSession({ canDelete, onDeleted }: DeleteProps) {
           ) : (
             <>
               <AlertDialogCancel disabled={phase.step === 'deleting'}>Cancel</AlertDialogCancel>
-              <Button variant="destructive" disabled={phase.step === 'deleting'} onClick={() => void remove()}>
+              <Button
+                variant="destructive"
+                className="bg-red-600 text-white hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-700"
+                disabled={phase.step === 'deleting'}
+                onClick={() => void remove()}
+              >
                 {phase.step === 'deleting' ? 'Deleting…' : 'Delete'}
               </Button>
             </>

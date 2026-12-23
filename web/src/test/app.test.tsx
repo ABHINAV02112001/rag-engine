@@ -159,6 +159,15 @@ describe('uploading', () => {
     expect(screen.queryByText('report.pdf')).toBeNull()
   })
 
+  test('a long file name is cut short in its row, with the whole name on hover', async () => {
+    const name = `${'a-very-long-file-name-'.repeat(8)}.pdf`
+    const { choose } = renderApp({ 'POST /sessions': SESSION, 'POST /uploads': queued(1), 'GET /jobs/1': job({ file_name: name }) })
+    await choose(pdf(name))
+    const shown = await screen.findByText(name)
+    expect(shown).toHaveAttribute('title', name)
+    expect(shown).toHaveClass('truncate', 'min-w-0')
+  })
+
   test('several files are queued and sent one after another, in one session', async () => {
     const first = gate()
     const { calls, choose } = renderApp({

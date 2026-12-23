@@ -15,6 +15,7 @@ import {
   resetSessionState,
   type JobReply,
 } from '@/api'
+import { EXAMPLES } from '@/components/Ask'
 import { NOT_LISTED } from '@/components/Documents'
 import { DELETED, SESSION_ENDED } from '@/components/Session'
 import { NO_FILES, gate, inUse, installFakeApi, sessionReply, withoutMeters, type FakeReplies, type FakeReply } from './hostile'
@@ -280,6 +281,46 @@ describe('the file list of a page opened again', () => {
   })
 })
 
+// The tests' browser draws nothing, so these pin the styles that keep the layout in place, not
+// the layout itself. Whether it looks right, at 390 pixels above all, only a real browser shows.
+describe('styles the layout depends on', () => {
+  test('the panels keep their widths whatever they hold, and long words break', () => {
+    renderApp()
+    const panels = screen.getByRole('main').parentElement!
+    expect(panels).toHaveClass('grid-cols-1', 'lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]', 'wrap-anywhere')
+    expect(screen.getByRole('main').firstElementChild).toHaveClass('min-w-0')
+  })
+
+  test('the longest example wraps inside its chip', () => {
+    renderApp()
+    for (const chip of within(screen.getByRole('list', { name: 'Example questions' })).getAllByRole('button')) {
+      expect(chip).toHaveClass('whitespace-normal', 'max-w-full', 'h-auto')
+      expect(chip).not.toHaveClass('whitespace-nowrap', 'h-6')
+    }
+  })
+
+  test('the Delete button in the dialog is solid red with white text, in light and dark', async () => {
+    heldSession()
+    const { user } = renderApp()
+    await user.click(deleteButton())
+    const button = screen.getByRole('button', { name: 'Delete' })
+    expect(button).toHaveClass('bg-red-600', 'dark:bg-red-600', 'text-white')
+    expect(button.className).not.toMatch(/bg-destructive|text-destructive/)
+  })
+
+  test('each meter stays on one line, and the meters and the delete button wrap as whole pieces', async () => {
+    heldSession()
+    renderApp({ 'GET /session': inUse(5, 30) })
+    await findMeter('Files: 5 of 5')
+    for (const name of ['Files', 'Questions']) {
+      expect(within(meter(name)).getByText(/ of /)).toHaveClass('whitespace-nowrap')
+      expect(meter(name)).not.toHaveClass('w-24')
+    }
+    expect(meter('Files').parentElement).toHaveClass('flex-wrap')
+    expect(deleteButton().parentElement).toHaveClass('flex-wrap')
+  })
+})
+
 describe('limits reached', () => {
   test('five files: the meter is full and the drop zone is disabled, with the reason', async () => {
     heldSession()
@@ -305,6 +346,12 @@ describe('limits reached', () => {
     expect(screen.getByRole('region', { name: 'Ask a question' })).toHaveAttribute('title', QUESTIONS_USED)
     expect(screen.getByRole('textbox', { name: 'Your question' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Try the sample document' })).toBeDisabled()
+    // The reason on hover: a disabled button ignores the pointer, so what holds it must say why.
+    for (const name of ['Try the sample document', EXAMPLES[0], EXAMPLES[1], EXAMPLES[2]]) {
+      const button = screen.getByRole('button', { name })
+      expect(button).toBeDisabled()
+      expect(button.closest('[title]')).toHaveAttribute('title', QUESTIONS_USED)
+    }
     // Uploading is a separate limit, still open.
     expect(screen.getByRole('button', { name: 'choose one' })).toBeEnabled()
   })

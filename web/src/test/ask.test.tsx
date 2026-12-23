@@ -178,6 +178,9 @@ describe('the answer', () => {
     const text = claim.getByText(/Line 1 of a long passage/)
     const toggle = claim.getByRole('button', { name: 'Show all' })
     expect(text).toHaveClass('line-clamp-6')
+    // Padding on the folded text itself would show the top of a seventh line. This pins the
+    // cause; only a real browser shows the line.
+    expect(text.className).not.toMatch(/(^|\s)p[xytb]?-/)
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
     await user.click(toggle)
     expect(text).not.toHaveClass('line-clamp-6')

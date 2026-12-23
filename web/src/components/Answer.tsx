@@ -140,15 +140,19 @@ function Folded({ text }: { text: string }) {
   return (
     <div className="flex flex-col items-start gap-1">
       {/* The whole text is always in the page; folding only hides the rest from view. */}
-      <p
-        id={id}
-        className={cn(
-          'w-full rounded-md bg-background px-2.5 py-2 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground',
-          long && !open && 'line-clamp-6',
-        )}
-      >
-        {text}
-      </p>
+      {/* The space around the text is the box's, not the text's: a folded text with padding of
+          its own shows the top of the next line in it. */}
+      <div className="w-full rounded-md bg-background px-2.5 py-2">
+        <p
+          id={id}
+          className={cn(
+            'text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground',
+            long && !open && 'line-clamp-6',
+          )}
+        >
+          {text}
+        </p>
+      </div>
       {long && (
         <Button variant="link" size="xs" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
           {open ? 'Show less' : 'Show all'}

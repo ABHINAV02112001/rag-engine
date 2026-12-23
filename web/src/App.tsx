@@ -70,7 +70,7 @@ export default function App({ pollMs }: { pollMs?: number }) {
               Answers from your own documents, with their sources
             </p>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             {state.usage !== null && !ended && (
               <SessionBar usage={state.usage} minutes={minutesLeft(state.usage, now)} />
             )}
@@ -83,7 +83,7 @@ export default function App({ pollMs }: { pollMs?: number }) {
 
       <div
         key={view}
-        className="mx-auto grid w-full max-w-6xl flex-1 gap-6 px-4 py-6 lg:grid-cols-[1fr_2fr]"
+        className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-6 px-4 py-6 wrap-anywhere lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]"
       >
         <aside>
           <Documents

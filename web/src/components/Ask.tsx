@@ -61,7 +61,7 @@ export function Ask({ disabled = false, disabledReason }: Props) {
 
   const blocked = working || disabled
   return (
-    <div className="flex w-full max-w-3xl flex-col gap-6">
+    <div className="flex w-full max-w-3xl min-w-0 flex-col gap-6">
       <section aria-label="Ask a question" className="flex flex-col gap-3" title={disabled ? disabledReason : undefined}>
         <Textarea
           aria-label="Your question"
@@ -122,7 +122,10 @@ export function Ask({ disabled = false, disabledReason }: Props) {
               document is {SAMPLE_DOCUMENT}.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-col items-start gap-4">
+          <CardContent
+            className="flex flex-col items-start gap-4"
+            title={disabled ? disabledReason : undefined}
+          >
             <Button variant="secondary" onClick={trySample} disabled={blocked}>
               Try the sample document
             </Button>
@@ -134,6 +137,7 @@ export function Ask({ disabled = false, disabledReason }: Props) {
                     <Button
                       variant="outline"
                       size="xs"
+                      className="h-auto min-h-6 max-w-full py-0.5 text-left whitespace-normal"
                       disabled={blocked}
                       onClick={() => {
                         setQuestion(example)
