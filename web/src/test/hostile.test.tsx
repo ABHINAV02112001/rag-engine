@@ -123,6 +123,14 @@ describe('the screens, with hostile text in every field they receive', () => {
     expectNothingActive()
   })
 
+  test("a page opened again: the names of the files the API lists, shown exactly", async () => {
+    installFakeApi()
+    sessionStorage.setItem('rag-session-token', 'held')
+    render(<App pollMs={1} />)
+    await waitFor(() => expectShownExactly(['listedFileName']))
+    expectNothingActive()
+  })
+
   test("a refused upload: the API's reason and the file's name, shown exactly", async () => {
     installFakeApi(REFUSAL_REPLIES)
     render(<App pollMs={1} />)
@@ -161,10 +169,6 @@ describe('the screens, with hostile text in every field they receive', () => {
   test("a delete during an upload: the API's message in the dialog, shown exactly", async () => {
     installFakeApi(REFUSAL_REPLIES)
     sessionStorage.setItem('rag-session-token', 'held')
-    sessionStorage.setItem(
-      'rag-session-usage',
-      JSON.stringify({ expiresAt: new Date(Date.now() + 3_600_000).toISOString(), files: 0, questions: 0 }),
-    )
     resetSessionState()
     const user = userEvent.setup()
     render(<App pollMs={1} />)
@@ -177,7 +181,7 @@ describe('the screens, with hostile text in every field they receive', () => {
 
   test('every field the fake API sends is covered by a screen test above', () => {
     const covered: Field[] = [
-      'uploadName', 'jobFileName', 'jobError', 'uploadRefused', 'answer', 'claim1', 'claim2',
+      'uploadName', 'jobFileName', 'listedFileName', 'jobError', 'uploadRefused', 'answer', 'claim1', 'claim2',
       'passage1FileName', 'passage1Location', 'passage1Text', 'passage2FileName',
       'passage2Location', 'passage2Text', 'questionRefused', 'deletePending',
     ]

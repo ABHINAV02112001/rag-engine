@@ -162,10 +162,10 @@ export function DeleteSession({ canDelete, onDeleted }: DeleteProps) {
   )
 }
 
-type BannerProps = { state: SessionState; expired: boolean; onStartAgain: () => void }
+type BannerProps = { state: SessionState; onStartAgain: () => void }
 
 /** The states that affect the whole page, across its top. */
-export function Banners({ state, expired, onStartAgain }: BannerProps) {
+export function Banners({ state, onStartAgain }: BannerProps) {
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-2 px-4 empty:hidden [&:not(:empty)]:pt-4">
       {state.unreachable && (
@@ -180,7 +180,7 @@ export function Banners({ state, expired, onStartAgain }: BannerProps) {
           <AlertTitle>{state.capReached}</AlertTitle>
         </Alert>
       )}
-      {(state.ended || expired) && (
+      {state.ended && (
         <Alert>
           <CircleAlert aria-hidden />
           <AlertTitle>{SESSION_ENDED}</AlertTitle>

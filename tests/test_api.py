@@ -82,12 +82,14 @@ class FakeLLM:
         self.reply = reply or {"answer": "I don't know.", "claims": []}
         self.error = error
         self.calls = 0
+        self.prompt = ""  # the last user message it was sent
 
     def generate(self, system: str, user: str) -> LLMResult:
         raise AssertionError("the measured pipeline asks for JSON")
 
     def generate_json(self, system: str, user: str, schema, name: str) -> LLMResult:
         self.calls += 1
+        self.prompt = user
         if self.error is not None:
             raise self.error
         return LLMResult(text=json.dumps(self.reply), input_tokens=1200, output_tokens=80)
@@ -178,6 +180,29 @@ def test_a_session_never_sees_another_session_s_job(client, owner) -> None:
     )
 
 
+def test_the_file_list_holds_the_session_s_stored_and_unfinished_files_only(client, owner) -> None:
+    assert client.get("/uploads").json() == {"uploads": []}
+    stored = post(client, "report.pdf", PDF).json()["job_id"]
+    failed = post(client, "fake.pdf", b"not a pdf").json()["job_id"]
+    with Session(owner) as s, s.begin():
+        s.add(IngestJob(workspace_id=WORKSPACE, file_name="slow.pdf", status="running"))
+        assert s.get(IngestJob, failed).status == "failed"
+    response = client.get("/uploads")
+    assert response.status_code == 200
+    listed = response.json()["uploads"]
+    assert [(f["file_name"], f["status"]) for f in listed] == [
+        ("report.pdf", "done"),
+        ("slow.pdf", "running"),
+    ]
+    assert listed[0] == client.get(f"/jobs/{stored}").json()  # the same facts, in the same form
+
+
+def test_a_session_never_sees_another_session_s_files(client, owner) -> None:
+    post(client, "report.pdf", PDF)
+    app.dependency_overrides[current_workspace] = lambda: OTHER
+    assert client.get("/uploads").json() == {"uploads": []}
+
+
 def test_without_a_session_token_every_request_is_refused_in_plain_words(
     web_factory, folder
 ) -> None:
@@ -188,6 +213,8 @@ def test_without_a_session_token_every_request_is_refused_in_plain_words(
         response = post(client, "report.pdf", PDF)
         assert (response.status_code, response.json()["detail"]) == (401, sessions.NO_SESSION)
         assert client.get("/jobs/1").status_code == 401
+        assert client.get("/uploads").status_code == 401
+        assert client.get("/session").status_code == 401
     finally:
         app.dependency_overrides.clear()
 
@@ -882,6 +909,10 @@ def test_a_claim_is_located_by_its_passage_and_the_model_s_page_is_never_sent(
     assert claim == {"text": "The cooperative counted 41 members.", "passage": 1}
     (cited,) = [p for p in body["passages"] if p["number"] == claim["passage"]]
     assert cited["file_name"] == "report.pdf" and cited["location"].startswith("page")
+    # Counted from the start of the file, and said so: the page may print another number.
+    assert all(p["location"].endswith(" of the file") for p in body["passages"])
+    prompt = asker.state.llm.prompt  # the measured prompt still names pages as it did
+    assert "[Source 1: report.pdf, page" in prompt and "of the file" not in prompt
     assert set(cited) == {"number", "file_name", "location", "text"}
 
 
@@ -1617,8 +1648,11 @@ def test_every_api_path_still_answers_and_is_not_shadowed_by_the_page(visitor, b
     assert seen.status_code == 200 and seen.json()["job_id"] == job_id
     asked = visitor.post("/questions", json={"question": "Why?", "source": "x"}, headers=token)
     assert (asked.status_code, asked.json()["detail"]) == (400, app_module.BAD_SOURCE)
-    # A GET on an API path is still the API's refusal, never a page file.
-    for path in ("/sessions", "/uploads", "/questions", "/session"):
+    listed = visitor.get("/uploads", headers=token)
+    assert listed.status_code == 200 and [f["job_id"] for f in listed.json()["uploads"]] == [job_id]
+    # A GET on any other API path is still the API's refusal, never a page file.
+    assert visitor.get("/session", headers=token).json()["files_used"] == 1
+    for path in ("/sessions", "/questions"):
         response = visitor.get(path, headers=token)
         assert response.status_code == 405, path
         assert b"page file" not in response.content
@@ -1770,6 +1804,23 @@ def test_a_long_name_goes_through_the_api_whole(client) -> None:
     assert (seen["status"], seen["file_name"]) == ("done", name)
 
 
+def test_the_session_s_use_is_what_its_quotas_count(asker, folder, web_factory) -> None:
+    def used() -> tuple[int, int]:
+        body = asker.client.get("/session").json()
+        assert set(body) == {"expires_at", "files_used", "questions_used"}
+        return body["files_used"], body["questions_used"]
+
+    assert used() == (0, 0)
+    post(asker.client, "fake.pdf", b"not a pdf")  # its job fails, and it still counts
+    post(asker.client, "tool.exe", b"MZ")  # refused at once: it does not
+    assert used() == (1, 0)
+    store(folder, "report.pdf", PDF, web_factory)
+    assert ask(asker.client).status_code == 200
+    empty = asker.client.post("/questions", json={"question": " ", "source": "own"})
+    assert empty.status_code == 400  # refused: it does not count
+    assert used() == (1, 1)
+
+
 def test_the_browser_knows_the_session_limits_and_caps_in_the_api_words() -> None:
     """The page draws its meters, disables a control at its limit and recognises a spending
     limit from these; the API's own refusals stay the authority."""
@@ -1797,7 +1848,7 @@ def test_the_browser_says_when_files_are_deleted_and_names_the_sample_as_the_api
 # --- the real API's replies, captured for the browser's tests --------------------------------
 
 # The browser's tests use a fake API written by hand. So that a change in a real reply cannot
-# pass unnoticed, this test drives the real app through all five endpoints, with the fake model
+# pass unnoticed, this test drives the real app through all seven endpoints, with the fake model
 # and embedder, and keeps each reply in a fixture the browser's tests read too: there, every
 # captured reply must pass the client's own checks, and every hand-written fake must have the
 # shape of a real one. Here, the live replies must have the shapes the fixture holds.
@@ -1806,6 +1857,8 @@ API_REPLIES = Path(__file__).resolve().parents[1] / "web" / "src" / "test" / "ap
 ENDPOINTS = {
     "POST /sessions",
     "POST /uploads",
+    "GET /uploads",
+    "GET /session",
     "GET /jobs/{job_id}",
     "POST /questions",
     "DELETE /session",
@@ -1903,6 +1956,10 @@ def capture_api_replies(web_factory, tmp_path) -> list[dict]:
                 "failed",
                 http.get(f"/jobs/{failed.json()['job_id']}", headers=mine),
             )
+            sessions.start_upload(web_factory, token.split(".")[0], "slow.pdf")  # still queued
+            keep("GET /uploads", "files stored and queued", http.get("/uploads", headers=mine))
+            with web_factory() as session, session.begin():
+                session.execute(delete(IngestJob).where(IngestJob.file_name == "slow.pdf"))
             keep("GET /jobs/{job_id}", "not this session's", http.get("/jobs/999999", headers=mine))
             keep(
                 "POST /uploads",
@@ -1919,7 +1976,10 @@ def capture_api_replies(web_factory, tmp_path) -> list[dict]:
             keep(
                 "POST /questions", "too soon", http.post("/questions", json=question, headers=mine)
             )
+            keep("GET /session", "in use", http.get("/session", headers=mine))
             keep("DELETE /session", "deleted", http.delete("/session", headers=mine))
+            keep("GET /session", "session ended", http.get("/session", headers=mine))
+            keep("GET /uploads", "session ended", http.get("/uploads", headers=mine))
             keep("GET /jobs/{job_id}", "session ended", http.get(f"/jobs/{stored}", headers=mine))
             busy = http.post("/sessions").json()["token"]
             sessions.start_upload(web_factory, busy.split(".")[0], "slow.pdf")  # still in progress
@@ -1943,11 +2003,15 @@ def test_the_browser_fixture_holds_the_real_api_replies(web_factory, tmp_path, o
         ("queued", 202),
         ("done", 200),
         ("failed", 200),
+        ("files stored and queued", 200),
         ("not this session's", 404),
         ("type not accepted", 400),
         ("answered", 200),
         ("too soon", 429),
+        ("in use", 200),
         ("deleted", 200),
+        ("session ended", 401),
+        ("session ended", 401),
         ("session ended", 401),
         ("upload in progress", 202),
     ]

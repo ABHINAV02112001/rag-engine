@@ -3,7 +3,7 @@
 // checks that prove it did not. Screens are tested against this: they render with the fake API
 // installed, and must show every value exactly while the page holds nothing active.
 import { expect, vi } from 'vitest'
-import type { AnswerReply, DeleteReply, JobReply, SessionReply, UploadReply } from '@/api'
+import type { AnswerReply, DeleteReply, FileListReply, JobReply, SessionReply, UploadReply, UsageReply } from '@/api'
 import captured from './api-replies.json'
 
 // --- the real API's replies -------------------------------------------------------------------
@@ -108,6 +108,7 @@ function hostile(field: string, lead: number): string {
 const FIELD_NAMES = [
   'uploadName', // the name of a file being uploaded, from the visitor's own computer
   'jobFileName',
+  'listedFileName',
   'jobError',
   'answer',
   'claim1',
@@ -145,6 +146,18 @@ export const HOSTILE_REPLIES: FakeReplies = {
     body: { token: 'fake-token', expires_at: new Date(Date.now() + 86_400_000).toISOString() } satisfies SessionReply,
   },
   'POST /uploads': { status: 202, body: { job_id: 1, status: 'queued' } satisfies UploadReply },
+  'GET /uploads': {
+    status: 200,
+    body: {
+      uploads: [
+        { job_id: 1, file_name: HOSTILE.listedFileName, status: 'done', pages_done: 1, pages_total: 1, error: null },
+      ],
+    } satisfies FileListReply,
+  },
+  'GET /session': {
+    status: 200,
+    body: { expires_at: new Date(Date.now() + 86_400_000).toISOString(), files_used: 1, questions_used: 0 } satisfies UsageReply,
+  },
   'GET /jobs/1': {
     status: 200,
     body: {
@@ -198,6 +211,22 @@ export const REFUSAL_REPLIES: FakeReplies = {
 
 // Fields the API sends that are never shown, so they need not be hostile.
 export const NOT_SHOWN = ['token', 'expires_at', 'status']
+
+/** What the API answers a session that holds no files. */
+export const NO_FILES: FakeReply = { status: 200, body: { uploads: [] } satisfies FileListReply }
+
+/** The calls made, without the reads that keep the meters up to date. */
+export const withoutMeters = (calls: string[]) => calls.filter((call) => call !== 'GET /session')
+
+/** The API's word on what a session has used, and when it ends. */
+export const inUse = (files = 0, questions = 0, minutes = 600): FakeReply => ({
+  status: 200,
+  body: {
+    expires_at: new Date(Date.now() + minutes * 60_000).toISOString(),
+    files_used: files,
+    questions_used: questions,
+  } satisfies UsageReply,
+})
 
 /** Replace fetch with the fake API. Returns the "METHOD /path" of every call made. */
 export function installFakeApi(replies: FakeReplies = HOSTILE_REPLIES): string[] {
@@ -277,6 +306,10 @@ export function gate() {
     answer: () => new Promise<FakeReply>((resolve) => waiting.push(resolve)),
     get pending() {
       return waiting.length
+    },
+    /** Takes the oldest waiting request out of the line, to be answered later. */
+    takeFirst() {
+      return waiting.shift()!
     },
     release(reply: FakeReply) {
       waiting.shift()!(reply)

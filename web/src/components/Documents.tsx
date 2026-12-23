@@ -1,7 +1,8 @@
 // The left panel: the drop zone and one row per file. Files are sent one after another, because
 // the API runs one upload job at a time in a session; each row follows its job's progress in
 // pages. Every limit and refusal is the API's: this panel holds no rules of its own, and shows
-// the API's reason in its own words, kept until the visitor dismisses it. File names, from the
+// the API's reason in its own words, kept until the visitor dismisses it. A page opened again
+// asks the API which files the session holds; the browser keeps no list of its own. File names, from the
 // visitor's computer or from the API, are shown as plain text only.
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { Check, CircleAlert, File as AnyFile, FileCode, FileSpreadsheet, FileText, Upload, X } from 'lucide-react'
@@ -15,8 +16,10 @@ import {
   MAX_UPLOAD_MB,
   UNREADABLE,
   getJob,
+  listFiles,
   refusedBeforeSending,
   uploadFile,
+  type JobReply,
 } from '@/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -29,6 +32,8 @@ const TYPES = ['PDF', 'Word', 'TXT', 'Markdown', 'HTML', 'CSV']
 const LIMITS = `Up to ${MAX_UPLOAD_MB} MB and ${MAX_PDF_PAGES} pages a file, ${MAX_FILES} files a session.`
 // How long a job is followed through a lost connection before its row says so.
 const MAX_MISSED_CHECKS = 30
+
+export const NOT_LISTED = 'The files already uploaded could not be listed. Reload the page to try again.'
 
 type Phase = 'waiting' | 'sending' | 'reading' | 'done' | 'refused'
 
@@ -59,6 +64,15 @@ function FileIcon({ name }: { name: string }) {
 }
 
 const pages = (count: number) => `${count} ${count === 1 ? 'page' : 'pages'}`
+// A listed file is stored, or its job is still queued or running.
+const listedRow = (id: number, job: JobReply): Row => ({
+  id,
+  name: job.file_name,
+  phase: job.status === 'done' ? 'done' : 'reading',
+  pagesDone: job.pages_done,
+  pagesTotal: job.pages_total,
+  reason: null,
+})
 const reasonOf = (error: unknown) => (error instanceof ApiError ? error.message : UNREADABLE)
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -72,13 +86,7 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
   const nextId = useRef(1)
   const picker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
-
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
-  }, [])
+  const [notListed, setNotListed] = useState(false)
 
   const update = useCallback((id: number, change: Partial<Row>) => {
     setRows((current) => current.map((row) => (row.id === id ? { ...row, ...change } : row)))
@@ -89,18 +97,9 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
     [update],
   )
 
-  // One file: send it, then follow its job until it is done or failed.
-  const process = useCallback(
-    async (id: number, file: File) => {
-      update(id, { phase: 'sending' })
-      let jobId: number
-      try {
-        jobId = (await uploadFile(file)).job_id
-      } catch (error) {
-        refuse(id, reasonOf(error))
-        return error
-      }
-      update(id, { phase: 'reading' })
+  // Follows a file's job until it is done or failed.
+  const follow = useCallback(
+    async (id: number, jobId: number) => {
       let missed = 0
       while (alive.current) {
         try {
@@ -122,6 +121,33 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
     [pollMs, refuse, update],
   )
 
+  // One file: send it, then follow its job.
+  const process = useCallback(
+    async (id: number, file: File) => {
+      update(id, { phase: 'sending' })
+      let jobId: number
+      try {
+        jobId = (await uploadFile(file)).job_id
+      } catch (error) {
+        refuse(id, reasonOf(error))
+        return error
+      }
+      update(id, { phase: 'reading' })
+      return follow(id, jobId)
+    },
+    [follow, refuse, update],
+  )
+
+  // Once the session is gone, and its files with it, the files still waiting are not sent into a
+  // new session behind the visitor's back.
+  const stopIfEnded = useCallback(
+    (failure: unknown) => {
+      if (!(failure instanceof ApiError && failure.sessionEnded)) return
+      for (const waiting of queue.current.splice(0)) refuse(waiting.id, failure.message)
+    },
+    [refuse],
+  )
+
   // Works through the queue, one file at a time, until it is empty.
   const pump = useCallback(async () => {
     if (running.current) return
@@ -129,17 +155,43 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
     try {
       while (alive.current && queue.current.length > 0) {
         const { id, file } = queue.current.shift()!
-        const failure = await process(id, file)
-        if (failure instanceof ApiError && failure.sessionEnded) {
-          // The session is gone, and its files with it: the files still waiting are not sent
-          // into a new session behind the visitor's back.
-          for (const waiting of queue.current.splice(0)) refuse(waiting.id, failure.message)
-        }
+        stopIfEnded(await process(id, file))
       }
     } finally {
       running.current = false
     }
-  }, [process, refuse])
+  }, [process, stopIfEnded])
+
+  // On opening: the files the session already holds, and any still being processed followed to
+  // its end. New files wait in the queue meanwhile, as the API takes one upload at a time.
+  useEffect(() => {
+    let current = true
+    alive.current = true
+    running.current = true
+    const load = async () => {
+      try {
+        const listed = (await listFiles()).map((job) => ({ row: listedRow(nextId.current++, job), job }))
+        if (!current) return
+        setRows((rows) => [...listed.map(({ row }) => row), ...rows])
+        for (const { row, job } of listed) {
+          if (row.phase === 'reading') stopIfEnded(await follow(row.id, job.job_id))
+        }
+      } catch (error) {
+        // A session that has ended has its own banner.
+        if (!current) return
+        stopIfEnded(error)
+        if (!(error instanceof ApiError && error.sessionEnded)) setNotListed(true)
+      }
+      if (!current) return
+      running.current = false
+      void pump()
+    }
+    void load()
+    return () => {
+      current = false
+      alive.current = false
+    }
+  }, [follow, pump, stopIfEnded])
 
   const add = useCallback(
     (files: Iterable<File>) => {
@@ -221,6 +273,13 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
         <p className="text-xs text-muted-foreground">{FILES_DELETED}</p>
         {disabled && disabledReason && <p className="text-xs text-muted-foreground">{disabledReason}</p>}
       </div>
+
+      {notListed && (
+        <p role="alert" className="flex items-start gap-1.5 text-xs text-destructive">
+          <CircleAlert aria-hidden className="mt-px size-3.5 shrink-0" />
+          <span>{NOT_LISTED}</span>
+        </p>
+      )}
 
       {rows.length > 0 && (
         <ul aria-label="Uploads" className="flex flex-col gap-2">

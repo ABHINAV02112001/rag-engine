@@ -8,6 +8,7 @@ import {
   MAX_FILES,
   MAX_QUESTIONS,
   QUESTIONS_USED,
+  refreshUsage,
   resetSessionState,
   sessionState,
   subscribe,
@@ -36,9 +37,13 @@ export default function App({ pollMs }: { pollMs?: number }) {
   const [toast, setToast] = useState<string | null>(null)
   const clearToast = useCallback(() => setToast(null), [])
 
-  const minutes = state.usage === null ? null : minutesLeft(state.usage, now)
-  const expired = minutes === 0
-  const ended = state.ended || expired
+  // The API alone says that a session has ended. It is asked for the session's use when the page
+  // opens with one, again until it has answered, and once the time is up by this computer's clock.
+  const { held, ended } = state
+  const expiresAt = state.usage?.expiresAt
+  useEffect(() => {
+    if (held && (expiresAt === undefined || now >= Date.parse(expiresAt))) void refreshUsage()
+  }, [held, expiresAt, now])
 
   const startAgain = () => {
     resetSessionState()
@@ -66,15 +71,15 @@ export default function App({ pollMs }: { pollMs?: number }) {
             </p>
           </div>
           <div className="flex items-center gap-4">
-            {state.usage !== null && minutes !== null && !ended && (
-              <SessionBar usage={state.usage} minutes={minutes} />
+            {state.usage !== null && !ended && (
+              <SessionBar usage={state.usage} minutes={minutesLeft(state.usage, now)} />
             )}
-            <DeleteSession canDelete={state.usage !== null && !ended} onDeleted={afterDelete} />
+            <DeleteSession canDelete={held && !ended} onDeleted={afterDelete} />
           </div>
         </div>
       </header>
 
-      <Banners state={state} expired={expired && !state.ended} onStartAgain={startAgain} />
+      <Banners state={state} onStartAgain={startAgain} />
 
       <div
         key={view}

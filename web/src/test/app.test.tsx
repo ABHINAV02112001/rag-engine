@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, test } from 'vitest'
 import App from '@/App'
 import { FILES_DELETED, MAX_UPLOAD_BYTES, SAMPLE_DOCUMENT, TOO_LARGE, TYPE_NOT_ACCEPTED, UNREACHABLE, UNREADABLE, type JobReply } from '@/api'
-import { expectNothingActive, gate, installFakeApi, sessionReply, type FakeReplies, type FakeReply } from './hostile'
+import { expectNothingActive, gate, installFakeApi, sessionReply, withoutMeters, type FakeReplies, type FakeReply } from './hostile'
 
 const SESSION = sessionReply()
 const queued = (jobId: number): FakeReply => ({ status: 202, body: { job_id: jobId, status: 'queued' } })
@@ -98,12 +98,12 @@ describe('uploading', () => {
     })
     await choose(pdf())
     await waitFor(() => expect(row('report.pdf')).toHaveAttribute('data-phase', 'done'))
-    expect(calls).toEqual(['POST /sessions', 'POST /uploads', 'GET /jobs/1'])
+    expect(withoutMeters(calls)).toEqual(['POST /sessions', 'POST /uploads', 'GET /jobs/1'])
     expect(sessionStorage.getItem('rag-session-token')).toBe('tab-token')
     const headers = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls.map(
       ([, init]) => new Headers(init.headers).get('X-Session-Token'),
     )
-    expect(headers).toEqual([null, 'tab-token', 'tab-token'])
+    expect(headers).toEqual([null, 'tab-token', 'tab-token', 'tab-token'])
   })
 
   test('progress follows the job in pages, then the row shows a check and the page count', async () => {
@@ -175,7 +175,7 @@ describe('uploading', () => {
     expect(within(row('c.pdf')).getByText('Waiting')).toBeInTheDocument()
     first.release(job({ file_name: 'a.pdf' }))
     await waitFor(() => expect(row('c.pdf')).toHaveAttribute('data-phase', 'done'))
-    expect(calls).toEqual([
+    expect(withoutMeters(calls)).toEqual([
       'POST /sessions',
       'POST /uploads',
       'GET /jobs/1',

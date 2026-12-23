@@ -1,4 +1,4 @@
-// The typed client for the API's five endpoints. The page and the API share one address, so
+// The typed client for the API's seven endpoints. The page and the API share one address, so
 // every path is relative and no other address is ever called.
 //
 // The session token lives in this tab's sessionStorage: it survives a reload, is not shared
@@ -14,7 +14,6 @@
 // spending limit reached. Screens follow these with subscribe and sessionState.
 
 const TOKEN_KEY = 'rag-session-token'
-const USAGE_KEY = 'rag-session-usage'
 const REQUEST_TIMEOUT_MS = 180_000
 const TOKEN_HEADER = 'X-Session-Token'
 
@@ -24,6 +23,7 @@ export const UNREADABLE = 'The server sent a reply that could not be read. Pleas
 
 export type SessionReply = { token: string; expires_at: string }
 export type UploadReply = { job_id: number; status: 'queued' }
+export type UsageReply = { expires_at: string; files_used: number; questions_used: number }
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
 export type JobReply = {
   job_id: number
@@ -33,6 +33,7 @@ export type JobReply = {
   pages_total: number | null
   error: string | null
 }
+export type FileListReply = { uploads: JobReply[] }
 export type Source = 'own' | 'sample'
 export type Claim = { text: string; passage: number | null }
 export type Passage = { number: number; file_name: string; location: string; text: string }
@@ -127,46 +128,26 @@ function keepToken(token: string | null) {
 
 // --- what the page shows about the session -------------------------------------------------
 
-/** What this tab's session has used, counted here as the API counts it: a file once its job is
- * created, a question once the API has started on it. The API keeps the real count and refuses
- * past it; these numbers only draw the meters. */
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const isString = (value: unknown): value is string => typeof value === 'string'
+const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0
+
+/** When the session ends and what it has used, as the API last said. Nothing is counted here,
+ * and no copy is kept in the tab: a copy could disagree with the count the API refuses by. */
 export type Usage = { expiresAt: string; files: number; questions: number }
 
 export type SessionState = {
-  usage: Usage | null // null: no session
+  held: boolean // this tab holds a session's token
+  usage: Usage | null // null: no session, or the API has not said yet
   unreachable: boolean // the last request got no reply at all
   ended: boolean // the API refused the session's token: it has ended or expired
   capReached: string | null // the API's words for a spending limit reached
 }
 
-function readUsage(): Usage | null {
-  try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(USAGE_KEY) ?? 'null')
-    if (
-      isObject(value) &&
-      isString(value.expiresAt) &&
-      isCount(value.files) &&
-      isCount(value.questions)
-    ) {
-      return { expiresAt: value.expiresAt, files: value.files, questions: value.questions }
-    }
-  } catch {
-    // Unreadable or refused: the meters start again from nothing.
-  }
-  return null
-}
-
-function writeUsage(usage: Usage | null) {
-  try {
-    if (usage === null) sessionStorage.removeItem(USAGE_KEY)
-    else sessionStorage.setItem(USAGE_KEY, JSON.stringify(usage))
-  } catch {
-    // Kept in memory only.
-  }
-}
-
 const startingState = (): SessionState => ({
-  usage: storedToken() === null ? null : readUsage(),
+  held: storedToken() !== null,
+  usage: null,
   unreachable: false,
   ended: false,
   capReached: null,
@@ -196,32 +177,27 @@ export function resetSessionState() {
   for (const listener of listeners) listener()
 }
 
-function count(kind: 'files' | 'questions') {
-  if (state.usage === null) return
-  const usage = { ...state.usage, [kind]: state.usage[kind] + 1 }
-  writeUsage(usage)
-  setState({ usage })
-}
-
 export function forgetSession() {
   keepToken(null)
-  writeUsage(null)
-  setState({ usage: null })
+  setState({ held: false, usage: null })
 }
 
 // --- checking replies -----------------------------------------------------------------------
 
 type Check<T> = (value: unknown) => value is T
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-const isString = (value: unknown): value is string => typeof value === 'string'
-const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0
 const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean'
 const JOB_STATUSES: readonly unknown[] = ['queued', 'running', 'done', 'failed']
 
 const isSession: Check<SessionReply> = (v): v is SessionReply =>
   isObject(v) && isString(v.token) && v.token !== '' && isString(v.expires_at)
+
+const isUsage: Check<UsageReply> = (v): v is UsageReply =>
+  isObject(v) &&
+  isString(v.expires_at) &&
+  !Number.isNaN(Date.parse(v.expires_at)) &&
+  isCount(v.files_used) &&
+  isCount(v.questions_used)
 
 const isUpload: Check<UploadReply> = (v): v is UploadReply =>
   isObject(v) && isCount(v.job_id) && v.status === 'queued'
@@ -234,6 +210,9 @@ const isJob: Check<JobReply> = (v): v is JobReply =>
   isCount(v.pages_done) &&
   (v.pages_total === null || isCount(v.pages_total)) &&
   (v.error === null || isString(v.error))
+
+const isFileList: Check<FileListReply> = (v): v is FileListReply =>
+  isObject(v) && Array.isArray(v.uploads) && v.uploads.every(isJob)
 
 const isClaim = (v: unknown): v is Claim =>
   isObject(v) && isString(v.text) && (v.passage === null || isCount(v.passage))
@@ -298,9 +277,7 @@ async function send<T>(
 export async function startSession(): Promise<string> {
   const reply = await send('POST', '/sessions', isSession)
   keepToken(reply.token)
-  const usage = { expiresAt: reply.expires_at, files: 0, questions: 0 }
-  writeUsage(usage)
-  setState({ usage, ended: false })
+  setState({ held: true, usage: { expiresAt: reply.expires_at, files: 0, questions: 0 }, ended: false })
   return reply.token
 }
 
@@ -337,13 +314,56 @@ async function withSession<T>(
   }
 }
 
+/** GET /session: when the session ends and what it has used. */
+export function getUsage(): Promise<UsageReply> {
+  return withSession('GET', '/session', isUsage)
+}
+
+let lastAsked = 0
+
+/** Bring the meters up to date with the API's own counts. If it cannot say, they stay as they
+ * were; if the session has ended, withSession has said so. */
+export async function refreshUsage(): Promise<void> {
+  const token = storedToken()
+  if (token === null) return
+  const asked = ++lastAsked
+  try {
+    const reply = await getUsage()
+    // Only the latest question's answer counts, and only for the session it was asked about.
+    if (asked !== lastAsked || storedToken() !== token) return
+    setState({
+      usage: { expiresAt: reply.expires_at, files: reply.files_used, questions: reply.questions_used },
+    })
+  } catch {
+    // Said above.
+  }
+}
+
+/** An action that may use up a quota: afterwards, refused or not, the API is asked for its
+ * counts. Not when no reply came, or the session has ended: there is nothing to ask then. */
+async function thenRefresh<T>(action: Promise<T>): Promise<T> {
+  try {
+    const reply = await action
+    void refreshUsage()
+    return reply
+  } catch (error) {
+    if (error instanceof ApiError && error.status !== 0 && !error.sessionEnded) void refreshUsage()
+    throw error
+  }
+}
+
 /** POST /uploads: send one file; its job runs on the server. */
 export async function uploadFile(file: File): Promise<UploadReply> {
   const form = new FormData()
   form.append('file', file, file.name)
-  const reply = await withSession('POST', '/uploads', isUpload, form)
-  count('files') // the job is created: the file counts, even if the job later fails
-  return reply
+  return thenRefresh(withSession('POST', '/uploads', isUpload, form))
+}
+
+/** GET /uploads: the session's own files, as the API holds them. With no session there
+ * are none to ask for, and none is started to ask. */
+export async function listFiles(): Promise<JobReply[]> {
+  if (storedToken() === null) return []
+  return (await withSession('GET', '/uploads', isFileList)).uploads
 }
 
 /** GET /jobs/{id}: the upload job's status and progress in pages. */
@@ -352,16 +372,8 @@ export function getJob(jobId: number): Promise<JobReply> {
 }
 
 /** POST /questions: ask about the session's own files, or the sample document. */
-export async function askQuestion(question: string, source: Source): Promise<AnswerReply> {
-  try {
-    const reply = await withSession('POST', '/questions', isAnswer, JSON.stringify({ question, source }))
-    count('questions')
-    return reply
-  } catch (error) {
-    // A model that failed (502) was asked after the question was counted.
-    if (error instanceof ApiError && error.status === 502) count('questions')
-    throw error
-  }
+export function askQuestion(question: string, source: Source): Promise<AnswerReply> {
+  return thenRefresh(withSession('POST', '/questions', isAnswer, JSON.stringify({ question, source })))
 }
 
 /** DELETE /session: delete the session's files and rows. With no session there is nothing to

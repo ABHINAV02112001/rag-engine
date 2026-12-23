@@ -9,6 +9,8 @@ import {
   askQuestion,
   deleteSession,
   getJob,
+  getUsage,
+  listFiles,
   startSession,
   MAX_UPLOAD_BYTES,
   TOO_LARGE,
@@ -84,6 +86,7 @@ describe('the session token', () => {
     expect(sent.map(({ method, path, token }) => [method, path, token])).toEqual([
       ['POST', '/sessions', null],
       ['POST', '/uploads', 'token-one'],
+      ['GET', '/session', 'token-one'], // the meters
       ['GET', '/jobs/1', 'token-one'],
     ])
   })
@@ -286,7 +289,7 @@ describe('the check before sending', () => {
 // Captured from the real app by tests/test_api.py, which fails if the live replies change shape.
 // Here each one goes through the client as the real API would send it.
 describe("the real API's replies", () => {
-  const ENDPOINTS = ['POST /sessions', 'POST /uploads', 'GET /jobs/{job_id}', 'POST /questions', 'DELETE /session']
+  const ENDPOINTS = ['POST /sessions', 'POST /uploads', 'GET /uploads', 'GET /session', 'GET /jobs/{job_id}', 'POST /questions', 'DELETE /session']
   const session = CAPTURED.find((r) => r.endpoint === 'POST /sessions' && r.status === 201)!
 
   // The captured reply, served at the path the client asks for; a session first, if it needs one.
@@ -296,11 +299,13 @@ describe("the real API's replies", () => {
     if (reply.endpoint === 'POST /sessions') return startSession()
     if (reply.endpoint === 'POST /uploads') return uploadFile(new File(['notes'], 'notes.txt'))
     if (reply.endpoint === 'GET /jobs/{job_id}') return getJob(1)
+    if (reply.endpoint === 'GET /session') return startSession().then(() => getUsage())
+    if (reply.endpoint === 'GET /uploads') return startSession().then(() => listFiles())
     if (reply.endpoint === 'POST /questions') return askQuestion('A question?', 'own')
     return startSession().then(() => deleteSession())
   }
 
-  test('cover all five endpoints, each with a reply the client accepts', () => {
+  test('cover all seven endpoints, each with a reply the client accepts', () => {
     expect(new Set(CAPTURED.map((r) => r.endpoint))).toEqual(new Set(ENDPOINTS))
     for (const endpoint of ENDPOINTS) {
       expect(CAPTURED.some((r) => r.endpoint === endpoint && r.status < 400)).toBe(true)
@@ -310,7 +315,13 @@ describe("the real API's replies", () => {
   const accepted = CAPTURED.filter((r) => r.status < 400).map((r) => [`${r.endpoint} ${r.status} (${r.case})`, r] as const)
   test.each(accepted)('%s is accepted by the client as the API sends it', async (_name, reply) => {
     const result = await call(reply)
-    expect(result).toEqual(reply.endpoint === 'POST /sessions' ? (reply.body as { token: string }).token : reply.body)
+    const expected =
+      reply.endpoint === 'POST /sessions'
+        ? (reply.body as { token: string }).token
+        : reply.endpoint === 'GET /uploads'
+          ? (reply.body as { uploads: unknown[] }).uploads
+          : reply.body
+    expect(result).toEqual(expected)
   })
 
   const refused = CAPTURED.filter((r) => r.status >= 400).map((r) => [`${r.endpoint} ${r.status} (${r.case})`, r] as const)

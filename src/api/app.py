@@ -9,8 +9,12 @@ Endpoints so far:
   header. The workspace a request belongs to comes only from that token, never from the request.
 - ``POST /uploads``: save one file and start its upload job (src/api/jobs.py) in the
   background. Answers at once with the job's id.
+- ``GET /uploads``: the session's own files, oldest first: those stored and those still being
+  processed. A file that failed is not listed, since nothing of it is kept.
 - ``GET /jobs/{job_id}``: the job's status and progress in pages, and the plain reason if it
   failed. A session sees only its own jobs.
+- ``GET /session``: when the session ends, and the files and questions it has used, as counted
+  for its quotas.
 - ``DELETE /session``: delete the session's own files and rows at once (the sweep's delete);
   while an upload is in progress, end the session at once and leave the delete to the sweep.
 - ``POST /questions``: answer a question with the measured pipeline (``PIPELINE_SETTINGS``
@@ -39,7 +43,7 @@ import re
 import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -57,7 +61,7 @@ from src.api.sessions import LimitReached, SessionInvalid
 from src.ask import PIPELINE_SETTINGS
 from src.common.config import MissingSettingError, get_settings
 from src.common.db import make_engine, make_session_factory, scope_to_workspace, web_database_url
-from src.common.models import Chunk, IngestJob
+from src.common.models import Chunk, IngestJob, WebSession
 from src.common.types import Answer
 from src.generation.answer import format_pages
 from src.generation.llm import LLMError, OpenAILLM, StructuredLLM
@@ -270,6 +274,29 @@ def upload(
     return {"job_id": job_id, "status": "queued"}
 
 
+def job_payload(job: IngestJob) -> dict[str, object]:
+    return {
+        "job_id": job.id,
+        "file_name": job.file_name,
+        "status": job.status,
+        "pages_done": job.pages_done,
+        "pages_total": job.pages_total,
+        "error": job.error,
+    }
+
+
+@app.get("/uploads")
+def uploaded_files(workspace: Workspace, state: State) -> dict[str, object]:
+    """The session's own files, for a page opened again: stored, or still being processed."""
+    with state.session_factory() as session:
+        listed = session.scalars(
+            select(IngestJob)
+            .where(IngestJob.workspace_id == workspace, IngestJob.status != "failed")
+            .order_by(IngestJob.id)
+        ).all()
+    return {"uploads": [job_payload(job) for job in listed]}
+
+
 @app.get("/jobs/{job_id}")
 def job_status(
     job_id: int,
@@ -282,14 +309,7 @@ def job_status(
         )
     if job is None:
         raise HTTPException(status_code=404, detail="No such upload in this session.")
-    return {
-        "job_id": job.id,
-        "file_name": job.file_name,
-        "status": job.status,
-        "pages_done": job.pages_done,
-        "pages_total": job.pages_total,
-        "error": job.error,
-    }
+    return job_payload(job)
 
 
 # --- questions ------------------------------------------------------------------------------
@@ -334,9 +354,13 @@ def build_pipeline(
 
 def location(hit) -> str:
     """Where a passage sits in its file, from the passage itself: its pages for a PDF, its file
-    name and rows for a CSV, the headings above it for the other formats, or nothing."""
+    name and rows for a CSV, the headings above it for the other formats, or nothing.
+
+    Pages are counted from the start of the file, which often differs from the number printed
+    on the page, so the label says "of the file". Only this label does: the model's prompt
+    names pages as it did when it was measured (``format_source``)."""
     if hit.source_format == "pdf":
-        return format_pages(hit.pages)
+        return f"{format_pages(hit.pages)} of the file"
     if hit.source_format == "csv":
         return ", ".join(hit.section)
     return "section " + " > ".join(hit.section) if hit.section else ""
@@ -412,6 +436,23 @@ def ask(body: Question, workspace: Workspace, state: State, now: Now) -> dict[st
         log.error("question failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=502, detail=ASK_FAILED) from None
     return answer_payload(reply.answer, reply)
+
+
+# --- the session's use of its quotas ---------------------------------------------------------
+
+
+@app.get("/session")
+def session_usage(workspace: Workspace, state: State) -> dict[str, object]:
+    """What the page's meters show: the counts the quotas are checked against."""
+    with state.session_factory() as session:
+        row = session.get(WebSession, workspace)
+    if row is None:  # deleted since the token was checked
+        raise SessionInvalid(sessions.SESSION_ENDED)
+    return {
+        "expires_at": row.expires_at.astimezone(UTC).isoformat(),
+        "files_used": row.files_used,
+        "questions_used": row.questions_used,
+    }
 
 
 # --- deleting the session ------------------------------------------------------------------
