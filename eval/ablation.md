@@ -4318,3 +4318,54 @@ The measured pipeline, the API's endpoints and replies, the quotas, the spend ca
 data are not changed by this decision.
 
 **An incident while building the screens (2026-12-21):** `npx` was run from the wrong folder, so npm fetched and ran a deprecated stub package named `tsc` (2.0.4); its code was read and only printed a warning, and it was cleared from the npm cache without touching the project.
+
+### The React screen: changes after the checks by eye
+
+**The file list after a reload comes from the API.** The page kept its list of uploaded files in
+memory only, so a reload emptied it while the files were still stored and still answered from. A
+new endpoint, `GET /uploads`, lists the session's own files: those stored and those still being
+processed, each in the same form as `GET /jobs/{job_id}`. A file that failed is not listed,
+because nothing of it is kept. The page asks for the list when it opens with a session, and
+follows any job still running. The browser keeps no copy: a copy could disagree with what the
+API holds. The workspace comes from the session token only, as for every other endpoint.
+
+**A PDF passage's pages are labelled "of the file".** Pages are counted from the start of the
+file, so a passage shown as "pages 24-26" can sit on sheets that print another number, such as
+19, after a cover and front matter numbered separately. The page now says "pages 24-26 of the
+file", which is what a PDF reader's own page box counts. Only the label the API sends to the page
+changed (`location` in `src/api/app.py`). The model's prompt still names pages as before, so the
+measured pipeline and its results are unchanged.
+
+*Possible later improvement:* extract the page number printed on the sheet and show that instead,
+or beside it. It is not always present: some files carry no page labels, print none on some
+pages, or start the count again in each section, so the count from the start of the file would
+still be needed when there is none.
+
+**A valid file with a very long name was refused as a type not accepted.** The API cut every name
+to its first 200 characters and then read the extension from what was left, so a longer name lost
+its extension before the check. The page's own check copied this step for step and refused the
+file before sending it. The same cut let a wrong type through (a name ending in `.pdfxyz`, cut to
+end in `.pdf`; the check of the file's content still followed), and made two files whose names
+differ only after 200 characters count as one name, so the second was refused. Now both sides read
+the extension from the name as it was sent, without its folders and otherwise unaltered. The name
+kept for display is cut only past 255 characters, longer than a real file's name can be, and then
+keeps its extension.
+
+*What the tests missed.* One test pinned that the page's accepted extensions are the API's, and
+they were. Nothing checked that the extension was read correctly from the name. Worse, a test on
+each side held the cut name's verdict as the right one (197 characters and `.pdf`: refused), so
+the two sides were proved to agree on a wrong answer. Agreement between two copies of a rule says
+nothing about the rule. The tests now give each accepted type a very long name and expect it
+accepted, and expect a wrong type refused at the same lengths.
+
+One consequence of reading the name unaltered: a name with an invisible character after its
+extension (`notes.htm` and a zero-width space), which cleaning used to repair, is now refused.
+
+**The meters show the API's counts.** The page counted files and questions itself and kept the
+numbers in the tab, where they could differ from the counts the quotas are checked against. A new
+endpoint, `GET /session`, gives the session's end and the files and questions it has used. The
+page asks on opening and after each upload and question, and keeps only the token in the tab.
+
+**A session ends only when the API says so.** The page took the last minute as already over, and
+trusted the computer's clock. It now shows "Less than a minute left" until the time is up, then
+asks the API, and shows the ended banner only on its refusal.
