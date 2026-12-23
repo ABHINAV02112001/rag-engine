@@ -280,7 +280,8 @@ describe('refusals', () => {
     ['exactly the size limit', sized('edge.pdf', MAX_UPLOAD_BYTES)],
     ['an extension in capitals', sized('REPORT.PDF', 10)],
     ['each accepted extension', sized('notes.markdown', 10)],
-    ['a name with a folder and spaces around it', sized('C:\\docs\\  notes.htm\u200b', 10)],
+    ['a name with a folder before it', sized('C:\\docs\\  notes.htm', 10)],
+    ['a very long name', sized(`${'a'.repeat(240)}.txt`, 10)],
   ])('%s: sent to the API', async (_, file) => {
     const { calls } = renderApp({ 'POST /sessions': SESSION, 'POST /uploads': queued(1), 'GET /jobs/1': job() })
     fireEvent.drop(screen.getByTestId('drop-zone'), { dataTransfer: { files: [file] } })

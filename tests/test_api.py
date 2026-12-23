@@ -1748,18 +1748,26 @@ def test_the_limits_the_page_shows_are_the_api_limits() -> None:
     assert browser_number("MAX_FILES") == sessions.MAX_FILES
 
 
-def test_the_browser_cleans_names_as_the_api_does() -> None:
-    """The page's tests check its name cleaning on these names; here the API's own cleaning
-    gives the same verdicts, so the page refuses none the API would accept."""
-    accepted = ["REPORT.PDF", "notes.markdown", "C:\\docs\\  notes.htm\u200b", "a.tar.csv"]
-    accepted.append("a" * 196 + ".pdfxyz")  # cut at 200 characters, it ends in .pdf
-    refused = ["tool.exe", "README", ".pdf", "a.pdf.", "a.p\u200bdf"]
-    refused.append("a" * 197 + ".pdf")  # cut at 200 characters, it ends in .pd
+def test_the_browser_reads_extensions_as_the_api_does() -> None:
+    """The page's tests (web/src/test/api.test.ts) hold these same names with these verdicts, so
+    the page refuses none the API would accept."""
+    accepted = ["REPORT.PDF", "notes.markdown", "C:\\docs\\  notes.htm", "a.tar.csv"]
+    accepted += ["a" * 240 + extension for extension in jobs.UPLOAD_FORMATS]
+    refused = ["tool.exe", "README", ".pdf", "C:\\docs\\.pdf", "a.pdf.", "a.p\u200bdf"]
+    refused += ["notes.htm\u200b", "a" * 240 + ".exe", "a" * 240]
+    refused += ["a" * 196 + ".pdfxyz"]  # cut at 200 characters, it would end in .pdf
     for name in accepted:
-        jobs.declared_format(jobs.display_name(name))
+        jobs.declared_format(name)
     for name in refused:
         with pytest.raises(jobs.UploadRefused):
-            jobs.declared_format(jobs.display_name(name))
+            jobs.declared_format(name)
+
+
+def test_a_long_name_goes_through_the_api_whole(client) -> None:
+    name = "Quarterly report " * 14 + ".txt"
+    job_id = post(client, name, b"The cooperative counted 41 members.").json()["job_id"]
+    seen = client.get(f"/jobs/{job_id}").json()
+    assert (seen["status"], seen["file_name"]) == ("done", name)
 
 
 def test_the_browser_knows_the_session_limits_and_caps_in_the_api_words() -> None:

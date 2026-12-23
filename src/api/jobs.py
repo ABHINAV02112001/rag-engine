@@ -41,7 +41,7 @@ import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from pypdf import PdfReader
@@ -67,7 +67,7 @@ MAX_UPLOAD_BYTES = MAX_FILE_BYTES  # the readers' own limit, 20 MB
 MAX_PDF_PAGES = 200
 MAX_FILE_TOKENS = 400_000
 PAGES_PER_BATCH = 10
-MAX_NAME_CHARACTERS = 200
+MAX_NAME_CHARACTERS = 255  # as long as a file's name can be, so no real name is ever cut
 WRITE_BLOCK_BYTES = 1024 * 1024
 PDF_MARKER_WITHIN = 1024  # the PDF marker may follow a little junk, as readers allow
 
@@ -120,17 +120,28 @@ class SavedUpload:
     declared_format: str  # the format its extension names
 
 
+def without_folders(raw: str | None) -> str:
+    return (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def display_name(raw: str | None) -> str:
-    """The visitor's file name as display text: no folders, no control characters, not too long."""
-    name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    """The visitor's file name as display text: no folders, no control characters, and at most
+    255 characters. A longer one, which no real file has, is cut before its extension."""
+    name = without_folders(raw)
     name = "".join(" " if unicodedata.category(c).startswith("C") else c for c in name)
-    name = " ".join(name.split())[:MAX_NAME_CHARACTERS].strip()
+    name = " ".join(name.split())
+    if len(name) > MAX_NAME_CHARACTERS:
+        ending = PurePosixPath(name).suffix
+        ending = ending if ending.lower() in UPLOAD_FORMATS else ""
+        name = name[: MAX_NAME_CHARACTERS - len(ending)].strip() + ending
     return name or "upload"
 
 
-def declared_format(name: str) -> str:
-    """The format the file's extension names. Raises UploadRefused for any other extension."""
-    fmt = UPLOAD_FORMATS.get(Path(name).suffix.lower())
+def declared_format(raw: str | None) -> str:
+    """The format the file's extension names. Raises UploadRefused for any other extension. Give
+    it the name as it was sent, never ``display_name``'s: a cut or cleaned name can end
+    differently."""
+    fmt = UPLOAD_FORMATS.get(PurePosixPath(without_folders(raw)).suffix.lower())
     if fmt is None:
         raise UploadRefused(f"This file type is not accepted. {ACCEPTED}")
     return fmt
@@ -139,8 +150,8 @@ def declared_format(name: str) -> str:
 def save_upload(stream: BinaryIO, raw_name: str | None, folder: Path) -> SavedUpload:
     """Copy an upload into ``folder`` under a generated name, refusing it if it is of a type not
     accepted, empty or over the size limit (nothing is kept then)."""
+    fmt = declared_format(raw_name)
     name = display_name(raw_name)
-    fmt = declared_format(name)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{uuid.uuid4().hex}{SAVED_SUFFIX[fmt]}"
     size = 0

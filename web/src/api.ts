@@ -85,27 +85,19 @@ export const FILES_USED = 'This session has used its 5 files.'
 export const QUESTIONS_USED = 'This session has used its 30 questions.'
 export const DAILY_CAP_REACHED = 'The demo has reached its spending limit for today. Please come back tomorrow.'
 export const TOTAL_CAP_REACHED = 'The demo has reached its spending limit and is paused.'
-const MAX_NAME_CHARACTERS = 200
 
-/** The file's name as the API cleans it before reading its extension (display_name): no
- * folders, control and format characters made spaces, whitespace collapsed, at most 200
- * characters. Copied exactly, so the browser never refuses a name the API would accept. */
-function cleanedName(raw: string): string {
-  const base = raw.replace(/\\/g, '/').split('/').pop() ?? ''
-  const spaced = base.replace(/\p{C}/gu, ' ').split(/\s+/).filter(Boolean).join(' ')
-  return Array.from(spaced).slice(0, MAX_NAME_CHARACTERS).join('').trim()
-}
-
-/** The extension as Python's Path.suffix reads it: from the last dot, if the dot is neither
- * the first nor the last character. */
+/** The extension of the file's real name, as the API reads it: from the last dot, if that is
+ * neither the first nor the last character. The name is never shortened or cleaned first: that
+ * can change how it ends. */
 function extension(name: string): string {
-  const dot = name.lastIndexOf('.')
-  return dot > 0 && dot < name.length - 1 ? name.slice(dot).toLowerCase() : ''
+  const own = name.split(/[\\/]/).pop() ?? ''
+  const dot = own.lastIndexOf('.')
+  return dot > 0 && dot < own.length - 1 ? own.slice(dot).toLowerCase() : ''
 }
 
 /** The API's reason for refusing this file at once, or null if it is to be sent. */
 export function refusedBeforeSending(file: File): string | null {
-  if (!ACCEPTED_EXTENSIONS.includes(extension(cleanedName(file.name)))) return TYPE_NOT_ACCEPTED
+  if (!ACCEPTED_EXTENSIONS.includes(extension(file.name))) return TYPE_NOT_ACCEPTED
   if (file.size > MAX_UPLOAD_BYTES) return TOO_LARGE
   return null
 }

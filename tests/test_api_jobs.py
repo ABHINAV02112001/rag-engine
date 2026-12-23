@@ -163,7 +163,39 @@ def test_the_upload_is_saved_under_a_generated_name_and_the_visitor_s_name_is_di
     assert len(saved.path.stem) == 32 and int(saved.path.stem, 16) >= 0
     assert saved.name == f"{NAME_WORD} .pdf"  # no folders, no control characters
     assert display_name(None) == display_name("") == "upload"
-    assert len(display_name("a" * 500 + ".pdf")) == 200
+
+
+def test_no_real_file_name_is_cut_and_a_longer_one_keeps_its_extension() -> None:
+    longest = "é" * 251 + ".pdf"  # 255 characters: as long as a file's name can be
+    assert display_name(longest) == longest
+    for extension in EXTENSION.values():
+        cut = display_name("a" * 500 + extension)
+        assert len(cut) == 255 and cut.endswith("a" + extension)
+    assert display_name("a" * 500) == "a" * 255
+    assert len(display_name("a" * 500 + "." + "b" * 500)) == 255
+
+
+@pytest.mark.parametrize("extension", sorted(jobs.UPLOAD_FORMATS))
+@pytest.mark.parametrize("length", [196, 197, 200, 240, 250, 500])
+def test_the_type_is_read_from_the_whole_name_however_long(tmp_path, extension, length) -> None:
+    name = "a" * length + extension
+    saved = jobs.save_upload(io.BytesIO(b"text"), name, tmp_path)
+    assert saved.declared_format == jobs.UPLOAD_FORMATS[extension]
+    assert saved.path.suffix == jobs.SAVED_SUFFIX[saved.declared_format]
+    # The refusal still fires, also where cutting the name would leave an accepted ending.
+    for wrong in ("a" * length + ".exe", "a" * length + extension + "xyz", "a" * length):
+        with pytest.raises(jobs.UploadRefused, match="not accepted"):
+            jobs.save_upload(io.BytesIO(b"text"), wrong, tmp_path)
+
+
+def test_two_long_names_that_differ_only_at_the_end_are_two_files(
+    tmp_path, web_factory, owner
+) -> None:
+    for ending in ("first", "second"):
+        name = "a" * 230 + f" {ending}.pdf"
+        saved = upload(write(tmp_path, "pdf"), tmp_path / "uploads", name=name)
+        finished = job(owner, run(saved, web_factory))
+        assert (finished.status, finished.error, finished.file_name) == ("done", None, name)
 
 
 # --- refusals: each one stores nothing, embeds nothing and leaves no temporary file -------

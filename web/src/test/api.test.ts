@@ -2,6 +2,7 @@
 // header, refusals carried in the API's own words, and replies checked against their types.
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import {
+  ACCEPTED_EXTENSIONS,
   ApiError,
   UNREACHABLE,
   UNREADABLE,
@@ -243,13 +244,13 @@ describe('the check before sending', () => {
     return file
   }
 
-  // The same names tests/test_api.py gives the API's own cleaning, with the same verdicts.
-  test.each(['REPORT.PDF', 'notes.markdown', 'C:\\docs\\  notes.htm\u200b', 'a.tar.csv'])(
+  // The same names tests/test_api.py gives the API, with the same verdicts.
+  test.each(['REPORT.PDF', 'notes.markdown', 'C:\\docs\\  notes.htm', 'a.tar.csv'])(
     '%s is sent',
     (name) => expect(refusedBeforeSending(sized(name))).toBeNull(),
   )
 
-  test.each(['tool.exe', 'README', '.pdf', 'a.pdf.', 'a.p\u200bdf'])(
+  test.each(['tool.exe', 'README', '.pdf', 'C:\\docs\\.pdf', 'a.pdf.', 'a.p\u200bdf', 'notes.htm\u200b'])(
     '%s is refused for its type',
     (name) => expect(refusedBeforeSending(sized(name))).toBe(TYPE_NOT_ACCEPTED),
   )
@@ -259,9 +260,24 @@ describe('the check before sending', () => {
     expect(refusedBeforeSending(sized('a.pdf', MAX_UPLOAD_BYTES + 1))).toBe(TOO_LARGE)
   })
 
-  test('a name cut at 200 characters is judged as the API cuts it', () => {
-    expect(refusedBeforeSending(sized(`${'a'.repeat(196)}.pdfxyz`))).toBeNull()
-    expect(refusedBeforeSending(sized(`${'a'.repeat(197)}.pdf`))).toBe(TYPE_NOT_ACCEPTED)
+  test.each(ACCEPTED_EXTENSIONS)('a %s file is accepted however long its name', (extension) => {
+    for (const length of [196, 197, 200, 240, 500]) {
+      expect(refusedBeforeSending(sized('a'.repeat(length) + extension))).toBeNull()
+    }
+  })
+
+  test('a wrong type is refused however long its name, also where a cut name would end well', () => {
+    for (const name of [`${'a'.repeat(240)}.exe`, 'a'.repeat(240), `${'a'.repeat(196)}.pdfxyz`]) {
+      expect(refusedBeforeSending(sized(name))).toBe(TYPE_NOT_ACCEPTED)
+    }
+  })
+
+  test("the file is sent under its whole name", async () => {
+    const name = `${'a'.repeat(240)}.txt`
+    const sent = fakeFetch({ 'POST /sessions': SESSION('t'), 'POST /uploads': { status: 202, body: { job_id: 1, status: 'queued' } } })
+    await uploadFile(new File(['x'], name))
+    const body = sent.find((call) => call.path === '/uploads')!.body as FormData
+    expect((body.get('file') as File).name).toBe(name)
   })
 })
 
