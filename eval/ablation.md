@@ -4369,3 +4369,125 @@ page asks on opening and after each upload and question, and keeps only the toke
 **A session ends only when the API says so.** The page took the last minute as already over, and
 trusted the computer's clock. It now shows "Less than a minute left" until the time is up, then
 asks the API, and shows the ended banner only on its refusal.
+
+### The faults the checks by eye found, and what each one teaches
+
+When the owner first opened the React screen in a browser, every web test passed. Using the page as a
+visitor would found these faults, all since fixed. The long file name, the meters and the end of a
+session are described above; this table is the record of why no test had seen them.
+
+| What was seen | The cause | Why the tests passed | What it teaches |
+| --- | --- | --- | --- |
+| After every reload the page acted as if it had no session: the meters and the "Delete session" button vanished. The tab still held the session's token, and the files and the quota lived on; the page only failed to read its own record of them back | The client read the kept counts as its module loaded, before the small type checks that reading needs were defined. The error was swallowed by a `catch` meant for a browser that refuses storage, so it looked like "nothing kept" | They reset the client's state by hand before each case, which read the counts a second time, after everything was defined. The one reading that failed was the only one no test made | Test what the browser does first, not a helper that does it again. A test now loads every module afresh. A `catch` that hides one expected fault hides the unexpected ones too |
+| "Start again" did nothing once a session had expired | It cleared the page, then read the same expired session back from the tab | The test checked that the banner appeared, and never pressed its button | A message that offers a way out is only half tested until the way out is taken |
+| A valid file with a very long name was refused; a name ending in `.pdfxyz` could be cut to end in `.pdf` and pass the check on its type | Both the API and the page cut the name to 200 characters before reading the extension | One test on each side held the cut name's verdict as the right one | See below: two sides agreeing is not the same as being right |
+| A long file name widened the documents panel and broke the layout; the page scrolled sideways at phone width | Grid columns grow to fit their longest word unless told not to, and the example questions could not wrap | The tests' browser draws nothing: it has elements and styles, but no widths | Layout is seen only in a real browser. Tests can pin the styles it depends on, and say that this is all they do |
+| The questions meter wrapped onto a second line | A fixed width, too narrow for "Questions 0 of 30" | The same | The same |
+
+**The contract test proved only that both sides agreed, and they agreed on a wrong answer.** The page
+checks a file before sending it, so that an obvious refusal comes at once, and tests hold the page's
+rules equal to the API's: the same extensions, the same size, the same sentences. For long names the
+page had copied the API's fault, and the tests confirmed the copy. A test that compares two copies of
+a rule catches one of them drifting. It cannot catch both being wrong, and it makes a wrong rule look
+twice as sure. The rule itself needs a test of its own against what should happen, stated without
+looking at either copy: a valid file of each accepted type, with a long name, is accepted.
+
+**Why a number the page keeps itself can lie.** The page first kept its own list of files, in memory,
+and its own counts, in the tab. Each was right only while the page saw everything that happened. A
+reload emptied the list while the files were still answered from. Anything the page missed or
+misjudged would have left its counts apart from the ones the quotas are checked against, with nothing
+to show it. The number that matters is the one the API refuses by, so the page now asks for it
+(`GET /uploads`, `GET /session`) and keeps only the token. The cost is one small request after each
+upload and question, and the meters appear a moment after the page does.
+
+### The design pass
+
+**The problem, as judged by eye.** The screen worked and every check had passed, and it still looked
+basic: one weight of text on near-black, no accent colour, the same space between everything, a dashed
+rectangle to drop files on, and the name in plain text. The components were right. What was missing
+was art direction.
+
+**The direction.** The product shows evidence, so the evidence carries the design.
+
+- **One accent** (`#0B6B63`, or `#5BCBBB` on dark), with two meanings only: this passage is cited, and
+  this is the main action. It also marks what is in progress or has the focus. Session meters,
+  headings and passages the answer did not cite stay neutral.
+- **Two typefaces.** The model's words are in Inter, a document's in Source Serif 4, so the two are
+  told apart before a word is read. The serif was the one new package
+  (`@fontsource-variable/source-serif-4` 5.3.2). It has Inter's publisher and repository, signed
+  provenance that matched the downloaded file, the SIL Open Font License, no install script and no
+  dependencies. It was added to the allowlist on purpose, and is built into the page, never fetched.
+- **Contrast of size.** The largest text was 1.3 times the smallest (16 and 12 pixels); it is now 3.3
+  times (40 and 12). Claims and their passages share the width two to three.
+- **Depth from borders and shadows.** A card differs from the page behind it by only about 1.1 to 1 in
+  either mode, so colour alone cannot separate them. On the page, its cards and its passages, body text
+  has a contrast of at least 14 to 1 and secondary text at least 5.9 to 1.
+- **A mark** of two brackets around a line, a cited line, drawn as shapes because the display rules ban
+  image elements.
+
+**The whole visual rebuild passed every existing test unchanged:** all 173 web tests, the lint rules and
+the content security policy, with nothing edited but the allowlist. That is worth recording in both
+directions. The tests hold what the page does and says, so its look could be replaced without touching
+them. For the same reason they say nothing about whether it looks right, which was judged from
+screenshots in a real browser, in light and dark, at 1280 and 390 pixels.
+
+**What looking at it changed next:**
+
+- The opening words now go as soon as the API has taken a file or there is text in the question box,
+  not at the first answer. The sample's card hides while the session has a file.
+- On a phone the top bar takes two rows (85 pixels) instead of three (125).
+- **The delete dialog had its buttons in a different order on a phone,** with the red Delete on top. The
+  copied-in dialog component stacked them in reverse. Cancel now comes first everywhere and has the
+  focus when the dialog opens, and a test pins both.
+- With a file uploaded and nothing asked yet, most of a wide page is empty. That was looked at and left:
+  the answer goes there, and closing the space up would move the question box when it arrives.
+
+### The web app as it stands
+
+What was fixed before any code ("Decisions", above) holds, with these changes since:
+
+- **A reload no longer starts a new session** (decision B). The token is kept in the browser tab's own
+  storage, so it survives a reload and is not shared with other tabs.
+- **The screen is the React app** in `web/`, served by the API as built files (decision H). The
+  Streamlit screen, its tests and its settings are removed, which took 8 packages out of the lock file.
+- **The new-session limit counts the connection's own address** (decision C). The header that named
+  another address went with Streamlit.
+- **Two endpoints were added** for what the page used to keep itself: `GET /uploads` and `GET /session`.
+- **Every response carries a content security policy** that loads from the app itself only, and no
+  cross-origin header is ever sent.
+- **The page's fakes are checked against the real API.** A Python test drives the real app through all
+  seven endpoints and writes each reply's shape to a file. The page's tests fail if a fake reply
+  differs from it. This covers the shape of replies, not of requests, and not every combination.
+
+The sessions, the quotas, the two spend caps, the retention sweep and the delete are as recorded in
+their own sections above. `src/api/sessions.py`, which holds their rules, has not changed since the
+end-to-end run and the isolation check; what changed around it is the address and the two endpoints
+listed here, and the reading of long file names in `src/api/jobs.py`.
+
+**Each question is answered on its own, on purpose.** The page sends the question and its source, and
+nothing of the questions or answers before it. Every score in these notes was measured on questions
+that stand alone, so a prompt that carries a conversation would be a pipeline nobody has measured, and
+its cost and its worst case would grow with every turn. A follow-up such as "and the year after?" needs
+rewriting into a whole question first, and the rewrite step is on hold (row 12, part two).
+
+**A run on the finished screen, 2026-12-23: $0.009082.** The public NIST document was uploaded through
+the real page in a real browser and one question asked, for the picture in the README. The file was
+stored, the answer came back with its claim cited, the browser made no request to any other address,
+and the session was deleted from the page. This is one question, not a measure of quality.
+
+**Spend.** The web app's ledger holds $0.093475 of its $15.00: the sample document, the end-to-end run,
+the isolation check, this run, and the owner's own checks by eye.
+
+**Limits, stated now:**
+
+- Answer quality on uploaded documents is not measured. The scores come from fixed questions on PDFs.
+- The evaluation code, the ingest command, the question command and the migrations still connect as a
+  superuser (`DATABASE_URL`), so row-level security binds them only inside the scoped transactions. The
+  web app does not use that connection.
+- A new tab starts a new session, and closing the tab loses the way back to the files, which stay
+  until the sweep.
+- An upload being processed is lost if the server restarts. Uploads run inside the server, with no
+  queue that outlives it. The job is marked failed with its reason, and still counts as a file.
+- The address behind the new-session limit is the connection's own. Behind a proxy that is the proxy's,
+  until its forwarded address is trusted, and a public server needs a size cap in front of the API.
+  Both belong to deployment, which is not built.
