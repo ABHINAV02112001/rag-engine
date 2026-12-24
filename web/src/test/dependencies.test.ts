@@ -5,6 +5,10 @@ import manifest from '../../package.json'
 
 const RUNTIME = [
   '@fontsource-variable/inter',
+  // The serif for text quoted from a document, so it never looks like the model's own words. From
+  // Inter's publisher and repository, with signed provenance, the SIL Open Font License, no
+  // install script and no dependencies; its files are built into the page, never fetched.
+  '@fontsource-variable/source-serif-4',
   'class-variance-authority',
   'cn',
   'lucide-react',

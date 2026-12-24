@@ -53,10 +53,14 @@ function Meter({ label, used, limit }: { label: string; used: number; limit: num
   const shown = Math.min(used, limit)
   return (
     <div className="flex min-w-24 flex-col gap-1" aria-label={`${label}: ${shown} of ${limit}`} role="group">
-      <span className="text-xs whitespace-nowrap text-muted-foreground">
+      <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">
         {label} {shown} of {limit}
       </span>
-      <Progress value={(100 * shown) / limit} aria-label={label} />
+      <Progress
+        value={(100 * shown) / limit}
+        aria-label={label}
+        className="*:data-[slot=progress-indicator]:bg-foreground/60"
+      />
     </div>
   )
 }
@@ -67,7 +71,7 @@ export function SessionBar({ usage, minutes }: { usage: Usage; minutes: number }
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
       <Meter label="Files" used={usage.files} limit={MAX_FILES} />
       <Meter label="Questions" used={usage.questions} limit={MAX_QUESTIONS} />
-      <span className="text-xs whitespace-nowrap text-muted-foreground">{timeLeft(minutes)}</span>
+      <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">{timeLeft(minutes)}</span>
     </div>
   )
 }
@@ -125,7 +129,7 @@ export function DeleteSession({ canDelete, onDeleted }: DeleteProps) {
       )}
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>{pending ? 'Session ended' : 'Delete this session?'}</AlertDialogTitle>
+          <AlertDialogTitle className="text-xl font-semibold">{pending ? 'Session ended' : 'Delete this session?'}</AlertDialogTitle>
           <AlertDialogDescription>
             {pending
               ? phase.message
@@ -211,7 +215,7 @@ export function Toast({ message, onGone }: { message: string | null; onGone: () 
   return (
     <div role="status" aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-50">
       {message !== null && (
-        <p className="rounded-lg border bg-popover px-3 py-2 text-sm text-popover-foreground shadow-md">
+        <p className="rounded-lg border bg-popover px-3 py-2 text-sm text-popover-foreground shadow-float">
           {message}
         </p>
       )}

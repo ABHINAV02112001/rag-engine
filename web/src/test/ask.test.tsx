@@ -52,6 +52,41 @@ function renderApp(replies: FakeReplies) {
   return { calls, user, box, askButton, sent, type }
 }
 
+describe('what the design says', () => {
+  const OPENING = 'Answers you can check against the source.'
+
+  test('the opening words stay until the first answer: a refused question does not move the page', async () => {
+    const { askButton, type } = renderApp({
+      'POST /questions': [refusal(429, 'Please wait a few seconds between questions.'), answer()],
+    })
+    expect(screen.getByRole('heading', { name: OPENING })).toBeInTheDocument()
+    await type('q')
+    await userEvent.click(askButton())
+    await screen.findByText('Please wait a few seconds between questions.')
+    expect(screen.getByRole('heading', { name: OPENING })).toBeInTheDocument()
+    await userEvent.click(askButton())
+    await screen.findByText('The framework has four functions.')
+    expect(screen.queryByRole('heading', { name: OPENING })).toBeNull()
+  })
+
+  // Only the styles that carry a meaning: the serif for a document's words, the accent for cited.
+  test("a document's words are in the serif, the model's are not, and only a cited passage has the accent line", async () => {
+    const { user, askButton, type } = renderApp({ 'POST /questions': answer() })
+    await type('q')
+    await user.click(askButton())
+    expect(await screen.findByText('The framework has four functions.')).not.toHaveClass('font-serif')
+    const claim = within(screen.getByRole('listitem', { name: 'Claim 1' }))
+    expect(claim.getByText('There are four functions.')).not.toHaveClass('font-serif')
+    expect(claim.getByText(/Line 1 of a long passage/)).toHaveClass('font-serif')
+    expect(claim.getByRole('group', { name: 'Passage 2' })).toHaveClass('border-primary')
+    await user.click(screen.getByRole('button', { name: /passages the answer was given/ }))
+    const all = within(screen.getByRole('list', { name: 'Every passage the answer was given' }))
+    expect(all.getByRole('group', { name: 'Passage 2' })).toHaveClass('border-primary')
+    expect(all.getByRole('group', { name: 'Passage 3' })).toHaveClass('border-border')
+    expect(all.getByRole('group', { name: 'Passage 3' })).not.toHaveClass('border-primary')
+  })
+})
+
 describe('the question box', () => {
   test('starts empty, on "My files", with Ask disabled until there is a question', async () => {
     const { box, askButton, type } = renderApp({})

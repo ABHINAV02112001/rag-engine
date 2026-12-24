@@ -1,6 +1,6 @@
 // The main area: the question box with its "My files | Sample document" switch, and below it the
-// latest answer, placeholder blocks while one is on its way, or (before any) a card that says
-// what the app does, with the sample button and example questions. A chip only fills the box;
+// latest answer, placeholder blocks while one is on its way, or (before any) a card with the
+// sample document's button and example questions. A chip only fills the box;
 // nothing is sent until the visitor asks. A refusal stays next to the Ask button, in the API's
 // own words, until the next question.
 import { useState, type KeyboardEvent } from 'react'
@@ -23,9 +23,10 @@ export const EXAMPLES = [
 type Props = {
   disabled?: boolean
   disabledReason?: string
+  onAnswered?: () => void
 }
 
-export function Ask({ disabled = false, disabledReason }: Props) {
+export function Ask({ disabled = false, disabledReason, onAnswered }: Props) {
   const [question, setQuestion] = useState('')
   const [source, setSource] = useState<Source>('own')
   const [working, setWorking] = useState(false)
@@ -38,6 +39,7 @@ export function Ask({ disabled = false, disabledReason }: Props) {
     setRefusal(null)
     try {
       setAnswer(await askQuestion(text, from))
+      onAnswered?.()
     } catch (error) {
       setRefusal(error instanceof ApiError ? error.message : UNREADABLE)
     } finally {
@@ -61,7 +63,7 @@ export function Ask({ disabled = false, disabledReason }: Props) {
 
   const blocked = working || disabled
   return (
-    <div className="flex w-full max-w-3xl min-w-0 flex-col gap-6">
+    <div className="flex w-full max-w-3xl min-w-0 flex-col gap-10">
       <section aria-label="Ask a question" className="flex flex-col gap-3" title={disabled ? disabledReason : undefined}>
         <Textarea
           aria-label="Your question"
@@ -70,13 +72,12 @@ export function Ask({ disabled = false, disabledReason }: Props) {
           onChange={(event) => setQuestion(event.target.value)}
           onKeyDown={onKeyDown}
           disabled={disabled}
-          className="min-h-20 resize-none"
+          className="min-h-24 resize-none bg-card px-4 py-3 leading-6 shadow-card md:text-base dark:bg-card"
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <ToggleGroup
             type="single"
             variant="outline"
-            size="sm"
             aria-label="Answer from"
             value={source}
             disabled={blocked}
@@ -84,10 +85,10 @@ export function Ask({ disabled = false, disabledReason }: Props) {
               if (value === 'own' || value === 'sample') setSource(value)
             }}
           >
-            <ToggleGroupItem value="own">My files</ToggleGroupItem>
-            <ToggleGroupItem value="sample">Sample document</ToggleGroupItem>
+            <ToggleGroupItem value="own" className="not-data-[state=on]:bg-card">My files</ToggleGroupItem>
+            <ToggleGroupItem value="sample" className="not-data-[state=on]:bg-card">Sample document</ToggleGroupItem>
           </ToggleGroup>
-          <Button onClick={() => void ask(question, source)} disabled={blocked || question.trim() === ''}>
+          <Button size="lg" className="px-5" onClick={() => void ask(question, source)} disabled={blocked || question.trim() === ''}>
             {working ? 'Working…' : 'Ask'}
           </Button>
         </div>
@@ -113,20 +114,16 @@ export function Ask({ disabled = false, disabledReason }: Props) {
       ) : (
         <Card>
           <CardHeader>
-            <CardTitle role="heading" aria-level={2}>
-              Ask questions about your documents
+            <CardTitle role="heading" aria-level={2} className="text-xl font-semibold text-balance">
+              No file to hand? Start with a real one.
             </CardTitle>
-            <CardDescription>
-              Upload a file and ask about it. Each answer cites the passages it comes from, and
-              when the documents do not hold the answer, it says so instead of guessing. The sample
-              document is {SAMPLE_DOCUMENT}.
-            </CardDescription>
+            <CardDescription>The sample document is {SAMPLE_DOCUMENT}.</CardDescription>
           </CardHeader>
           <CardContent
-            className="flex flex-col items-start gap-4"
+            className="flex flex-col items-start gap-6"
             title={disabled ? disabledReason : undefined}
           >
-            <Button variant="secondary" onClick={trySample} disabled={blocked}>
+            <Button variant="secondary" size="lg" className="px-4" onClick={trySample} disabled={blocked}>
               Try the sample document
             </Button>
             <div className="flex flex-col gap-2">
@@ -137,7 +134,7 @@ export function Ask({ disabled = false, disabledReason }: Props) {
                     <Button
                       variant="outline"
                       size="xs"
-                      className="h-auto min-h-6 max-w-full py-0.5 text-left whitespace-normal"
+                      className="h-auto min-h-8 max-w-full px-3 py-1 text-left text-sm whitespace-normal dark:border-border dark:bg-background dark:hover:bg-muted"
                       disabled={blocked}
                       onClick={() => {
                         setQuestion(example)

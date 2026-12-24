@@ -21,7 +21,6 @@ import {
   uploadFile,
   type JobReply,
 } from '@/api'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 
@@ -220,8 +219,8 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
   }
 
   return (
-    <section aria-labelledby="documents-heading" className="flex flex-col gap-4">
-      <h2 id="documents-heading" className="text-sm font-semibold">
+    <section aria-labelledby="documents-heading" className="flex flex-col gap-3">
+      <h2 id="documents-heading" className="text-xl font-semibold">
         Your documents
       </h2>
 
@@ -236,8 +235,8 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
         onDragLeave={() => setDragging(false)}
         onDrop={onDrop}
         className={cn(
-          'flex flex-col items-center gap-3 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors',
-          dragging ? 'border-primary bg-muted' : 'border-border',
+          'flex flex-col items-start gap-3 rounded-xl border bg-card p-5 shadow-card transition-colors sm:p-6',
+          dragging ? 'border-dashed border-primary bg-secondary' : 'border-border',
           disabled && 'opacity-50',
         )}
       >
@@ -262,10 +261,10 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
             event.target.value = ''
           }}
         />
-        <ul aria-label="Accepted file types" className="flex flex-wrap justify-center gap-1">
+        <ul aria-label="Accepted file types" className="flex flex-wrap gap-x-1.5 text-sm text-muted-foreground">
           {TYPES.map((type) => (
-            <li key={type}>
-              <Badge variant="secondary">{type}</Badge>
+            <li key={type} className="not-first:before:mr-1.5 not-first:before:content-['·']">
+              {type}
             </li>
           ))}
         </ul>
@@ -282,7 +281,7 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
       )}
 
       {rows.length > 0 && (
-        <ul aria-label="Uploads" className="flex flex-col gap-2">
+        <ul aria-label="Uploads" className="flex flex-col gap-1.5">
           {rows.map((row) => (
             <FileRow key={row.id} row={row} onDismiss={() => dismiss(row.id)} />
           ))}
@@ -299,7 +298,7 @@ function FileRow({ row, onDismiss }: { row: Row; onDismiss: () => void }) {
       aria-label={row.name}
       data-phase={row.phase}
       className={cn(
-        'flex flex-col gap-2 rounded-lg border px-3 py-2',
+        'flex flex-col gap-2 rounded-lg border bg-card px-3 py-2',
         refused ? 'border-destructive/60' : 'border-border',
       )}
     >
@@ -309,7 +308,7 @@ function FileRow({ row, onDismiss }: { row: Row; onDismiss: () => void }) {
           {row.name}
         </p>
         {row.phase === 'done' && (
-          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground tabular-nums">
             <Check aria-hidden className="size-3.5" />
             {pages(row.pagesTotal ?? row.pagesDone)}
           </span>
