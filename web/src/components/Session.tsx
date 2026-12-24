@@ -154,7 +154,10 @@ export function DeleteSession({ canDelete, onDeleted }: DeleteProps) {
             </Button>
           ) : (
             <>
-              <AlertDialogCancel disabled={phase.step === 'deleting'}>Cancel</AlertDialogCancel>
+              {/* Cancel comes first and has the focus when the dialog opens, on every screen. */}
+              <AlertDialogCancel className="max-sm:flex-1" disabled={phase.step === 'deleting'}>
+                Cancel
+              </AlertDialogCancel>
               <Button
                 variant="destructive"
                 className="bg-red-600 text-white hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-700"

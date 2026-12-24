@@ -518,6 +518,26 @@ describe('banners', () => {
 })
 
 describe('deleting the session', () => {
+  test('Cancel comes before Delete on every screen, and has the focus: Enter deletes nothing', async () => {
+    heldSession()
+    const { user, calls } = renderApp()
+    await user.click(deleteButton())
+    const [cancel, remove] = within(screen.getByRole('alertdialog')).getAllByRole('button')
+    expect(cancel).toHaveTextContent('Cancel')
+    expect(remove).toHaveTextContent('Delete')
+    // The order in the page is the order on the screen: no style turns it around at any width.
+    const footer = cancel.parentElement!
+    expect(footer).toBe(remove.parentElement)
+    expect(footer).toHaveClass('flex')
+    for (const element of [footer, cancel, remove]) {
+      expect(element.className).not.toMatch(/-reverse|flex-col|(^|[\s:-])order-|flex-wrap/)
+    }
+    expect(cancel).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(calls).not.toContain('DELETE /session')
+  })
+
   test('the dialog says what goes; Cancel sends nothing', async () => {
     heldSession()
     const { user, calls } = renderApp()
