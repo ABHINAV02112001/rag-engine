@@ -1,24 +1,195 @@
-# rag-engine
+# RAG Engine
 
-Upload your own documents, ask questions, and get answers with citations. When the evidence is
-weak, the system abstains instead of guessing.
+**Answers you can check against the source.** Upload a report, a policy or a contract, ask it a
+question, and read each point of the answer beside the passage it cites. When the documents do not
+hold the answer, the system is built to say so rather than guess.
 
-**Status: the evaluation harness, ingestion, the question-answering pipeline and its security
-defences are built and measured. The web app's API (uploading your own files, sessions,
-questions, delete) is built and was tested end to end; its browser screen, in React, is built,
-and its checks by eye in a browser are still to do. Deployment is not built yet.** Every change was scored on the same 197 questions against the
-last setup kept, one change at a time, and a change that did not help was dropped and written
-up. The pipeline the measurements kept: fixed chunks, vector search for the top 10 passages, an
-answer that cites a passage for each claim, "I don't know." when the evidence is weak, and an
-output cleaning that removes images and links no cited passage holds. Tried and dropped: two
-other PDF parsers, structure-aware and parent/child chunks, hybrid search, a reranker, a larger
-embedding model and a label on each chunk; an answer verifier ended without a result and query
-rewriting is on hold. Files are scanned for hidden text when they are read, and the database
-keeps each workspace's rows apart. Embeddings are cached so a document is never paid for twice,
-Markdown, plain text, HTML and Word files can be read, and the characters lost while reading are
-counted for every evaluation document. The ablation table (one row per change) is in
-[`eval/ablation.md`](eval/ablation.md), the parser comparison in
-[`eval/bakeoff.md`](eval/bakeoff.md).
+![The answer view: a question about an uploaded PDF, the answer, and the claim beside the passage it cites](docs/answer-view.png)
+
+*A real answer from the running app: the public NIST AI Risk Management Framework, uploaded as a
+visitor would, and one question about it. The passage is folded to six lines; "Show all" opens the
+rest of it.*
+
+## What it does
+
+A web app, used from a browser, with no account:
+
+- **Upload your own files:** PDF, Word, plain text, Markdown, HTML or CSV, with progress in pages
+  while a file is read.
+- **Ask questions about them,** or about a sample document if you have no file to hand.
+- **Check the answer:** each claim is shown beside the passage it cites, with the file's name and
+  the passage's own pages, section or rows. A claim that cites nothing says so.
+- **Delete everything at once,** or leave it to be deleted 24 hours after you started.
+
+**It was built by measurement.** On the same 197 questions, 189 of them answerable, the pipeline
+went from a naive baseline to the one shipped:
+
+| | Baseline | Shipped |
+| --- | --- | --- |
+| Correct answers | 97 of 189 | 109 of 189 |
+| Answers supported by their passages | 74% | 84% |
+| Says "I don't know" when an answer exists | 37% | 29% |
+
+The shipped 109 is 39 of 39 on the clean set, written by hand over three public documents, and 70 of
+150 on long company filings, which are deliberately the harder part.
+
+The first two rows are graded by a model that fell short of its own accuracy check against a
+person's labels, so read them as estimates.
+
+Most of what was tried did not help and was dropped: two other PDF parsers, two other ways of
+cutting text, hybrid search, a reranker, a larger embedding model and a label on each chunk. What
+stayed is simple: fixed chunks, the ten nearest passages, a citation for each claim, and "I don't
+know." when the evidence is weak. Every change and its numbers are in
+[`eval/ablation.md`](eval/ablation.md).
+
+**Status:** the web app is built and runs on your own machine. It is not deployed anywhere.
+
+## Build and run it
+
+You need [Git](https://git-scm.com/), [uv](https://docs.astral.sh/uv/) (it installs Python 3.11 for
+you), [Docker Desktop](https://www.docker.com/products/docker-desktop/), running,
+[Node.js](https://nodejs.org/) (a current release: at least 22.22.2, 24.15 or 26) and an OpenAI API
+key. Run every command from the project's folder.
+
+1. **Install the Python packages.** Reads the exact versions from `uv.lock`.
+
+   ```bash
+   uv sync
+   ```
+
+2. **Make your settings file,** then open `.env` and fill it in
+   ([what goes in it](#what-to-put-in-env)).
+
+   ```bash
+   cp .env.example .env          # PowerShell: Copy-Item .env.example .env
+   ```
+
+3. **Start the database.** Runs Postgres in Docker, in the background. Your data stays in a Docker
+   volume when it stops.
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. **Prepare the database.** The first command turns on pgvector, the vector search extension. The
+   second creates the tables; run it again after an update that adds a file to `migrations/`. The
+   third gives the web app's own database login the password you chose in `APP_DATABASE_URL`.
+
+   ```bash
+   uv run python -m src.common.db
+   uv run alembic upgrade head
+   uv run python -m src.common.db set-web-password
+   ```
+
+5. **Build the page.** `npm ci` installs the exact packages in the lock file; `npm run build` checks
+   the types and writes the finished page to `web/dist/`, which the API serves.
+
+   ```bash
+   cd web
+   npm ci
+   npm run build
+   cd ..
+   ```
+
+6. **Start the app,** then open <http://127.0.0.1:8000>. It serves the page and the API at one
+   address that only your computer can reach. Ctrl+C stops it.
+
+   ```bash
+   uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000
+   ```
+
+**The sample document (optional).** "Try the sample document" needs it stored once. Download the
+NIST PDF as [`eval/sources.md`](eval/sources.md) says, then count the cost and store it (about a
+twentieth of a cent):
+
+```bash
+uv run python -m src.api.jobs ingest-sample --dry-run    # free: counts pages, chunks and the cost
+uv run python -m src.api.jobs ingest-sample --yes        # pays for the embeddings and stores it
+```
+
+Uploads and questions cost money on your OpenAI account: a question about a cent, a 48-page PDF
+about a twentieth of a cent. The caps below stop the app before it spends more.
+
+### What to put in `.env`
+
+Never commit `.env`. It holds your secrets and git ignores it.
+
+| Setting | Needed for | Notes |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | the database | Choose any password. Docker refuses to start without it. |
+| `DATABASE_URL` | the database | **Required: there is no default.** Write it as `postgresql://rag:YOUR_PASSWORD@127.0.0.1:5440/rag`, with the same password as above (`rag` is the default user and database name). The port is **5440**, which avoids clashing with a Postgres already installed on your computer. |
+| `APP_DATABASE_URL` | the web app | The web app's own login: `postgresql://rag_web:ANOTHER_PASSWORD@127.0.0.1:5440/rag`. A different password, of at least 16 printable characters with no spaces. |
+| `SESSION_SECRET` | the web app | A long random string that signs the session tokens, at least 32 characters. `.env.example` has a command that makes one. |
+| `OPENAI_API_KEY` | the web app, embeddings, answers, the judge | Not needed for the free stub and oracle runs. |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY` | tracing | Optional. Tracing is off unless code asks for it, and the web app never does. |
+
+If `DATABASE_URL` is missing, empty, or still holds the `<same password as above>` placeholder
+from `.env.example`, every command that needs the database stops and says so in plain words; it
+never guesses an address or a password. Docker publishes the database on `127.0.0.1` only, so
+other computers on your network cannot reach it.
+
+## The web app's limits
+
+| | Limit |
+| --- | --- |
+| **One file** | 20 MB, 200 pages (PDF), 400,000 tokens of text |
+| **One session, files** | 5 files, 500 PDF pages, 1,000,000 tokens of text, one upload processed at a time |
+| **One session, questions** | 30 questions, one every 3 seconds, 1,000 characters each |
+| **New sessions** | 5 an hour from one network address |
+| **Kept for** | 24 hours after the session starts, or until you press "Delete session" |
+| **Spending, all visitors together** | $1.00 a day (UTC) and $15.00 in total |
+
+- **Every limit is checked before anything is paid for.** Each paid request first reserves its worst
+  case against both spending caps, and is refused if it does not fit. Afterwards the reservation
+  becomes the real cost. A request that fails is counted as spent, since it may have been billed,
+  and is never sent again on its own.
+- **A file counts once it is accepted,** even if its processing then fails.
+- **What is kept.** The uploaded file itself is removed as soon as it has been processed. Its text
+  and vectors go with the session: at once when you delete it, or in the first clean-up after its
+  24 hours (one runs every 10 minutes). If a file is still being processed when you delete, the
+  session ends at once and its rows go when the upload finishes, at most ten minutes after it.
+
+## How answers are shown
+
+- **Everything is plain text.** Answers, passages and file names come from a model or from someone's
+  file, so none of it is trusted. A web address is shown as text, never as a link to click.
+- **Nothing loads on its own.** No image, link or font is fetched because of what a document or an
+  answer says. The page's own code may not contain an element that could; a lint rule and rendering
+  tests with hostile text check this. A content security policy also tells the browser to load only
+  from the app itself.
+- **Each cited passage carries its own location,** taken from the stored passage and never from what
+  the model wrote.
+- **Page numbers count from the start of the file,** not the number printed on the page. "Pages 24-26
+  of the file" may be sheets that print another number, after a cover and front matter. The page
+  box of a PDF reader counts the same way.
+- **A document's words are set in a serif typeface** and marked with a line, so that they do not look
+  like the model's own.
+- **Each question is answered on its own.** Earlier questions and answers are not sent to the model,
+  so "and the year after?" will not work: write the whole question. This is deliberate. Every score
+  below was measured on questions that stand alone, and a chat that carries its history forward would
+  be a different pipeline that nobody has measured. Turning a follow-up into a whole question is the
+  query rewriting that is on hold.
+
+## How visitors are kept apart
+
+- **A session is a private workspace.** The server makes its id at random and hands the browser a
+  signed token. The workspace comes only from that token, never from anything else in a request.
+- **The database enforces it too.** The web app has its own login, which is not a superuser.
+  Row-level security shows it only the rows of the workspace it is working in, and none if the
+  code forgets to name one. It cannot read the evaluation data at all, and it cannot write to the
+  sample.
+- **It was tested through the real API and models.** Two sessions, each with its own file: nothing
+  from one appeared in the other, in either direction, and neither could see the other's upload. A
+  separate end-to-end run stored one file of each of the six types, got nine cited answers to nine
+  questions, and left no rows behind after the delete. Both runs were made before the browser page
+  was rebuilt. The rules for sessions, spending and deleting have changed since in one way: how the
+  address behind the new-session limit is taken.
+- **One limitation remains:** the evaluation code, the ingest command and the command-line question
+  still connect to the database as a superuser, which row-level security does not bind outside the
+  scoped transactions. The web app does not use that connection. See
+  [Security limits](#security-limits).
+- **Your text goes to OpenAI:** a file's text to be embedded, and the ten passages found, with the
+  question, to be answered. Nothing you upload or ask is written to the app's logs.
 
 ## Results
 
@@ -178,12 +349,12 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
   passage out of quarantine.
 - **The refusal is asked for in the prompt, not enforced in code.** Nothing makes the model reply
   exactly "I don't know."; the code reads a reply that starts with "I don't know" as a refusal.
-- **Row-level security is enforced only inside the scoped transactions.** The application
-  connects to Postgres as a superuser with BYPASSRLS, so the per-workspace policies apply only
-  where the code switches to the role `rag_app` (search, ingestion, the question command, the
-  single-workspace evaluation reads). Anything connecting as that superuser bypasses them,
-  including the cross-workspace evaluation code and the migrations. The full fix is a login that
-  is not a superuser in `DATABASE_URL`, which belongs to the deployment.
+- **Outside the web app, row-level security is enforced only inside the scoped transactions.** The
+  web app connects with a login of its own that is not a superuser, so the policies bind every
+  statement it makes. The evaluation code, the ingest command, the command-line question and the
+  migrations still connect as a superuser with BYPASSRLS (`DATABASE_URL`), so for them the policies
+  apply only where the code switches to the role `rag_app`, and the cross-workspace evaluation code
+  bypasses them. The full fix is a login that is not a superuser there too.
 - **The ingestion scan's effect on answer accuracy is not measured.** The scores above come from
   the filings as stored before the scan existed. The regression run on the scanned filings was
   not run, and the prompt change it would have measured together with the scan was not shipped.
@@ -194,58 +365,26 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
   the model cites that passage and repeats the link, the cleaning keeps it. This did not happen
   in arms A to D, and it is not tested.
 
-## Quick start
+## Check the code and run the evaluation
 
-You need [Git](https://git-scm.com/), [uv](https://docs.astral.sh/uv/) and
-[Docker Desktop](https://www.docker.com/products/docker-desktop/).
+With the first four steps of [Build and run it](#build-and-run-it) done:
 
 ```bash
-# 1. Install the dependencies (Python 3.11 is set up for you)
-uv sync
-
-# 2. Create your settings file, then open .env and fill it in (see below)
-cp .env.example .env          # PowerShell: Copy-Item .env.example .env
-
-# 3. Start the database (Postgres with pgvector), turn pgvector on, create the tables
-docker compose up -d
-uv run python -m src.common.db
-uv run alembic upgrade head
-
-# 4. Check everything works
-uv run pytest
-uv run ruff check .
-
-# 5. Run the evaluation on the stub pipeline (free, no API calls)
-uv run python -m eval.run
+uv run pytest               # the tests; free, no model is called
+uv run ruff check .         # the code style
+uv run python -m eval.run   # the evaluation on a stub pipeline; free, no API calls
 ```
 
-Step 3 creates the tables; run `uv run alembic upgrade head` again after updating the code if
-the update adds a numbered file to `migrations/`. Step 4 skips the tests that need a database,
-saying why, if `DATABASE_URL` is not set. Step 5 prints the scores and writes a score file to
-`eval/results/` (ignored by git).
+`pytest` skips the tests that need a database, saying why, if `DATABASE_URL` is not set.
+`eval.run` prints the scores and writes a score file to `eval/results/` (ignored by git). The page
+has checks of its own, run from `web/`: `npm test`, `npm run lint` and `npm run typecheck`.
 
-### What to put in `.env`
-
-Never commit `.env`. It holds your secrets and git ignores it.
-
-| Setting | Needed for | Notes |
-| --- | --- | --- |
-| `POSTGRES_PASSWORD` | the database | Choose any password. Docker refuses to start without it. |
-| `DATABASE_URL` | the database | **Required: there is no default.** Write it as `postgresql://rag:YOUR_PASSWORD@127.0.0.1:5440/rag`, with the same password as above (`rag` is the default user and database name). The port is **5440**, which avoids clashing with a Postgres already installed on your computer. |
-| `OPENAI_API_KEY` | embeddings, answers, the judge | Not needed for the free stub and oracle runs. |
-| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY` | tracing | Optional. Tracing is off unless code asks for it. |
-
-If `DATABASE_URL` is missing, empty, or still holds the `<same password as above>` placeholder
-from `.env.example`, every command that needs the database stops and says so in plain words; it
-never guesses an address or a password. Docker publishes the database on `127.0.0.1` only, so
-other computers on your network cannot reach it.
-
-## Store documents and ask a question
+## Store the evaluation documents and ask from the command line
 
 The ingest command reads the evaluation documents listed in the two question files (download
 them as described in [`eval/sources.md`](eval/sources.md)), cuts them into chunks, embeds the
-chunks and stores them. Your own files are uploaded through the web app (below). The readers for the other file types below are used by the same code and are covered by
-tests, but no command ingests an arbitrary file yet.
+chunks and stores them. Your own files go in through the web app; no command ingests an arbitrary
+file.
 
 ```bash
 # Free: reads and counts everything, embeds and stores nothing
@@ -286,32 +425,6 @@ A section is the path of headings above the passage, for example `report.docx, s
 Annual report > Results`. A file with no headings is cited by its name alone, never as
 "page 1". Other types (`.doc`, `.rtf` and so on) are refused with a clear message, as are files
 over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read, in any format.
-
-## The web app (in progress)
-
-The API (`src/api/`) gives each visitor an anonymous session with its own workspace, and takes
-uploads, questions about the visitor's files or a sample document, and a delete. A session has
-quotas (5 files, 500 PDF pages, 1,000,000 tokens, 30 questions), and every paid request is
-reserved against a daily cap of $1.00 and a total cap of $15.00 before it is sent. The browser
-screen is a React app (`web/`), which replaced a first screen built in Streamlit; the runs
-below used the Streamlit screen.
-
-Two runs through the real API and the real models:
-
-- **End to end (2026-12-09, $0.032):** two sessions (a session takes 5 files), six uploads, one
-  per file type (PDF, Word, plain text, Markdown, HTML, CSV), all stored; nine questions, each
-  answered with at least one citation shown with its passage's own location. Both sessions were
-  deleted with no rows left, and the evaluation, red-team and sample data were unchanged. An
-  answer, a passage and a file name holding a URL, a Markdown link and an HTML image were checked
-  by eye in a browser: shown as plain text, nothing clickable, no image drawn and no request
-  made. Those checks were made on the Streamlit screen; the React screen gets its own.
-- **Isolation between sessions (2026-12-10, $0.0008):** nothing from either session appeared in
-  the other, in either direction, and neither could see the other's upload job. Both were deleted
-  afterwards.
-
-The rebuild changes only how the API serves the page and which address the limit on new
-sessions counts. The uploads, questions, sessions, quotas, caps and delete these runs tested
-are unchanged.
 
 ## The evaluation harness
 
@@ -370,9 +483,11 @@ src/generation/ prompts, LLM wrapper, answers with citations, the output cleanin
                the naive pipeline
 src/agent/     the pipeline as a graph (graph.py) and the question router
 src/ask.py     ask one question:  uv run python -m src.ask --workspace eval-golden "..."
-src/api/       the web app's API: uploads and their jobs, sessions, quotas, spend caps, questions,
-               delete, and serving the built page
-web/           the browser screen in React, built into files the API serves
+src/api/       the web app's API: uploads and their jobs (jobs.py), sessions, limits, spending caps
+               and the clean-up (sessions.py), questions, delete and serving the page (app.py)
+web/           the page, in React and TypeScript, built into files the API serves; its tests are
+               in web/src/test/
+docs/          the picture at the top of this file
 migrations/    the database tables (Alembic), one numbered file per change
 eval/          question sets, metrics, judge, answer cache, the run command, ablation.md,
                bakeoff.py (the parser comparison), bakeoff_parsers.py (the two parsers only that
@@ -382,6 +497,23 @@ docker-compose.yml   Postgres with pgvector
 ```
 
 ## Known limits
+
+The web app:
+
+- **Answer quality on uploaded documents is not measured.** The scores above come from fixed
+  questions about 87 PDFs, 84 of them company filings. Your files and questions may do better or
+  worse.
+- **A new tab starts a new session.** The session's token lives in one browser tab: it survives a
+  reload, but the app opened in another tab knows nothing of it, and closing the tab loses the way
+  back to the files. They are still deleted after 24 hours.
+- **An upload is lost if the server restarts while it is being processed.** Uploads run inside the
+  server, with no queue that outlives it. The file is marked as failed with the reason, still counts
+  as one of the session's five, and has to be uploaded again. Files already stored are not affected.
+- **It is built for one machine.** The limit on new sessions counts the address that connects, so
+  behind a proxy all visitors would share one count until the proxy's forwarded address is trusted.
+  A public server would also need its own limit on the size of a request.
+
+The pipeline and its measurements:
 
 - The pipeline is the simplest one the measurements kept: vector search for the top 10
   passages, an answer with citations (prompt v2), the output cleaning, and "I don't know" when
@@ -399,8 +531,8 @@ docker-compose.yml   Postgres with pgvector
   (`WALMART_2019_10K`: 29 of 155 pages). None of them holds an expected page of any answerable
   question, so the scores above do not depend on them, but a question about such a page could not
   be answered.
-- Retrieval quality for Markdown, HTML and Word files is **not measured**: there are no
-  questions for them, so those readers are covered by tests only.
+- Retrieval quality for Markdown, HTML, Word, plain text and CSV files is **not measured**: every
+  evaluation document is a PDF, so those readers are covered by tests only.
 - Hidden text in HTML is only partly handled. Text hidden with `display:none`, the `hidden`
   attribute, `aria-hidden`, a simple `<style>` rule, a zero font size, zero opacity or an
   off-screen position is dropped, but white text on a white background looks like any other
@@ -445,8 +577,8 @@ What was tried, what was measured, and what was dropped. The numbers are in
   HTML and DOCX files, where the headings are explicit in the file.
 - **Reading a document in batches of about 10 pages: not done.** The idea was to make early
   pages searchable while the rest of a document is still being processed. pypdf reads about 20
-  pages a second, so there is nothing to gain. Page-by-page progress will be added when the
-  upload job is built.
+  pages a second, so there is nothing to gain. The web app does embed an upload about 10 pages at a
+  time, to show progress, but the file becomes searchable only once all of it is stored.
 - **Parent/child chunks: tested with the page as the parent.** The first idea tied the parent to
   a document's sections, which needed Docling's structure. Without Docling the parent is the PDF
   page and the children are small pieces of it: the search runs over the pieces and the model
