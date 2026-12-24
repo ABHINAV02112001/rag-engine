@@ -1,6 +1,6 @@
 // The main area: the question box with its "My files | Sample document" switch, and below it the
-// latest answer, placeholder blocks while one is on its way, or (before any) a card with the
-// sample document's button and example questions. A chip only fills the box;
+// latest answer, placeholder blocks while one is on its way, or (before any, while the session
+// has no file) a card with the sample document's button and example questions. A chip only fills the box;
 // nothing is sent until the visitor asks. A refusal stays next to the Ask button, in the API's
 // own words, until the next question.
 import { useState, type KeyboardEvent } from 'react'
@@ -23,15 +23,21 @@ export const EXAMPLES = [
 type Props = {
   disabled?: boolean
   disabledReason?: string
-  onAnswered?: () => void
+  showSample?: boolean
+  onWriting?: () => void
 }
 
-export function Ask({ disabled = false, disabledReason, onAnswered }: Props) {
-  const [question, setQuestion] = useState('')
+export function Ask({ disabled = false, disabledReason, showSample = true, onWriting }: Props) {
+  const [question, setText] = useState('')
   const [source, setSource] = useState<Source>('own')
   const [working, setWorking] = useState(false)
   const [answer, setAnswer] = useState<AnswerReply | null>(null)
   const [refusal, setRefusal] = useState<string | null>(null)
+
+  const setQuestion = (text: string) => {
+    setText(text)
+    if (text.trim() !== '') onWriting?.()
+  }
 
   const ask = async (text: string, from: Source) => {
     if (working || disabled || text.trim() === '') return
@@ -39,7 +45,6 @@ export function Ask({ disabled = false, disabledReason, onAnswered }: Props) {
     setRefusal(null)
     try {
       setAnswer(await askQuestion(text, from))
-      onAnswered?.()
     } catch (error) {
       setRefusal(error instanceof ApiError ? error.message : UNREADABLE)
     } finally {
@@ -111,7 +116,7 @@ export function Ask({ disabled = false, disabledReason, onAnswered }: Props) {
         </div>
       ) : answer !== null ? (
         <Answer reply={answer} />
-      ) : (
+      ) : showSample ? (
         <Card>
           <CardHeader>
             <CardTitle role="heading" aria-level={2} className="text-xl font-semibold text-balance">
@@ -149,7 +154,7 @@ export function Ask({ disabled = false, disabledReason, onAnswered }: Props) {
             </div>
           </CardContent>
         </Card>
-      )}
+      ) : null}
     </div>
   )
 }

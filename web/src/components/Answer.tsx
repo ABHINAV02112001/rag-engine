@@ -4,7 +4,7 @@
 // plain text: React text children only, nothing made into a link or an image. The model's words are
 // in the page's own typeface and a document's in the serif; the accent line marks a cited passage.
 import { useId, useState } from 'react'
-import { CircleAlert, Info } from 'lucide-react'
+import { ChevronDown, CircleAlert, Info } from 'lucide-react'
 import { cn } from 'cn'
 import type { AnswerReply, Passage } from '@/api'
 import { Badge } from '@/components/ui/badge'
@@ -100,14 +100,13 @@ function AllPassages({ passages, cited }: { passages: Passage[]; cited: Set<numb
     <section className="flex flex-col gap-3">
       <div>
         <Button
-          variant="ghost"
-          size="sm"
-          className="-ml-2.5 text-sm"
+          variant="outline"
           aria-expanded={open}
           aria-controls={id}
           onClick={() => setOpen(!open)}
         >
           {open ? 'Hide' : 'Show'} the {count} {count === 1 ? 'passage' : 'passages'} the answer was given
+          <ChevronDown aria-hidden data-icon="inline-end" className={cn('transition-transform', open && 'rotate-180')} />
         </Button>
       </div>
       {open && (

@@ -281,6 +281,110 @@ describe('the file list of a page opened again', () => {
   })
 })
 
+describe('what makes way once the visitor has begun', () => {
+  const opening = () => screen.queryByRole('heading', { name: 'Answers you can check against the source.' })
+  const sample = () => screen.queryByRole('button', { name: 'Try the sample document' })
+  const examples = () => screen.queryByRole('list', { name: 'Example questions' })
+  const box = () => screen.getByRole('textbox', { name: 'Your question' })
+
+  test('the opening words go with the first letter of a question, and stay gone; the sample stays', async () => {
+    const { user, calls } = renderApp()
+    expect(opening()).toBeInTheDocument()
+    await user.type(box(), ' ')
+    expect(opening()).toBeInTheDocument()
+    await user.type(box(), 'q')
+    expect(opening()).toBeNull()
+    expect(box()).toHaveFocus()
+    await user.clear(box())
+    expect(opening()).toBeNull()
+    expect(sample()).toBeInTheDocument()
+    expect(calls).toEqual([])
+  })
+
+  test('the box being written in is kept in view when the opening words above it go', async () => {
+    const { user } = renderApp()
+    const keepInView = vi.fn()
+    box().scrollIntoView = keepInView // the tests' browser has no scrolling of its own
+    await user.type(box(), 'qu')
+    expect(keepInView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
+  })
+
+  test('an example question counts as text in the box', async () => {
+    const { user } = renderApp()
+    await user.click(screen.getByRole('button', { name: EXAMPLES[1] }))
+    expect(opening()).toBeNull()
+  })
+
+  test('both go once the API has taken a file, before it is read and before any answer', async () => {
+    const [sending, reading] = [gate(), gate()]
+    const { upload } = renderApp({ 'POST /uploads': sending.answer, 'GET /jobs/1': reading.answer })
+    await upload(pdf())
+    await waitFor(() => expect(sending.pending).toBe(1))
+    expect(opening()).toBeInTheDocument()
+    expect(sample()).toBeInTheDocument()
+    act(() => sending.release(queued))
+    await waitFor(() => expect(opening()).toBeNull())
+    expect(sample()).toBeNull()
+    expect(examples()).toBeNull()
+    await waitFor(() => expect(reading.pending).toBe(1))
+    act(() => reading.release(job()))
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'a.pdf' })).toHaveAttribute('data-phase', 'done'))
+    expect(sample()).toBeNull()
+  })
+
+  test('a refused file moves nothing', async () => {
+    const { upload } = renderApp({ 'POST /uploads': refusal(429, 'Another file is still being processed. Please wait for it.') })
+    await upload(pdf())
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'a.pdf' })).toHaveAttribute('data-phase', 'refused'))
+    expect(opening()).toBeInTheDocument()
+    expect(sample()).toBeInTheDocument()
+  })
+
+  test('the sample comes back when the only file could not be processed; the opening words do not', async () => {
+    const reading = gate()
+    const { upload } = renderApp({ 'POST /uploads': queued, 'GET /session': inUse(1, 0), 'GET /jobs/1': reading.answer })
+    await upload(pdf())
+    await waitFor(() => expect(sample()).toBeNull())
+    await waitFor(() => expect(reading.pending).toBe(1))
+    act(() => reading.release(job({ status: 'failed', error: 'The file could not be processed.' })))
+    await waitFor(() => expect(sample()).toBeInTheDocument())
+    expect(opening()).toBeNull()
+  })
+
+  test('a page opened again with a file shows neither, not even before the list arrives', async () => {
+    heldSession()
+    const list = gate()
+    renderApp({ 'GET /uploads': list.answer, 'GET /session': inUse(1, 0) })
+    expect(opening()).toBeNull()
+    expect(sample()).toBeNull()
+    await waitFor(() => expect(list.pending).toBe(1))
+    act(() => list.release({ status: 200, body: { uploads: [job().body] } }))
+    expect(await screen.findByRole('listitem', { name: 'a.pdf' })).toBeInTheDocument()
+    expect(sample()).toBeNull()
+  })
+
+  test('a page opened again with no file shows the sample', async () => {
+    heldSession()
+    renderApp()
+    await waitFor(() => expect(sample()).toBeInTheDocument())
+    expect(opening()).toBeNull()
+  })
+
+  test('deleting the session, and its files with it, brings both back', async () => {
+    heldSession()
+    const { user } = renderApp({
+      'GET /uploads': { status: 200, body: { uploads: [job().body] } },
+      'DELETE /session': { status: 200, body: { deleted: true } },
+    })
+    await screen.findByRole('listitem', { name: 'a.pdf' })
+    expect(sample()).toBeNull()
+    await user.click(deleteButton())
+    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expect(opening()).toBeInTheDocument())
+    expect(sample()).toBeInTheDocument()
+  })
+})
+
 // The tests' browser draws nothing, so these pin the styles that keep the layout in place, not
 // the layout itself. Whether it looks right, at 390 pixels above all, only a real browser shows.
 describe('styles the layout depends on', () => {
@@ -318,6 +422,15 @@ describe('styles the layout depends on', () => {
     }
     expect(meter('Files').parentElement).toHaveClass('flex-wrap')
     expect(deleteButton().parentElement).toHaveClass('flex-wrap')
+  })
+
+  test('on a phone the top bar has two rows: the name with the delete button, then the meters', async () => {
+    heldSession()
+    renderApp({ 'GET /session': inUse(1, 0) })
+    const meters = (await findMeter('Files: 1 of 5')).parentElement!
+    expect(deleteButton().parentElement).toHaveClass('max-sm:contents')
+    expect(meters).toHaveClass('max-sm:order-last', 'max-sm:w-full')
+    expect(deleteButton()).toHaveTextContent('Delete session') // whole: the deletion notice names it
   })
 })
 

@@ -52,7 +52,7 @@ function timeLeft(minutes: number): string {
 function Meter({ label, used, limit }: { label: string; used: number; limit: number }) {
   const shown = Math.min(used, limit)
   return (
-    <div className="flex min-w-24 flex-col gap-1" aria-label={`${label}: ${shown} of ${limit}`} role="group">
+    <div className="flex min-w-24 flex-col gap-1 max-sm:min-w-0 max-sm:flex-1" aria-label={`${label}: ${shown} of ${limit}`} role="group">
       <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">
         {label} {shown} of {limit}
       </span>
@@ -68,7 +68,7 @@ function Meter({ label, used, limit }: { label: string; used: number; limit: num
 /** The meters and the time left, shown once a session exists. */
 export function SessionBar({ usage, minutes }: { usage: Usage; minutes: number }) {
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 max-sm:order-last max-sm:w-full">
       <Meter label="Files" used={usage.files} limit={MAX_FILES} />
       <Meter label="Questions" used={usage.questions} limit={MAX_QUESTIONS} />
       <span className="text-xs whitespace-nowrap text-muted-foreground tabular-nums">{timeLeft(minutes)}</span>

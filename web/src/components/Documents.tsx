@@ -75,9 +75,14 @@ const listedRow = (id: number, job: JobReply): Row => ({
 const reasonOf = (error: unknown) => (error instanceof ApiError ? error.message : UNREADABLE)
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-type Props = { pollMs?: number; disabled?: boolean; disabledReason?: string }
+type Props = {
+  pollMs?: number
+  disabled?: boolean
+  disabledReason?: string
+  onFiles?: (count: number) => void
+}
 
-export function Documents({ pollMs = 1000, disabled = false, disabledReason }: Props) {
+export function Documents({ pollMs = 1000, disabled = false, disabledReason, onFiles }: Props) {
   const [rows, setRows] = useState<Row[]>([])
   const queue = useRef<{ id: number; file: File }[]>([])
   const running = useRef(false)
@@ -86,6 +91,13 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
   const picker = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
   const [notListed, setNotListed] = useState(false)
+  const [listed, setListed] = useState(false)
+
+  // The files the session holds: those the API has taken, less any it could not process.
+  const held = rows.filter((row) => row.phase === 'reading' || row.phase === 'done').length
+  useEffect(() => {
+    if (listed) onFiles?.(held)
+  }, [held, listed, onFiles])
 
   const update = useCallback((id: number, change: Partial<Row>) => {
     setRows((current) => current.map((row) => (row.id === id ? { ...row, ...change } : row)))
@@ -172,12 +184,14 @@ export function Documents({ pollMs = 1000, disabled = false, disabledReason }: P
         const listed = (await listFiles()).map((job) => ({ row: listedRow(nextId.current++, job), job }))
         if (!current) return
         setRows((rows) => [...listed.map(({ row }) => row), ...rows])
+        setListed(true)
         for (const { row, job } of listed) {
           if (row.phase === 'reading') stopIfEnded(await follow(row.id, job.job_id))
         }
       } catch (error) {
         // A session that has ended has its own banner.
         if (!current) return
+        setListed(true)
         stopIfEnded(error)
         if (!(error instanceof ApiError && error.sessionEnded)) setNotListed(true)
       }

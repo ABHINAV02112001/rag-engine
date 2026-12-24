@@ -1,5 +1,5 @@
 // The frame: a slim top bar with the session's meters and its delete button, the banners, the
-// opening words until the first answer, then the documents panel beside the main area on a wide screen, stacked on a phone. Light or dark
+// opening words until there is a file or a question, then the documents panel beside the main area on a wide screen, stacked on a phone. Light or dark
 // follows the system's setting. Opening the page calls nothing: a session starts only with the
 // visitor's first action.
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
@@ -45,7 +45,7 @@ function Wordmark() {
   )
 }
 
-/** What the product does, across the page until the first answer takes its place. */
+/** What the product does, across the page until the visitor has begun. */
 function Opening() {
   return (
     <div className="mx-auto w-full max-w-6xl px-4 pt-8 pb-6 lg:pt-14 lg:pb-10">
@@ -71,7 +71,21 @@ export default function App({ pollMs }: { pollMs?: number }) {
   // A new value draws the panels afresh: after a delete, or to start again.
   const [view, setView] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
-  const [answered, setAnswered] = useState(false)
+  // Whether the visitor has begun: a file uploaded, or a question being written. It stays so for
+  // the session, and a page opened again with one has begun already.
+  const [begun, setBegun] = useState(() => sessionState().held)
+  // The files the session holds; null until the API has listed them.
+  const [files, setFiles] = useState<number | null>(() => (sessionState().held ? null : 0))
+  const begin = useCallback(() => setBegun(true), [])
+  const onFiles = useCallback((count: number) => {
+    setFiles(count)
+    if (count > 0) setBegun(true)
+  }, [])
+  // The opening words above the box have just gone: the box being written in stays in view.
+  useLayoutEffect(() => {
+    const active = document.activeElement
+    if (begun && active instanceof HTMLTextAreaElement) active.scrollIntoView?.({ block: 'nearest' })
+  }, [begun])
   const clearToast = useCallback(() => setToast(null), [])
 
   // The API alone says that a session has ended. It is asked for the session's use when the page
@@ -82,15 +96,14 @@ export default function App({ pollMs }: { pollMs?: number }) {
     if (held && (expiresAt === undefined || now >= Date.parse(expiresAt))) void refreshUsage()
   }, [held, expiresAt, now])
 
-  const startAgain = () => {
+  const startAfresh = () => {
     resetSessionState()
-    setAnswered(false)
+    setBegun(false)
+    setFiles(0)
     setView((value) => value + 1)
   }
   const afterDelete = (pending: boolean) => {
-    resetSessionState()
-    setAnswered(false)
-    setView((value) => value + 1)
+    startAfresh()
     if (!pending) setToast(DELETED)
   }
 
@@ -102,9 +115,10 @@ export default function App({ pollMs }: { pollMs?: number }) {
   return (
     <div className="flex min-h-svh flex-col">
       <header className="border-b bg-card">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3">
           <Wordmark />
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          {/* On a phone the button stays beside the name, and the meters go below them both. */}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 max-sm:contents">
             {state.usage !== null && !ended && (
               <SessionBar usage={state.usage} minutes={minutesLeft(state.usage, now)} />
             )}
@@ -113,27 +127,29 @@ export default function App({ pollMs }: { pollMs?: number }) {
         </div>
       </header>
 
-      <Banners state={state} onStartAgain={startAgain} />
+      <Banners state={state} onStartAgain={startAfresh} />
 
-      {!answered && <Opening />}
+      {!begun && <Opening />}
 
       <div
         key={view}
         className={cn(
           'mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-8 px-4 pb-16 wrap-anywhere lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] lg:gap-10',
-          answered && 'pt-8',
+          begun && 'pt-8',
         )}
       >
         <aside>
           <Documents
             pollMs={pollMs}
+            onFiles={onFiles}
             disabled={stopped !== null || filesFull}
             disabledReason={stopped ?? (filesFull ? FILES_USED : undefined)}
           />
         </aside>
         <main className="flex items-start justify-center">
           <Ask
-            onAnswered={() => setAnswered(true)}
+            showSample={files === 0}
+            onWriting={begin}
             disabled={stopped !== null || questionsFull}
             disabledReason={stopped ?? (questionsFull ? QUESTIONS_USED : undefined)}
           />

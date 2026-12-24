@@ -53,22 +53,6 @@ function renderApp(replies: FakeReplies) {
 }
 
 describe('what the design says', () => {
-  const OPENING = 'Answers you can check against the source.'
-
-  test('the opening words stay until the first answer: a refused question does not move the page', async () => {
-    const { askButton, type } = renderApp({
-      'POST /questions': [refusal(429, 'Please wait a few seconds between questions.'), answer()],
-    })
-    expect(screen.getByRole('heading', { name: OPENING })).toBeInTheDocument()
-    await type('q')
-    await userEvent.click(askButton())
-    await screen.findByText('Please wait a few seconds between questions.')
-    expect(screen.getByRole('heading', { name: OPENING })).toBeInTheDocument()
-    await userEvent.click(askButton())
-    await screen.findByText('The framework has four functions.')
-    expect(screen.queryByRole('heading', { name: OPENING })).toBeNull()
-  })
-
   // Only the styles that carry a meaning: the serif for a document's words, the accent for cited.
   test("a document's words are in the serif, the model's are not, and only a cited passage has the accent line", async () => {
     const { user, askButton, type } = renderApp({ 'POST /questions': answer() })
@@ -84,6 +68,19 @@ describe('what the design says', () => {
     expect(all.getByRole('group', { name: 'Passage 2' })).toHaveClass('border-primary')
     expect(all.getByRole('group', { name: 'Passage 3' })).toHaveClass('border-border')
     expect(all.getByRole('group', { name: 'Passage 3' })).not.toHaveClass('border-primary')
+  })
+
+  test('the button for every passage looks like the other buttons, and is one', async () => {
+    const { user, askButton, type } = renderApp({ 'POST /questions': answer() })
+    await type('q')
+    await user.click(askButton())
+    const button = await screen.findByRole('button', { name: 'Show the 3 passages the answer was given' })
+    expect(button).toHaveAttribute('data-variant', 'outline')
+    expect(button).toHaveAttribute('data-variant', screen.getByRole('button', { name: 'choose one' }).dataset.variant)
+    expect(button.querySelector('svg')).not.toBeNull() // the arrow: it opens something
+    await user.click(button)
+    expect(button).toHaveAttribute('aria-expanded', 'true')
+    expect(button).toHaveTextContent('Hide the 3 passages the answer was given')
   })
 })
 
