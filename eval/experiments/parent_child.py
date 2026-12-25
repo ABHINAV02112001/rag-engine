@@ -1,9 +1,9 @@
 """Row 4 pilot: parent/child chunks, with the parent being the PDF page.
 
-``uv run python -m eval.parent_child`` is a FREE dry run: it reads the saved pypdf text of the 15
-bake-off documents, cuts it into children, and prints counts, tokens, context sizes and the
-expected cost. Nothing is embedded, stored or paid for. ``--yes`` runs the paid pilot, once: it
-embeds the children, scores the 81 questions, and applies the decision rule.
+``uv run python -m eval.experiments.parent_child`` is a FREE dry run: it reads the
+saved pypdf text of the 15 bake-off documents, cuts it into children, and prints counts, tokens,
+context sizes and the expected cost. Nothing is embedded, stored or paid for. ``--yes`` runs the
+paid pilot, once: it embeds the children, scores the 81 questions, and applies the decision rule.
 
 The change under test is described, with its decision rule, in "Row 4" of eval/ablation.md. The
 design and the rule are fixed before any paid run. Search small pieces of each page (children)

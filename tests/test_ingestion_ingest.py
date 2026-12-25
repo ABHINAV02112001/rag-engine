@@ -1803,7 +1803,7 @@ def test_every_ingestion_and_retrieval_query_runs_inside_its_workspace_scope(
     tmp_path, factory, engine
 ) -> None:
     from eval.answer_cache import corpus_fingerprint
-    from src.retrieval.hybrid import keyword_search
+    from eval.experiments.hybrid import keyword_search
     from src.retrieval.vector import search
 
     doc = make_doc(tmp_path, "a", [words(0, 100)], workspace="wscope")

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from src.generation import verify
-from src.generation.verify import (
+from eval.experiments import verify
+from eval.experiments.verify import (
     CALIBRATION_PASS_MARK,
     CHECK_SCHEMA,
     CHECK_SYSTEM_PROMPT,

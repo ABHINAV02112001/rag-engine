@@ -60,24 +60,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eval.judge import (
-    JudgeCache,
-    JudgeError,
-    JudgeUsage,
-    RevisedJudge,
-    build_faithfulness_prompt_f2,
-    build_prompt_v2,
-    cache_key,
-    cache_key_v2,
-    estimate_cost,
-    estimate_tokens,
-    faithfulness_cache_key,
-    faithfulness_cache_key_f2,
-    make_openai_invoke,
-)
-from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, paired_bootstrap, percentile
-from src.generation.llm import MAX_ANSWER_TOKENS
-from src.generation.verify import (
+from eval.experiments.verify import (
     CALIBRATION_PASS_MARK,
     CALIBRATION_SIZE,
     CHECK_EFFORT,
@@ -99,6 +82,23 @@ from src.generation.verify import (
     stop_rule_1,
     stop_rule_2,
 )
+from eval.judge import (
+    JudgeCache,
+    JudgeError,
+    JudgeUsage,
+    RevisedJudge,
+    build_faithfulness_prompt_f2,
+    build_prompt_v2,
+    cache_key,
+    cache_key_v2,
+    estimate_cost,
+    estimate_tokens,
+    faithfulness_cache_key,
+    faithfulness_cache_key_f2,
+    make_openai_invoke,
+)
+from eval.metrics import BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED, paired_bootstrap, percentile
+from src.generation.llm import MAX_ANSWER_TOKENS
 
 EVAL_DIR = Path(__file__).parent
 RESULTS_DIR = EVAL_DIR / "results"  # ignored by git
@@ -2025,13 +2025,13 @@ def row12_free_checks(
 
     Counts and ratios only: no question text is kept or printed.
     """
+    from eval.experiments.route import COMPLEX, SIMPLE, matched_rules
     from eval.metrics import (
         ROW12_CEILING_MIN,
         recall_at_k,
         row12_ceiling,
         row12_ceiling_stops,
     )
-    from src.agent.route import COMPLEX, SIMPLE, matched_rules
 
     router: dict[str, Any] = {
         "all": {COMPLEX: 0, SIMPLE: 0},

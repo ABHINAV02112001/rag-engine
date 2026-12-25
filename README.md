@@ -478,10 +478,10 @@ src/common/    settings, shared types, database helper, tracing helper
 src/ingestion/ the readers for each file type (formats.py), cleaning and the scanned-PDF check
                (parsers.py), the hidden-text scan (scan.py, pdf_text.py), chunking, embedding,
                the parse and embedding caches (cache.py), and the ingest command (ingest.py)
-src/retrieval/ vector search (and the hybrid search and reranker that were dropped)
+src/retrieval/ vector search
 src/generation/ prompts, LLM wrapper, answers with citations, the output cleaning (sanitize.py),
                the naive pipeline
-src/agent/     the pipeline as a graph (graph.py) and the question router
+src/agent/     the pipeline as a graph (graph.py)
 src/ask.py     ask one question:  uv run python -m src.ask --workspace eval-golden "..."
 src/api/       the web app's API: uploads and their jobs (jobs.py), sessions, limits, spending caps
                and the clean-up (sessions.py), questions, delete and serving the page (app.py)
@@ -490,8 +490,9 @@ web/           the page, in React and TypeScript, built into files the API serve
 docs/          the picture at the top of this file
 migrations/    the database tables (Alembic), one numbered file per change
 eval/          question sets, metrics, judge, answer cache, the run command, ablation.md,
-               bakeoff.py (the parser comparison), bakeoff_parsers.py (the two parsers only that
-               comparison uses), parent_child.py (the row 4 pilot)
+               bakeoff.py (the parser comparison)
+eval/experiments/  what was measured and not kept: hybrid search, the reranker, the router, the
+               answer verifier, parent/child chunks and two PDF parsers; src/ never imports it
 tests/         the test suite
 docker-compose.yml   Postgres with pgvector
 ```
@@ -562,8 +563,8 @@ What was tried, what was measured, and what was dropped. The numbers are in
   90 times slower and needed about 2.5 GB of memory. PyMuPDF4LLM did not match the right page
   for 7 of 90 evidence items and is AGPL-licensed. So pypdf stays. Docling and PyMuPDF4LLM are
   kept in an optional `bakeoff` dependency group, with their two parser classes in
-  `eval/bakeoff_parsers.py`, so the comparison can be reproduced. Nothing under `src/` imports
-  them, and a test checks that.
+  `eval/experiments/bakeoff_parsers.py`, so the comparison can be reproduced. Nothing under `src/`
+  imports them, and a test checks that.
 - **Word files: python-docx, not Docling.** Docling's Word support is built on python-docx. On
   a small test file, Docling needed about 9 times the download (39.8 MB against 4.35 MB), about
   9 times the memory (324 MB against 36 MB) and about 40 times the start-up time (5.5 to 7.9 s

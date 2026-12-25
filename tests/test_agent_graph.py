@@ -10,6 +10,7 @@ from src.agent.graph import (
     BASELINE_LABEL,
     BUILT_STEPS,
     NEW_STEPS,
+    TOP_K,
     GraphPipeline,
     GraphSettings,
     cache_label,
@@ -23,7 +24,7 @@ from src.generation.answer import (
     build_prompt_v2,
 )
 from src.generation.llm import LLMResult
-from src.generation.naive import TOP_K, NaivePipeline
+from src.generation.naive import NaivePipeline
 from src.ingestion.chunking import EMBEDDING_MODEL
 from tests.test_generation_naive import FakeEmbedder, FakeLLM, fill, hybrid_corpus, store
 from tests.test_retrieval_vector import blend, unit

@@ -20,6 +20,7 @@ from eval.answer_cache import (
     corpus_fingerprint,
 )
 from eval.datasets import EvalQuestion, load_datasets
+from eval.experiments.rerank import RerankerUnavailable
 from eval.judge import (
     JudgeError,
     JudgeUsage,
@@ -41,7 +42,6 @@ from src.generation.llm import LLMError, LLMResult
 from src.ingestion.cache import text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, META_EMBEDDING_MODEL, EmbeddingResult
-from src.retrieval.rerank import RerankerUnavailable
 from tests.test_eval_judge import FakeInvoke
 from tests.test_ingestion_chunking import WordEncoder
 from tests.test_retrieval_vector import blend, unit

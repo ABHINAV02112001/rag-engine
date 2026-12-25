@@ -34,6 +34,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from eval.answer_cache import AnswerCache, BudgetExceeded, CachedPipeline, corpus_fingerprint
 from eval.datasets import DATASET_FILES, EvalQuestion, load_datasets
+from eval.experiments import rerank as reranking
+from eval.experiments.hybrid import (
+    KEYWORD_LIST_SIZE,
+    RRF_CONSTANT,
+    VECTOR_LIST_SIZE,
+    hybrid_search,
+    keyword_search,
+)
 from eval.judge import (
     PROMPT_VERSION,
     CachedJudge,
@@ -108,14 +116,6 @@ from src.ingestion.chunking import EMBEDDING_MODEL, Encoder, TiktokenEncoder
 from src.ingestion.embedder import EMBEDDING_MODELS, EmbeddingResult, OpenAIEmbedder
 from src.ingestion.embedder import cost_usd as embedding_cost_usd
 from src.ingestion.embedder import embedding_model as embedding_spec
-from src.retrieval import rerank as reranking
-from src.retrieval.hybrid import (
-    KEYWORD_LIST_SIZE,
-    RRF_CONSTANT,
-    VECTOR_LIST_SIZE,
-    hybrid_search,
-    keyword_search,
-)
 from src.retrieval.vector import SearchHit, as_retrieved, search
 
 RESULTS_DIR = Path(__file__).parent / "results"
@@ -347,13 +347,15 @@ def build_naive_pipeline(
     retrieval: str = "vector",
 ) -> CachedPipeline:
     """The naive pipeline for one workspace, wrapped in the answer cache."""
+    if retrieval not in ("vector", "hybrid"):
+        raise ValueError("the naive pipeline answers from vector or hybrid search only")
     inner = NaivePipeline(
         session_factory=sessions,
         workspace_id=workspace,
         embedder=OpenAIEmbedder(settings.openai_api_key),  # type: ignore[arg-type]  # checked by caller
         llm=llm,
         k=k,
-        retrieval=retrieval,
+        retriever=hybrid_search if retrieval == "hybrid" else None,
     )
     return CachedPipeline(
         inner,

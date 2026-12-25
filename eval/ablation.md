@@ -246,7 +246,7 @@ the bake-off), so the comparison is paired.
    results. Passing only allows the full run, which needs its own approval.
 
 **Cost.** The pilot embeds about 706,000 tokens of children and 2,000 of questions: about
-$0.014, against a cap of $0.15, after a free dry run (`uv run python -m eval.parent_child`). If
+$0.014, against a cap of $0.15, after a free dry run (`uv run python -m eval.experiments.parent_child`). If
 it passes, the full run needs a schema change (a `parents` table and `chunks.parent_id`, as a
 reversible migration), embedding the children of all 87 documents (about 10 million tokens, about
 $0.20), and the 197-question answer and judge run (about $0.9 to $1.0): roughly $1.2 in total.
@@ -558,7 +558,7 @@ test another keyword query (for example fewer words, or AND), another ranking, o
 another constant, and none of those was tried after seeing the result. Why the keyword list is weak
 on FinanceBench is not established. Two likely causes are untested: `ts_rank_cd` gives a rare word
 no more weight than a common one, and the 84 filings share most of their vocabulary. The code
-(`src/retrieval/hybrid.py`, migration 0005 and `--retrieval hybrid`) stays in the repository and
+(`eval/experiments/hybrid.py`, migration 0005 and `--retrieval hybrid`) stays in the repository and
 is off by default.
 
 ### Row 6: reranker (fixed settings)
@@ -647,7 +647,7 @@ What happened, and what this does not show:
   model, a graphics card, or a hosted reranking service. Nothing in this row says whether the
   reranker would improve recall, or that it could not meet the limits in another form. The row
   covers the one design fixed above, run on this laptop's CPU.
-- The code (`src/retrieval/rerank.py` and `--retrieval rerank`) stays in the repository and is off
+- The code (`eval/experiments/rerank.py` and `--retrieval rerank`) stays in the repository and is off
   by default. A check on three made-up sentences showed that it scores a relevant sentence above
   unrelated ones; that is a test that the code works, not a measure of retrieval quality.
 

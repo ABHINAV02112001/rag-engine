@@ -1,46 +1,26 @@
-"""The naive Phase 1 pipeline: embed the question, fetch the top 5 chunks, ask the model once.
+"""The naive baseline: embed the question, fetch the top 5 chunks, ask the model once.
 
-Chunks come from vector search, as in row 1. ``retrieval="hybrid"`` swaps in hybrid search
-(vector plus keyword, merged by reciprocal rank fusion) for the experiments of Phase 3; nothing
-else changes. It satisfies the ``Pipeline`` interface, so the evaluation harness can score it.
+Chunks come from vector search, as in row 1. The evaluation may hand in another search
+(``retriever``) to measure it in the same pipeline; nothing else changes. It satisfies the
+``Pipeline`` interface, so the evaluation harness can score it. The app does not use this module:
+it runs ``src/agent/graph.py``, whose shared types this one borrows.
 Nothing here prints or logs the question, the retrieved text or the answer.
 """
 
-from dataclasses import dataclass
+from collections.abc import Callable
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.agent.graph import TOP_K, Reply, Usage
 from src.common.types import Answer
 from src.generation.answer import ABSTAIN_REPLY, build_prompt, is_abstention
-from src.generation.llm import LLM, llm_cost_usd
+from src.generation.llm import LLM
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import Embedder, cost_usd
-from src.retrieval.hybrid import hybrid_search
+from src.ingestion.embedder import Embedder
 from src.retrieval.vector import SearchHit, as_retrieved, search
 
-TOP_K = 5
-RETRIEVALS = ("vector", "hybrid")
-
-
-@dataclass
-class Usage:
-    """Tokens used so far, so any run can report what it cost."""
-
-    questions: int = 0
-    embedding_tokens: int = 0
-    llm_input_tokens: int = 0
-    llm_output_tokens: int = 0
-
-    def cost_usd(self, llm_model: str) -> float | None:
-        """Estimated dollars so far, or None if the answer model's price is not known."""
-        answering = llm_cost_usd(llm_model, self.llm_input_tokens, self.llm_output_tokens)
-        return None if answering is None else answering + cost_usd(self.embedding_tokens)
-
-
-@dataclass(frozen=True)
-class Reply:
-    answer: Answer
-    hits: list[SearchHit]  # the retrieved chunks, with their text and distances
+# A search that also reads the question's words: called as ``vector.search`` is, plus ``question``.
+Retriever = Callable[..., list[SearchHit]]
 
 
 class NaivePipeline:
@@ -57,19 +37,17 @@ class NaivePipeline:
         llm: LLM,
         k: int = TOP_K,
         embedding_model: str = EMBEDDING_MODEL,
-        retrieval: str = "vector",
+        retriever: Retriever | None = None,  # None: vector search, as in row 1
     ) -> None:
         if not workspace_id:
             raise ValueError("workspace_id is required")
-        if retrieval not in RETRIEVALS:
-            raise ValueError(f"retrieval must be one of {RETRIEVALS}")
         self._session_factory = session_factory
         self._workspace_id = workspace_id
         self._embedder = embedder
         self._llm = llm
         self._k = k
         self._embedding_model = embedding_model
-        self._retrieval = retrieval
+        self._retriever = retriever
         self.usage = Usage()
 
     def respond(self, question: str) -> Reply:
@@ -81,8 +59,8 @@ class NaivePipeline:
         embedded = self._embedder.embed_batch([question])
         self.usage.embedding_tokens += embedded.billed_tokens  # counted as soon as it is paid for
         with self._session_factory() as session:
-            if self._retrieval == "hybrid":
-                hits = hybrid_search(
+            if self._retriever is not None:
+                hits = self._retriever(
                     session,
                     workspace_id=self._workspace_id,
                     question=question,

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.orm import Session
 
-from src.retrieval import rerank
-from src.retrieval.rerank import (
+from eval.experiments import rerank
+from eval.experiments.rerank import (
     CANDIDATES,
     MAX_LENGTH,
     MODEL_NAME,

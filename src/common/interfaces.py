@@ -37,7 +37,7 @@ class Reranker(Protocol):
 
     One score per passage, in the order given. A higher score is a better match. The scores of
     different questions are not comparable with each other. The BGE cross-encoder
-    (src/retrieval/rerank.py) follows this, and so do the fakes the tests use.
+    (eval/experiments/rerank.py) follows this, and so do the fakes the tests use.
     """
 
     def score(self, question: str, passages: Sequence[str]) -> list[float]: ...

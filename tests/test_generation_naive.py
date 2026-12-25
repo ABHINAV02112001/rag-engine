@@ -2,13 +2,15 @@ import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
 from eval.datasets import EvalQuestion
+from eval.experiments.hybrid import hybrid_search
 from eval.metrics import summarize
-from eval.run import evaluate
+from eval.run import build_naive_pipeline, evaluate
+from src.agent.graph import TOP_K
 from src.common.models import EMBEDDING_DIMENSIONS
 from src.common.types import Answer
 from src.generation.answer import ABSTAIN_REPLY, SYSTEM_PROMPT
 from src.generation.llm import LLMError, LLMResult
-from src.generation.naive import TOP_K, NaivePipeline
+from src.generation.naive import NaivePipeline
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult
 from tests.test_retrieval_vector import blend, unit
@@ -141,21 +143,25 @@ def test_hybrid_retrieval_also_uses_the_question_words(factory, session) -> None
         workspace_id="w1",
         embedder=FakeEmbedder(),
         llm=llm,
-        retrieval="hybrid",
+        retriever=hybrid_search,
     ).answer("What about the zxqvword?")
     assert answer.chunks[0].pages == [20]  # found by both lists: first in keyword, 7th in vector
     assert [c.rank for c in answer.chunks] == [1, 2, 3, 4, 5]
     assert "the zxqvword passage" in llm.prompts[0][1]
 
 
-def test_an_unknown_retrieval_is_refused(factory) -> None:
-    with pytest.raises(ValueError):
-        NaivePipeline(
-            session_factory=factory,
-            workspace_id="w1",
-            embedder=FakeEmbedder(),
+def test_the_evaluation_refuses_a_search_the_baseline_cannot_answer_from() -> None:
+    with pytest.raises(ValueError, match="vector or hybrid"):
+        build_naive_pipeline(
+            workspace="w1",
+            settings=None,
+            sessions=None,
+            cache=None,
+            k=5,
             llm=FakeLLM(),
-            retrieval="semantic",
+            remaining_usd=1.0,
+            read_only=True,
+            retrieval="rerank",
         )
 
 

@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from src.agent import route as router
-from src.agent.route import COMPLEX, ROUTER_WORDS, SIMPLE, matched_rules, route
+from eval.experiments import route as router
+from eval.experiments.route import COMPLEX, ROUTER_WORDS, SIMPLE, matched_rules, route
 
 NOTES = Path(__file__).resolve().parents[1] / "eval" / "ablation.md"
 

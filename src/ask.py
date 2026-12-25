@@ -19,14 +19,13 @@ import sys
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
-from src.agent.graph import GraphPipeline, GraphSettings
+from src.agent.graph import GraphPipeline, GraphSettings, Reply
 from src.common.config import MissingSettingError, get_settings
 from src.common.db import make_engine, make_session_factory, scope_to_workspace
 from src.common.models import Chunk
 from src.common.types import Answer
 from src.generation.answer import format_source
 from src.generation.llm import LLMError, OpenAILLM
-from src.generation.naive import Reply
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingError, OpenAIEmbedder
 

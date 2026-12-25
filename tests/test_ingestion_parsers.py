@@ -188,15 +188,13 @@ def test_the_same_short_text_from_a_paged_parser_is_still_called_scanned() -> No
 # --- the runtime package does not use the bake-off libraries --------------------------------------
 #
 # PyMuPDF4LLM is AGPL-3.0 and Docling is heavy (it pulls in torch). Both are used only by the
-# parser bake-off, in eval/bakeoff_parsers.py. Nothing under src/ may import them, not even lazily
-# inside a function, and importing the runtime must not load them.
+# parser bake-off, in eval/experiments/bakeoff_parsers.py. Nothing under src/ may import them, not
+# even lazily inside a function, and importing the runtime must not load them.
 #
-# One exception, for torch only: the optional reranker (src/retrieval/rerank.py) runs the BGE model
-# with it. It imports torch inside functions, so the runtime still does not load it, which the
-# test below checks. torch has its own optional dependency group (reranker) for this.
+# The same goes for the ideas that were measured and dropped (eval/experiments/), and for the
+# evaluation as a whole: the app must not depend on code that is not part of it.
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ALLOWED_IMPORTS = {"src/retrieval/rerank.py": {"torch"}}
 BAKEOFF_LIBRARIES = {
     "pymupdf",
     "fitz",
@@ -227,14 +225,32 @@ def test_no_file_under_src_imports_a_bake_off_library() -> None:
         for path in sorted((REPO_ROOT / "src").rglob("*.py"))
         for line, name in imported_top_level_names(path)
         if name in BAKEOFF_LIBRARIES
-        and name not in ALLOWED_IMPORTS.get(path.relative_to(REPO_ROOT).as_posix(), set())
     ]
     assert offenders == []
 
 
-def test_the_torch_exception_is_only_for_the_reranker_and_only_for_torch() -> None:
-    assert ALLOWED_IMPORTS == {"src/retrieval/rerank.py": {"torch"}}
-    assert (REPO_ROOT / "src/retrieval/rerank.py").exists()
+def test_nothing_under_src_imports_the_dropped_experiments_or_the_evaluation() -> None:
+    dropped = {path.stem for path in (REPO_ROOT / "eval" / "experiments").glob("*.py")}
+    assert {"hybrid", "rerank", "verify", "route", "parent_child", "bakeoff_parsers"} <= dropped
+    offenders = []
+    for path in sorted((REPO_ROOT / "src").rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        where = path.relative_to(REPO_ROOT)
+        offenders += [
+            f"{where}:{line} imports {name}"
+            for line, name in imported_top_level_names(path)
+            if name == "eval"
+        ]
+        # An import by name (importlib.import_module) would not be seen above.
+        offenders += [f"{where} names eval.experiments"] * ("eval.experiments" in source)
+    assert offenders == []
+    # And in fact: starting the app loads no module of the evaluation.
+    loaded = "print([m for m in sys.modules if m.split('.')[0] == 'eval'])"
+    code = f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); import src.api.app; {loaded}"
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, cwd=REPO_ROOT
+    )
+    assert done.stdout.strip() == "[]", done.stderr[-500:]
 
 
 def test_no_source_file_under_src_names_the_agpl_library() -> None:
@@ -277,12 +293,12 @@ def test_importing_every_module_of_the_runtime_loads_no_bake_off_library() -> No
 
 def test_importing_the_bake_off_code_itself_does_not_load_them_either() -> None:
     # The libraries are imported only when a bake-off parser actually runs.
-    assert loaded_after("import eval.bakeoff, eval.bakeoff_parsers") == set()
+    assert loaded_after("import eval.bakeoff, eval.experiments.bakeoff_parsers") == set()
 
 
 def test_the_evaluation_command_loads_no_heavy_library_until_a_rerank_run_asks_for_it() -> None:
     # CI has no torch: importing eval.run (which knows about the reranker) must not need it.
-    assert loaded_after("import eval.run, src.retrieval.rerank") == set()
+    assert loaded_after("import eval.run, eval.experiments.rerank") == set()
 
 
 def test_the_isolation_check_does_notice_a_bake_off_library_when_one_is_loaded() -> None:

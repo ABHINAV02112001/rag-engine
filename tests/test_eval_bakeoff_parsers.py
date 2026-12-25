@@ -1,4 +1,5 @@
-"""Tests for the two parsers that exist only for the parser bake-off (eval/bakeoff_parsers.py).
+"""Tests for the two parsers that exist only for the parser bake-off (in
+eval/experiments/bakeoff_parsers.py).
 
 They need the "bakeoff" dependency group, and Docling's tests also its downloaded models; the
 tests that cannot run without them skip with a clear reason.
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from eval.bakeoff_parsers import DOCLING_MODELS_DIR, DoclingParser, PyMuPDF4LLMParser
+from eval.experiments.bakeoff_parsers import DOCLING_MODELS_DIR, DoclingParser, PyMuPDF4LLMParser
 from src.ingestion.parsers import ScannedPdfError, has_no_text, read_document
 from src.ingestion.pdf_text import ExtractionError
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf

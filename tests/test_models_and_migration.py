@@ -11,6 +11,7 @@ from sqlalchemy.exc import DataError, IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
 import src.common.db as db_module
+from eval.experiments.hybrid import keyword_search
 from src.common.config import MissingSettingError, Settings
 from src.common.db import (
     SCOPED_ROLE,
@@ -30,7 +31,6 @@ from src.common.models import (
     Document,
     EmbeddingCacheEntry,
 )
-from src.retrieval.hybrid import keyword_search
 from tests.conftest import REPO_ROOT, alembic_config, temporary_database
 from tests.test_retrieval_vector import MODEL, unit
 from tests.test_retrieval_vector import store as store_chunks

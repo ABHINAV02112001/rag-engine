@@ -1,6 +1,6 @@
 """Row 1's pipeline as a LangGraph graph of steps: embed, retrieve, then generate or abstain.
 
-This is Phase 4 step 2, "the baseline as a graph": the same pipeline as
+It began as "the baseline as a graph": the same pipeline as
 ``src/generation/naive.py`` (vector search, top 5, one call to the answer model), split into named
 steps so that later rows can add theirs (route, rewrite, citation, verify, retry). Every new step
 is off and none is built yet. Each step calls the same functions the naive pipeline calls
@@ -28,12 +28,13 @@ from src.generation.answer import (
     is_abstention,
     parse_cited_reply,
 )
-from src.generation.llm import LLM, LLMResult
-from src.generation.naive import TOP_K, Reply, Usage
+from src.generation.llm import LLM, LLMResult, llm_cost_usd
 from src.generation.sanitize import clean_answer
 from src.ingestion.chunking import EMBEDDING_MODEL
-from src.ingestion.embedder import Embedder
+from src.ingestion.embedder import Embedder, cost_usd
 from src.retrieval.vector import SearchHit, as_retrieved, search
+
+TOP_K = 5  # row 1's number of passages, the default; the shipped settings ask for 10
 
 # The steps later rows may add. Only "citation" (row 10) is built; the others cannot be switched on.
 NEW_STEPS = ("route", "rewrite", "citation", "verify", "retry")
@@ -43,6 +44,27 @@ BUILT_STEPS = frozenset({"citation"})
 # purpose: the claim under test is that this graph IS row 1's pipeline, so it must find row 1's
 # saved answers. A graph with any step on gets another label (see ``cache_label``).
 BASELINE_LABEL = "naive"
+
+
+@dataclass
+class Usage:
+    """Tokens used so far, so any run can report what it cost."""
+
+    questions: int = 0
+    embedding_tokens: int = 0
+    llm_input_tokens: int = 0
+    llm_output_tokens: int = 0
+
+    def cost_usd(self, llm_model: str) -> float | None:
+        """Estimated dollars so far, or None if the answer model's price is not known."""
+        answering = llm_cost_usd(llm_model, self.llm_input_tokens, self.llm_output_tokens)
+        return None if answering is None else answering + cost_usd(self.embedding_tokens)
+
+
+@dataclass(frozen=True)
+class Reply:
+    answer: Answer
+    hits: list[SearchHit]  # the retrieved chunks, with their text and distances
 
 
 @dataclass(frozen=True)

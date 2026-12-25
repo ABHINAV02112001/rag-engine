@@ -3,7 +3,7 @@
 One index is created and nothing else changes: no column is added and no row is rewritten or
 touched. It is an index on the expression to_tsvector('english', text), so the search vectors are
 kept inside the index and not in a new column. Keyword queries must use exactly that expression
-(src/retrieval/hybrid.py does), or Postgres cannot use the index.
+(eval/experiments/hybrid.py does), or Postgres cannot use the index.
 
 Building it reads every chunk once and blocks writes to chunks for the few seconds that takes
 (reads and searches keep working). Downgrade drops exactly this index; no data is lost, and

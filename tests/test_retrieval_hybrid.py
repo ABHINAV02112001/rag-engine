@@ -9,9 +9,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
-from src.common.models import Chunk
-from src.retrieval import hybrid
-from src.retrieval.hybrid import (
+from eval.experiments import hybrid
+from eval.experiments.hybrid import (
     KEYWORD_LIST_SIZE,
     RRF_CONSTANT,
     TOP_K,
@@ -21,6 +20,7 @@ from src.retrieval.hybrid import (
     keyword_statement,
     reciprocal_rank_fusion,
 )
+from src.common.models import Chunk
 from src.retrieval.vector import search
 from tests.test_retrieval_vector import MODEL, blend, unit
 from tests.test_retrieval_vector import store as store_chunks

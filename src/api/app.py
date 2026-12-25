@@ -54,7 +54,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.agent.graph import GraphPipeline
+from src.agent.graph import GraphPipeline, Reply
 from src.api import sessions
 from src.api.jobs import MAX_UPLOAD_BYTES, UploadRefused, run_job, save_upload
 from src.api.sessions import LimitReached, SessionInvalid
@@ -65,7 +65,6 @@ from src.common.models import Chunk, IngestJob, WebSession
 from src.common.types import Answer
 from src.generation.answer import format_pages
 from src.generation.llm import LLMError, OpenAILLM, StructuredLLM
-from src.generation.naive import Reply
 from src.ingestion.chunking import TiktokenEncoder
 from src.ingestion.embedder import Embedder, EmbeddingError, OpenAIEmbedder
 

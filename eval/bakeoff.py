@@ -50,8 +50,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from eval.bakeoff_parsers import DOCLING_BATCH_PAGES, DoclingParser, PyMuPDF4LLMParser
 from eval.datasets import EvalQuestion, load_datasets
+from eval.experiments.bakeoff_parsers import DOCLING_BATCH_PAGES, DoclingParser, PyMuPDF4LLMParser
 from eval.metrics import recall_at_k, reciprocal_rank
 from src.common.config import get_settings
 from src.common.db import make_engine, make_session_factory

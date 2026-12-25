@@ -1,9 +1,9 @@
 import pytest
 
-from eval import parent_child
 from eval.bakeoff import summarize_rows
 from eval.datasets import EvalQuestion
-from eval.parent_child import (
+from eval.experiments import parent_child
+from eval.experiments.parent_child import (
     CHILDREN_SEARCHED,
     PARENT_CAP_TOKENS,
     PARENTS_USED,
@@ -251,7 +251,7 @@ def test_the_default_cost_cap_is_fifteen_cents() -> None:
 
 
 def test_the_95th_percentile_uses_the_nearest_rank() -> None:
-    from eval.parent_child import percentile
+    from eval.experiments.parent_child import percentile
 
     values = list(range(1, 101))  # 1 to 100
     assert percentile(values, 0.95) == 95
@@ -260,7 +260,7 @@ def test_the_95th_percentile_uses_the_nearest_rank() -> None:
 
 
 def test_context_stats_give_mean_95th_percentile_and_largest() -> None:
-    from eval.parent_child import context_stats
+    from eval.experiments.parent_child import context_stats
 
     stats = context_stats([1000] * 19 + [3000])
     assert stats == {"questions": 20, "mean": 1100.0, "p95": 1000, "largest": 3000}
@@ -268,7 +268,7 @@ def test_context_stats_give_mean_95th_percentile_and_largest() -> None:
 
 
 def test_differences_list_only_questions_where_the_arms_disagree_and_who_won() -> None:
-    from eval.parent_child import differences
+    from eval.experiments.parent_child import differences
 
     def row(id, recall):
         return {"id": id, "document": "D", "dataset": "golden", "table": False, "recall": recall}
