@@ -138,7 +138,8 @@ def summarize_by(
 
 # --- comparing two arms: the paired bootstrap and the keep rule ------------------------------
 #
-# Written to match eval/ablation.md, "The keep rule", committed before any run of rows 5 onward.
+# Written to match eval/notes/retrieval.md, "The keep rule", committed before any run of rows 5
+# onward.
 
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 20261201
@@ -224,7 +225,7 @@ def keep_rule(
     reranker_median_added_seconds: float | None = None,
     reranker_peak_memory_gb: float | None = None,
 ) -> KeepDecision:
-    """Apply the keep rule of eval/ablation.md to two arms scored on the same questions.
+    """Apply the keep rule of eval/notes/retrieval.md to two arms scored on the same questions.
 
     1. recall@k rises by at least 0.030 over the answerable questions;
     2. the paired bootstrap's 95% interval for that gain lies entirely above 0;
@@ -261,7 +262,7 @@ def keep_rule(
 
 
 # --- row 10: answers with citations --------------------------------------------------------
-# Written to match eval/ablation.md, "Row 10: settings fixed before any call", committed before
+# Written to match eval/notes/answers.md, "Row 10: settings fixed before any call", committed before
 # any paid call of row 10. The number check is reported and is deliberately not a rule.
 
 ROW10_MIN_CS = 78  # of 189: a fall of at most 0.020 from row 1's 81 (77 would be 0.021)
@@ -382,9 +383,9 @@ def row12_ceiling_stops(ceiling: float) -> bool:
 
 # --- row 12 control: ten passages ----------------------------------------------------------------
 #
-# The rule is in eval/ablation.md, "Row 12 control: ten passages, settings fixed before any call".
-# It is paired with row 10 (``baseline``: question id -> (correct and supported, correct), for
-# the 189 answerable questions).
+# The rule is in eval/notes/answers.md, "Row 12 control: ten passages, settings fixed before any
+# call". It is paired with row 10 (``baseline``: question id -> (correct and supported, correct),
+# for the 189 answerable questions).
 
 ROW12C_MIN_CS = 85  # of 189: row 10's 79 plus 6 (0.030 x 189 = 5.67)
 ROW12C_MIN_CS_INTERVAL_LOW = 0.0  # the interval's lower end must be above this

@@ -1,6 +1,6 @@
 """Anonymous sessions, quotas, the global spend caps and the retention sweep of the web app.
 
-Fixed in eval/ablation.md ("The web app: decisions and fixed settings"):
+Fixed in eval/notes/web-app.md ("The web app: decisions and fixed settings"):
 
 - **Sessions.** The server makes a workspace id (``web-`` and a random 128-bit token) and hands
   the visitor a token signed with HMAC-SHA-256 under SESSION_SECRET, carried in a header. The

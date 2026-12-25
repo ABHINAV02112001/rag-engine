@@ -2,8 +2,8 @@
 
 The label is used only to make the vector: the text that is stored, shown to the answer model and
 cited is not changed. The rules and the label of every evaluation document are written out in
-eval/ablation.md (row 8) before any run, and tests/test_eval_labels.py checks that this code gives
-exactly those labels. A change to a rule or to a label is a new version, which is a new row.
+eval/notes/retrieval.md (row 8) before any run, and tests/test_eval_labels.py checks that this code
+gives exactly those labels. A change to a rule or to a label is a new version, which is a new row.
 
 A FinanceBench name looks like ``<COMPANY>_<YYYY>[Q<n>]_<TYPE>[_dated-<YYYY-MM-DD>]`` with TYPE one
 of 10K, 10Q, 8K and EARNINGS. A name that fits no rule, or a company that is not in the table, is

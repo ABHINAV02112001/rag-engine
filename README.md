@@ -245,7 +245,8 @@ What this shows: the right filing is in the top 5 for 132 of the 150 FinanceBenc
 but at least one right page is in the top 5 for only 61 of them, and questions that need
 several sections are mostly missed (15.8% correct).
 These are the first judge's scores; the table above compares both pipelines with the revised
-judge. The setup, costs and caveats are in `eval/ablation.md`.
+judge. The setup, costs and caveats are in
+[`eval/notes/baseline-and-parsing.md`](eval/notes/baseline-and-parsing.md).
 
 ### Parsers and chunking: three parsers, structure-aware chunks, parent/child chunks (15 documents, 81 questions)
 
@@ -261,9 +262,9 @@ searches 12 filings, not 84. With 81 questions, gaps under about 5 points are wi
 | pypdf, parent/child (search 250-token pieces, read the page) | 0.728 | 0.987 | 0.488 | 0.05 | no gain, dropped |
 
 PyMuPDF4LLM scored 0.778 and did not match the right page for 7 of 90 evidence items. The
-parent/child test ran once under a rule written and committed before it (`eval/ablation.md`,
-row 4): fixed chunks found more of the right pages on 9 questions, parent/child on 1. The
-parsers, the page-number checks, the timings (all taken while other programs used some of the
+parent/child test ran once under a rule written and committed before it
+([row 4](eval/notes/baseline-and-parsing.md)): fixed chunks found more of the right pages on 9
+questions, parent/child on 1. The parsers, the page-number checks, the timings (all taken while other programs used some of the
 CPU, so they are upper bounds) and the decision rule that was written before the
 structure-aware test are in [`eval/bakeoff.md`](eval/bakeoff.md).
 
@@ -281,7 +282,7 @@ Counted for every document with the parser that is kept (pypdf), and stored with
 
 None of the 189 answerable questions has an expected page among the 82 pages with no text. The
 full table and the one large case (`WALMART_2019_10K`) are at the end of
-[`eval/ablation.md`](eval/ablation.md).
+[`eval/notes/baseline-and-parsing.md`](eval/notes/baseline-and-parsing.md).
 
 ## Security
 
@@ -506,8 +507,9 @@ web/           the page, in React and TypeScript, built into files the API serve
                in web/src/test/
 docs/          the picture at the top of this file
 migrations/    the database tables (Alembic), one numbered file per change
-eval/          question sets, metrics, judge, answer cache, the run command, ablation.md,
-               bakeoff.py (the parser comparison)
+eval/          question sets, metrics, judge, answer cache, the run command, bakeoff.py (the parser
+               comparison), ablation.md (the summary of every change)
+eval/notes/    the rules, results and decisions behind that summary, one file per subject
 eval/experiments/  what was measured and not kept: hybrid search, the reranker, the router, the
                answer verifier, parent/child chunks and two PDF parsers; src/ never imports it
 tests/         the test suite
@@ -572,7 +574,8 @@ The pipeline and its measurements:
 ## Decisions and changes of direction
 
 What was tried, what was measured, and what was dropped. The numbers are in
-[`eval/ablation.md`](eval/ablation.md) and [`eval/bakeoff.md`](eval/bakeoff.md).
+[`eval/ablation.md`](eval/ablation.md), which links to the notes on each change, and in
+[`eval/bakeoff.md`](eval/bakeoff.md).
 
 - **PDF parser: pypdf kept.** Three parsers were compared on 15 documents: pypdf, PyMuPDF4LLM
   and Docling. Neither of the other two found the right pages more often than pypdf (recall@5
@@ -601,8 +604,8 @@ What was tried, what was measured, and what was dropped. The numbers are in
   a document's sections, which needed Docling's structure. Without Docling the parent is the PDF
   page and the children are small pieces of it: the search runs over the pieces and the model
   reads the whole page. It was tried on the 15 documents, with the decision rule written down
-  and committed before the test (`eval/ablation.md`, row 4), and dropped: recall@5 0.728
-  against 0.815 for fixed chunks, with fixed chunks finding more of the right pages on 9
+  and committed before the test ([row 4](eval/notes/baseline-and-parsing.md)), and dropped:
+  recall@5 0.728 against 0.815 for fixed chunks, with fixed chunks finding more of the right pages on 9
   questions and parent/child on 1. Only one design was tried (250-token pieces, the page as the
   parent), so other piece sizes and bigger parents remain untested.
 - **Embeddings are cached.** Each vector is saved right after the request that paid for it,

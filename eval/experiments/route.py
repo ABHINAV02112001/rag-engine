@@ -1,6 +1,6 @@
 """Row 12, part one: the router. Rules only, no model.
 
-The rules are written in eval/ablation.md, "Row 12: settings fixed before any call, part one",
+The rules are written in eval/notes/answers.md, "Row 12: settings fixed before any call, part one",
 and were committed before any check. A question is "complex" if any rule matches, else "simple".
 The router reads the question text only, never a reference answer or a retrieval result.
 

@@ -1,7 +1,8 @@
-"""The plain Phase 1 prompt: answer from the retrieved passages, or say you don't know.
+"""The plain baseline prompt: answer from the retrieved passages, or say you don't know.
 
 Deliberately naive. Retrieved text goes into the prompt as it is, with no untrusted-data wrapping
-(that defence is Phase 5, and adding it now would hide what it adds). The model gets no tools.
+(that defence was measured later, as its own row, so that what it adds can be seen). The model
+gets no tools.
 """
 
 import json
@@ -74,7 +75,7 @@ def is_abstention(text: str) -> bool:
 #
 # The user message is v1's, byte for byte. The system prompt is v1's unchanged, then a blank line
 # and one paragraph asking for structured output with a source number for every claim. The exact
-# texts are recorded in eval/ablation.md ("Row 10: settings fixed before any call").
+# texts are recorded in eval/notes/answers.md ("Row 10: settings fixed before any call").
 
 ANSWER_PROMPT_VERSION_V2 = "v2"
 

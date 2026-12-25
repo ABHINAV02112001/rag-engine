@@ -1,6 +1,6 @@
 """The web app's upload job: check a file, read it, embed it page batch by page batch, store it.
 
-The order, fixed in eval/ablation.md ("The web app: decisions and fixed settings"):
+The order, fixed in eval/notes/web-app.md ("The web app: decisions and fixed settings"):
 
 1. **The upload is saved under a generated name** in a temporary folder, never under the name
    the visitor gave, and refused at once if it is empty, over the size limit, or of a type that

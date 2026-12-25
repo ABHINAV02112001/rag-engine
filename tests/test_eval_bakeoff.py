@@ -183,7 +183,7 @@ def test_every_bakeoff_document_is_in_the_corpus_and_has_questions() -> None:
     from src.ingestion.corpus import load_corpus
 
     assert len(BAKEOFF_DOCUMENTS) == len(set(BAKEOFF_DOCUMENTS))  # no document twice
-    assert 10 <= len(BAKEOFF_DOCUMENTS) <= 20  # the roadmap's range
+    assert 10 <= len(BAKEOFF_DOCUMENTS) <= 20  # the size set for the comparison
     assert set(BAKEOFF_DOCUMENTS) <= {d.document for d in load_corpus()}
     counts = question_counts(BAKEOFF_DOCUMENTS)
     assert all(answerable + unanswerable >= 1 for answerable, unanswerable in counts.values())

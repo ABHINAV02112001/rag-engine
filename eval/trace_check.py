@@ -74,7 +74,7 @@ def run_check(
         with trace_context(
             settings,
             tags=["tracing-check"],
-            metadata={"purpose": "phase 0 tracing check"},
+            metadata={"purpose": "tracing check"},
             client=client,
         ):
             correct = tracing_check()

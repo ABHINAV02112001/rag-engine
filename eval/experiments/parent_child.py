@@ -5,10 +5,10 @@ saved pypdf text of the 15 bake-off documents, cuts it into children, and prints
 context sizes and the expected cost. Nothing is embedded, stored or paid for. ``--yes`` runs the
 paid pilot, once: it embeds the children, scores the 81 questions, and applies the decision rule.
 
-The change under test is described, with its decision rule, in "Row 4" of eval/ablation.md. The
-design and the rule are fixed before any paid run. Search small pieces of each page (children)
-but give the model the whole page (the parent) of the best pieces. This module holds the exact
-definitions the pilot is judged by:
+The change under test is described, with its decision rule, in "Row 4" of
+eval/notes/baseline-and-parsing.md. The design and the rule are fixed before any paid run. Search
+small pieces of each page (children) but give the model the whole page (the parent) of the best
+pieces. This module holds the exact definitions the pilot is judged by:
 
   * ``select_parents``: how the best 5 distinct pages are chosen from the children found;
   * ``score_question``: how recall@5 and MRR are counted on pages;

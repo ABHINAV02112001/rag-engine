@@ -122,16 +122,17 @@ RESULTS_DIR = Path(__file__).parent / "results"
 PIPELINES = ["stub", "oracle", "wrong-numbers", "wrong-swap", "naive", "graph"]
 # How the naive pipeline finds its chunks. "vector" is row 1 and the default.
 RETRIEVALS = ["vector", "hybrid", "rerank"]
-# The settings of hybrid search, fixed in eval/ablation.md (row 5). They are written into every
-# hybrid score file and into the answer-cache key of a hybrid run, never into a vector run's.
+# The settings of hybrid search, fixed in eval/notes/retrieval.md (row 5). They are written into
+# every hybrid score file and into the answer-cache key of a hybrid run, never into a vector run's.
 HYBRID_SETTINGS = {
     "vector_list_size": VECTOR_LIST_SIZE,
     "keyword_list_size": KEYWORD_LIST_SIZE,
     "rrf_constant": RRF_CONSTANT,
     "text_search_config": TEXT_SEARCH_CONFIG,
 }
-# The settings of the reranker, fixed in eval/ablation.md (row 6). Written into every rerank score
-# file. A rerank run is retrieval only: a paid, reranked run exists only if the change is kept.
+# The settings of the reranker, fixed in eval/notes/retrieval.md (row 6). Written into every rerank
+# score file. A rerank run is retrieval only: a paid, reranked run exists only if the change is
+# kept.
 RERANK_SETTINGS = {
     "model": reranking.MODEL_NAME,
     "model_revision": reranking.MODEL_REVISION,
@@ -789,7 +790,7 @@ def rerank_diagnostic(added_latency: dict[str, float], load_seconds: float) -> d
     }
 
 
-# --- the baseline as a graph (Phase 4 step 2): a check, not a row ----------------------------
+# --- the baseline as a graph: a check, not a row ---------------------------------------------
 #
 # Row 1's pipeline runs as a graph (src/agent/graph.py) with every new step off, and is compared
 # with row 1 question by question. It never pays: the answer model is replaced by one that
@@ -800,7 +801,7 @@ def rerank_diagnostic(added_latency: dict[str, float], load_seconds: float) -> d
 #   (v1/f1 and v2/f2) equal row 1's, for all 197 questions.
 # Check B (the retrieve step run for real, from stored question vectors): the same top 5 in the
 #   same order, except for the three questions known to differ (stored vectors differ from row
-#   1's by rounding, as the retrieval-only reproduction of row 1 in eval/ablation.md
+#   1's by rounding, as the retrieval-only reproduction of row 1 in eval/notes/retrieval.md
 #   records).
 # Check C: the prompt the graph would send, built from the chunks its retrieve step returned,
 #   equals byte for byte the prompt the old pipeline builds from row 1's stored chunks, whenever
@@ -1131,7 +1132,8 @@ def run_graph_check(
     rejudged_file: Path,
     dry_run: bool,
 ) -> int:
-    """Phase 4 step 2. Returns 0 if every check passes (or the dry run finds nothing to pay)."""
+    """The baseline as a graph. Returns 0 if every check passes (or a dry run finds nothing to
+    pay)."""
     settings = get_settings()
     sessions = make_session_factory(make_engine())
     datasets = list(dict.fromkeys(q.dataset for q in questions))
@@ -1317,7 +1319,7 @@ def run_graph_check(
 # --- row 10: answers with citations ------------------------------------------------------------
 #
 # The graph with the citation step on (prompt v2, structured output), judged with v2/f2. Settings,
-# rule and caps are in eval/ablation.md, "Row 10: settings fixed before any call". Two stages,
+# rule and caps are in eval/notes/answers.md, "Row 10: settings fixed before any call". Two stages,
 # each with its own cap covering answers and judge together, kept in a spend file across reruns:
 # the pilot (the golden questions) and the full run (all 197, reusing the pilot's answers and
 # verdicts from the caches). Without --yes a stage only shows what it would send and cost.
@@ -1330,7 +1332,7 @@ ROW10_CAPS_USD = {"pilot": 0.35, "full": 1.50}
 ROW10_SPEND_NAME = "row10_spend.json"
 
 # The row 12 control: row 10's pipeline with the top 10 passages instead of 5. Its settings,
-# rule and caps are in eval/ablation.md, "Row 12 control: ten passages, settings fixed before
+# rule and caps are in eval/notes/answers.md, "Row 12 control: ten passages, settings fixed before
 # any call". Its stages are row 10's, with their own caps and spend file.
 ROW12C_K = 10
 ROW12C_CAPS_USD = {"pilot": 0.65, "full": 2.00}

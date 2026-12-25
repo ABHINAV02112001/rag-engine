@@ -1,6 +1,6 @@
 """Hybrid search: a vector list and a keyword list, merged by reciprocal rank fusion.
 
-The settings are the ones fixed in eval/ablation.md for row 5, and are not tuned:
+The settings are the ones fixed in eval/notes/retrieval.md for row 5, and are not tuned:
 
 * vector list: the 30 closest chunks (the exact search of ``vector.search``);
 * keyword list: the 30 best matches of Postgres full-text search, ranked by ``ts_rank_cd``,

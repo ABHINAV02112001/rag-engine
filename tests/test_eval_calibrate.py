@@ -35,7 +35,8 @@ from eval.judge import (
     faithfulness_cache_key_f2,
 )
 
-# The draw as pre-registered in eval/ablation.md, written out here rather than read from the tool.
+# The draw as pre-registered in eval/notes/answers.md, written out here rather than read from the
+# tool.
 REGISTERED_QUOTAS = {
     "correct_supported": 14,
     "correct_unsupported": 14,
@@ -794,7 +795,9 @@ def test_the_split_takes_five_per_group_with_the_seed():
 
 
 def test_the_registered_held_out_ids_are_the_ones_in_the_notes():
-    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    notes = (Path(__file__).parents[1] / "eval" / "notes" / "answers.md").read_text(
+        encoding="utf-8"
+    )
     block = notes.split("- Held out (20):", 1)[1].split("- Design (30):", 1)[0]
     assert tuple(re.findall(r"`([^`]+)`", block)) == calibrate.HELD_OUT_IDS
     assert (calibrate.FIX_CAP_USD, calibrate.FIX_PASS_MARK) == (2.00, 17)
@@ -1027,8 +1030,8 @@ def test_fix_agreement_counts_the_labellers_no_marks_turned_to_yes():
 
 # --- re-judging row 1 after a failed calibration, by recorded decision ---------------------------
 
-NOTES_WITH_DECISION = f"# Ablation table\n\n{calibrate.DECISION_HEADING}\n\nThe work continues.\n"
-NOTES_WITHOUT_DECISION = "# Ablation table\n\nNothing decided yet.\n"
+NOTES_WITH_DECISION = f"# Answers\n\n{calibrate.DECISION_HEADING}\n\nThe work continues.\n"
+NOTES_WITHOUT_DECISION = "# Answers\n\nNothing decided yet.\n"
 
 
 def failed_calibration(tmp_path):
@@ -1147,11 +1150,13 @@ def test_the_flag_is_only_for_the_rejudge_stage(tmp_path):
 def test_read_head_reads_the_committed_notes():
     commit, notes = calibrate.read_head()
     assert re.fullmatch(r"[0-9a-f]{40}", commit)
-    assert notes.startswith("# Ablation table")
+    assert notes.startswith("# Answers")
 
 
 def test_the_decision_heading_is_written_in_the_notes():
-    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    notes = (Path(__file__).parents[1] / "eval" / "notes" / "answers.md").read_text(
+        encoding="utf-8"
+    )
     assert calibrate.DECISION_HEADING in notes
 
 

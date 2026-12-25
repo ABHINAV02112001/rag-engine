@@ -394,11 +394,11 @@ class DryRunJudge:
 # ---------------------------------------------------------------------------------------------
 # The revised judge: correctness prompt v2 and faithfulness prompt f2
 #
-# The single judge fix registered in eval/ablation.md ("Judge fix: settings fixed before any
+# The single judge fix registered in eval/notes/answers.md ("Judge fix: settings fixed before any
 # call"), after v1 and f1 failed the calibration. v1 and f1 above are unchanged, so row 1's verdicts
-# stay reproducible. The texts below are byte for byte the ones written in eval/ablation.md, and a
-# test checks it. Their cache keys carry the prompt version and, for f2, the question, so a v1 or
-# f1 verdict can never be reused for them.
+# stay reproducible. The texts below are byte for byte the ones written in eval/notes/answers.md,
+# and a test checks it. Their cache keys carry the prompt version and, for f2, the question, so a v1
+# or f1 verdict can never be reused for them.
 
 PROMPT_VERSION_V2 = "v2"
 FAITHFULNESS_PROMPT_VERSION_F2 = "f2"

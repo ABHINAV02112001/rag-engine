@@ -25,7 +25,7 @@ from eval.experiments.verify import (
     stop_rule_2,
 )
 
-NOTES = Path(__file__).resolve().parents[1] / "eval" / "ablation.md"
+NOTES = Path(__file__).resolve().parents[1] / "eval" / "notes" / "answers.md"
 
 
 def notes_section() -> str:

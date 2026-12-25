@@ -1,7 +1,7 @@
 """Row 11, part 1: the checks of the verifier, before any retry.
 
-The settings are written in eval/ablation.md, "Row 11: settings fixed before any call", and were
-committed before any paid call. This file holds:
+The settings are written in eval/notes/answers.md, "Row 11: settings fixed before any call", and
+were committed before any paid call. This file holds:
 
   * (a) the checks with no model: each claim cites one of the 5 passages shown, and every number
     in the claim appears among the numbers of the passage it cites;

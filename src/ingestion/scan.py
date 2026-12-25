@@ -1,6 +1,6 @@
 """The ingestion scan: hidden text, invisible characters and instruction-like passages.
 
-Three parts, each fixed in eval/ablation.md ("Row 13: the ingestion scan"):
+Three parts, each fixed in eval/notes/security.md ("Row 13: the ingestion scan"):
 
 1. **Hidden text is removed when a file is read.** The readers call the functions here, and the
    number of characters removed is added to the document's ``characters_removed``:

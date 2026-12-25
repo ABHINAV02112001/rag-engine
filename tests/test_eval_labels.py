@@ -1,5 +1,5 @@
 """The label of row 8: the rules, and the check that the code gives exactly the labels that the
-notes (eval/ablation.md) wrote down before any run. Names only: no database, no OpenAI."""
+notes (eval/notes/retrieval.md) wrote down before any run. Names only: no database, no OpenAI."""
 
 import re
 from pathlib import Path
@@ -15,7 +15,7 @@ from eval.labels import (
 )
 from src.ingestion.corpus import load_corpus
 
-NOTES = Path(__file__).resolve().parents[1] / "eval" / "ablation.md"
+NOTES = Path(__file__).resolve().parents[1] / "eval" / "notes" / "retrieval.md"
 LABEL_ROW = re.compile(r"^\| `([^`]+)` \| (.+) \|$")
 
 
@@ -181,3 +181,36 @@ def test_the_label_text_alone_never_changes_the_stored_chunk() -> None:
     chunk = "chunk text"
     embedded_text("Document: X, annual report (Form 10-K), fiscal year 2020.", chunk)
     assert chunk == "chunk text"
+
+
+# --- the links between the notes ------------------------------------------------------------------
+
+
+def anchors(path: Path) -> set[str]:
+    """The addresses GitHub gives the headings of a Markdown file (code blocks left out)."""
+    text = re.sub(r"^```.*?^```", "", path.read_text(encoding="utf-8"), flags=re.M | re.S)
+    found: list[str] = []
+    for heading in re.findall(r"^#{1,6} (.+)$", text, re.M):
+        slug = re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+        repeats = sum(1 for f in found if f == slug or re.fullmatch(rf"{re.escape(slug)}-\d+", f))
+        found.append(f"{slug}-{repeats}" if repeats else slug)
+    return set(found)
+
+
+def test_every_link_in_the_readme_and_the_notes_leads_somewhere() -> None:
+    root = Path(__file__).resolve().parents[1]
+    pages = [root / "README.md", *(root / "eval").glob("*.md"), *(root / "eval/notes").glob("*.md")]
+    assert len(pages) == 9
+    checked, broken = 0, []
+    for page in pages:
+        text = re.sub(r"^```.*?^```", "", page.read_text(encoding="utf-8"), flags=re.M | re.S)
+        for link in re.findall(r"\]\(([^)\s]+)\)", text):
+            if link.startswith("http"):
+                continue
+            checked += 1
+            file, _, anchor = link.partition("#")
+            target = (page.parent / file).resolve() if file else page
+            if not target.exists() or (anchor and anchor not in anchors(target)):
+                broken.append(f"{page.name}: {link}")
+    assert broken == []
+    assert checked > 40

@@ -739,7 +739,7 @@ def full_retrieval_only_runs() -> list[Path]:
 
 
 def test_the_full_retrieval_only_vector_run_reproduces_row_1() -> None:
-    """Row 1 of eval/ablation.md, re-scored from the stored question vectors.
+    """Row 1 of eval/notes/baseline-and-parsing.md, re-scored from the stored question vectors.
 
     The tolerance was fixed before the run: recall@5 over the 189 answerable questions within
     0.010 of Row 1's, and golden recall@5 equal to 1.000. MRR is printed, not checked: the stored
@@ -1390,7 +1390,7 @@ def test_the_labelled_variant_is_for_retrieval_only_runs(tmp_path) -> None:
             main([*extra, "--embedding-model", META, "--out-dir", str(tmp_path)])
 
 
-# --- the baseline as a graph (Phase 4 step 2) ---------------------------------------------------
+# --- the baseline as a graph ---------------------------------------------------------------------
 
 
 def graph_question(qid="fb-1", unanswerable=False):

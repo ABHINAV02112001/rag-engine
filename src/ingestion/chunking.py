@@ -1,13 +1,13 @@
 """Cut page text into chunks and remember which pages each came from.
 
-Two ways to cut:
+Three ways to cut:
 
-  * ``chunk_pages`` (Phase 1, deliberately naive): every chunk is the same number of tokens (800
-    by default) and neighbouring chunks share 100 tokens, wherever the text happens to break.
-  * ``chunk_structured`` (Phase 2): cuts along the structure of Markdown text, such as Docling's.
+  * ``chunk_pages`` (the baseline, deliberately naive): every chunk is the same number of tokens
+    (800 by default) and neighbouring chunks share 100 tokens, wherever the text happens to break.
+  * ``chunk_structured``: cuts along the structure of Markdown text, such as Docling's.
     A heading starts a new chunk, a table is kept whole, a fenced code block is kept as written,
     and every chunk records the path of headings it sits under. See its docstring for the rules.
-  * ``chunk_children`` (Phase 2, parent/child): small pieces of a page, for searching. The page
+  * ``chunk_children`` (parent/child): small pieces of a page, for searching. The page
     is their parent: it is what a model would read once a piece has been found.
 """
 

@@ -1,7 +1,8 @@
 """Hybrid search: vector list + keyword list, merged by reciprocal rank fusion.
 
-The settings are the ones fixed in eval/ablation.md for row 5: lists of 30, constant 60, final
-top 5, ties broken by chunk id. Tests that need Postgres use the throwaway database of conftest.
+The settings are the ones fixed in eval/notes/retrieval.md for row 5: lists of 30, constant 60,
+final top 5, ties broken by chunk id. Tests that need Postgres use the throwaway database of
+conftest.
 """
 
 import pytest
@@ -42,7 +43,7 @@ def chunk_ids(session: Session, workspace: str = "w1", model: str = MODEL) -> di
     return {text_: chunk_id for text_, chunk_id in rows}
 
 
-# --- the settings fixed in eval/ablation.md ------------------------------------------------
+# --- the settings fixed in eval/notes/retrieval.md ------------------------------------------------
 
 
 def test_the_settings_are_the_ones_fixed_before_any_run() -> None:

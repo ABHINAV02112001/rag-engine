@@ -196,7 +196,7 @@ def test_cost_is_none_when_the_pipeline_does_not_report_it() -> None:
     assert summary["total_cost_usd"] is None and summary["mean_cost_usd_per_question"] is None
 
 
-# --- the paired bootstrap and the keep rule (eval/ablation.md, "The keep rule") -------------
+# --- the paired bootstrap and the keep rule (eval/notes/retrieval.md, "The keep rule") ------------
 
 
 def test_the_bootstrap_settings_are_the_ones_written_in_the_ablation_notes() -> None:

@@ -2,7 +2,7 @@
 
 ``uv run python -m eval.reembed`` is a free dry run. It reads the database and prints what each
 paid step would embed and cost, and sends and writes nothing. The paid steps are separate, need
-``--yes``, and stop at the caps fixed in eval/ablation.md:
+``--yes``, and stop at the caps fixed in eval/notes/retrieval.md:
 
 * ``--pilot --yes``: only the golden workspace (cap $0.02), then **it stops for your approval**
   after checking its own vectors, billing, rows and cache;
@@ -69,7 +69,7 @@ SOURCE_MODEL = EMBEDDING_MODEL  # whose stored chunks are copied
 TARGET_MODEL = LARGE_EMBEDDING_MODEL  # the stored name of the new vectors
 WORKSPACES = ("eval-golden", "eval-financebench")  # the golden pilot first
 PILOT_WORKSPACE = "eval-golden"
-# Caps in dollars, fixed in eval/ablation.md before any run. Read at run time, not copied.
+# Caps in dollars, fixed in eval/notes/retrieval.md before any run. Read at run time, not copied.
 PILOT_CAP_USD = 0.02
 CHUNKS_CAP_USD = 1.60
 QUESTIONS_CAP_USD = 0.005

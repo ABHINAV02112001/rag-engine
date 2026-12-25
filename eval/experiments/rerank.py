@@ -1,6 +1,6 @@
 """Reranking: put the best vector-search candidates in a better order with a cross-encoder.
 
-The settings are the ones fixed in eval/ablation.md for row 6, and are not tuned:
+The settings are the ones fixed in eval/notes/retrieval.md for row 6, and are not tuned:
 
 * model: BAAI/bge-reranker-base, pinned to one commit, on the CPU, read from the local
   Hugging Face cache (it is never downloaded behind your back);

@@ -76,7 +76,7 @@ UPLOAD_FOLDER = Path(tempfile.gettempdir()) / "rag-web-uploads"
 MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
 SERVER_ERROR = "Something went wrong on the server. Please try again later."
 TOO_LARGE = f"The file is too large. The limit is {MAX_UPLOAD_BYTES // 2**20} MB."
-# Fixed in eval/ablation.md ("When the model fails or times out").
+# Fixed in eval/notes/web-app.md ("When the model fails or times out").
 ASK_FAILED = (
     "The answer could not be produced this time. Nothing was retried. You can ask again; it "
     "counts as a new question."

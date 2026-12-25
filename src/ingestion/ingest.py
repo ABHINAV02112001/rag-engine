@@ -608,7 +608,7 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
 
 # --- filling in the text counts of documents stored before they were recorded -----------------
 #
-# Documents ingested in Phase 1 have no lost-character counts (the three columns were added
+# The first documents ingested have no lost-character counts (the three columns were added
 # later, by migration 0002). ``--fill-counts`` reads and cleans each of those PDFs again, with
 # the same code ingestion uses, and writes the counts. Nothing is embedded and nothing is sent
 # to OpenAI, so it costs nothing. A row is only written when ALL of these hold:

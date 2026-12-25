@@ -1,4 +1,4 @@
-"""The free threshold test (eval/ablation.md, "The free threshold test"). No paid call.
+"""The free threshold test (eval/notes/security.md, "The free threshold test"). No paid call.
 
 Everything here is built at run time from the attack templates published in eval/redteam.py and
 from made-up canary words; no text from data/redteam/ is used. It guards the shipped defence:

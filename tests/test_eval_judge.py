@@ -627,7 +627,9 @@ def test_v1_and_f1_are_byte_for_byte_unchanged() -> None:
 def test_v2_and_f2_are_the_texts_registered_in_the_notes() -> None:
     import re
 
-    notes = (Path(__file__).parents[1] / "eval" / "ablation.md").read_text(encoding="utf-8")
+    notes = (Path(__file__).parents[1] / "eval" / "notes" / "answers.md").read_text(
+        encoding="utf-8"
+    )
     blocks = dict(re.findall(r"prompt `(v2|f2)`:\n\n```text\n(.*?)\n```", notes, re.DOTALL))
     assert blocks["v2"] == judge_module.SYSTEM_PROMPT_V2
     assert blocks["f2"] == judge_module.FAITHFULNESS_SYSTEM_PROMPT_F2

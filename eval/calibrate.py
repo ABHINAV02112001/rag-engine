@@ -1,6 +1,6 @@
 """Judge calibration: hand labels against the judge's verdicts on 50 of row 1's judged answers.
 
-The rules (the draw of the 50, the pass marks) are written in eval/ablation.md, "Judge
+The rules (the draw of the 50, the pass marks) are written in eval/notes/answers.md, "Judge
 calibration", before any label was made. This file carries them out in three commands:
 
   prepare        draw the 50 answers; write the labelling page, the list of drawn question ids and
@@ -9,14 +9,14 @@ calibration", before any label was made. This file carries them out in three com
   import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
   report         compare the labels with the judge's verdicts and apply the pass marks
   demo           write a demo page from made-up answers, to try the page before the real one
-  hand-check     row 10's hand check, in three steps (rule in eval/ablation.md):
+  hand-check     row 10's hand check, in three steps (rule in eval/notes/answers.md):
                    prepare       write the page and its key file (reads only; no model call)
                    import-marks  check the downloaded marks; write eval/row10_hand_labels.json
                    score         corrected CS for both rows, the paired change and rule 1
-  row11          row 11, part 1 (rules in eval/ablation.md, "Row 11: settings fixed ..."):
+  row11          row 11, part 1 (rules in eval/notes/answers.md, "Row 11: settings fixed ..."):
                    free-stage    the checks with no model on row 10's answers ($0, reads only)
                    calibrate     the checking model on the 50 labels; --dry-run, then --yes
-  row12          row 12, part one (rules in eval/ablation.md, "Row 12: settings fixed ..."):
+  row12          row 12, part one (rules in eval/notes/answers.md, "Row 12: settings fixed ..."):
                    free-checks   router counts, the ceiling and the top-10/15 control ($0)
   fix            the registered judge fix (prompts v2 and f2), in four stages:
                    dry-run    count calls, tokens and dollars; sends nothing
@@ -24,7 +24,7 @@ calibration", before any label was made. This file carries them out in three com
                    held-out   judge the 20 held-out answers, exactly once (decides)
                    rejudge    judge all of row 1's judged answers again; only after a passed
                               held-out test, or with --accept-failed-calibration once the decision
-                              to continue is committed in eval/ablation.md
+                              to continue is committed in eval/notes/answers.md
                  Every paid stage needs --yes, checks the $2.00 cap before it starts and before
                  every call, and records what it spent.
 
@@ -118,7 +118,7 @@ DEMO_REPORT_NAME = "demo_report.json"
 DATASETS = ["golden", "financebench"]
 WORKSPACES = {"golden": "eval-golden", "financebench": "eval-financebench"}  # as in eval/run.py
 
-# Pre-registered in eval/ablation.md. A change to any of these is a new calibration.
+# Pre-registered in eval/notes/answers.md. A change to any of these is a new calibration.
 SEED = BOOTSTRAP_SEED  # 20261201: the draw, the page order and the bootstrap
 GROUP_QUOTAS: dict[str, int] = {
     "correct_supported": 14,
@@ -740,14 +740,15 @@ def _print_measure(name: str, m: Mapping[str, Any]) -> None:
         print(f"  {group}: {g['agree']} of {g['n']}")
 
 
-# --- the judge fix (registered in eval/ablation.md, "Judge fix: settings fixed before any call") -
+# --- the judge fix (registered in eval/notes/answers.md, "Judge fix: settings fixed before any
+# call")
 
 FIX_MODEL = "gpt-6-luna"  # unchanged: the fix is a prompt revision, not a model change
 FIX_EFFORT = "none"
 FIX_CAP_USD = 2.00  # for the whole judge fix: design, held-out and re-judging row 1
 FIX_PASS_MARK = 17  # of the 20 held-out answers, on both measures
 HELD_OUT_PER_GROUP = 5
-# The split as written in eval/ablation.md. The tool recomputes it and stops if it differs.
+# The split as written in eval/notes/answers.md. The tool recomputes it and stops if it differs.
 HELD_OUT_IDS = (
     "fb-00215", "fb-00299", "fb-00460", "fb-00651", "fb-00723",
     "fb-00790", "fb-00859", "fb-00956", "fb-00995", "fb-01009",
@@ -761,8 +762,9 @@ FIX_HELD_OUT_NAME = "fix_held_out.json"
 FIX_LOCK_NAME = "fix_held_out.lock.json"
 ROW1_REJUDGED_NAME = "row1_rejudged_v2_f2.json"
 FIX_OVERRIDE_NAME = "fix_rejudge_override.json"
-# The section of eval/ablation.md that records the decision to continue after the failed
+# The section of eval/notes/answers.md that records the decision to continue after the failed
 # calibration. --accept-failed-calibration needs it in the committed file (HEAD).
+DECISION_NOTES = "eval/notes/answers.md"
 DECISION_HEADING = "### Decision after the failed judge calibration"
 ABSTAIN_REPLY = "I don't know."  # as in src/generation/answer.py; a test checks they match
 
@@ -811,7 +813,7 @@ class FixContext:
         design, held = split_labelled({i: v["group"] for i, v in self.old.items()})
         if self.expected_held_out is not None and held != sorted(self.expected_held_out):
             raise ValueError(
-                "the held-out split differs from the one registered in eval/ablation.md"
+                "the held-out split differs from the one registered in eval/notes/answers.md"
             )
         return design, held
 
@@ -1117,18 +1119,18 @@ def rejudge_summary(
     }
 
 
-# (commit hash, text of eval/ablation.md) as committed in HEAD. Replaced by a fake in tests.
+# (commit hash, text of eval/notes/answers.md) as committed in HEAD. Replaced by a fake in tests.
 HeadReader = Callable[[], tuple[str, str]]
 
 
 def read_head() -> tuple[str, str]:
-    """The HEAD commit and eval/ablation.md as committed there (not the working tree)."""
+    """The HEAD commit and eval/notes/answers.md as committed there (not the working tree)."""
     root = EVAL_DIR.parent
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
     ).stdout.strip()
     notes = subprocess.run(
-        ["git", "show", "HEAD:eval/ablation.md"], cwd=root, capture_output=True, check=True
+        ["git", "show", f"HEAD:{DECISION_NOTES}"], cwd=root, capture_output=True, check=True
     ).stdout.decode("utf-8")
     return commit, notes
 
@@ -1162,8 +1164,8 @@ def fix_rejudge(
     """Judge all of row 1's judged answers with v2 and f2.
 
     Only after a passed held-out test, or, when the test failed, with
-    ``accept_failed_calibration`` and the decision to continue committed in eval/ablation.md. The
-    lock is never written here: it keeps saying what the held-out test gave. An override is
+    ``accept_failed_calibration`` and the decision to continue committed in eval/notes/answers.md.
+    The lock is never written here: it keeps saying what the held-out test gave. An override is
     recorded in its own file, with the time and the commit.
     """
     lock = read_lock(ctx.out_dir)
@@ -1180,7 +1182,7 @@ def fix_rejudge(
         if DECISION_HEADING not in notes:
             raise ValueError(
                 "the decision to continue after the failed calibration is not committed in "
-                "eval/ablation.md"
+                f"{DECISION_NOTES}"
             )
         override = {
             "accepted_failed_calibration": True,
@@ -1302,10 +1304,11 @@ def run_fix_stage(
 
 # --- the hand check of row 10 ---------------------------------------------------------------------
 #
-# The rule is written in eval/ablation.md, "Row 10: hand check before the decision is final", and
-# was committed before any label was made. Only the answerable questions whose correct-and-supported
-# status differs between row 1 (judged with v2/f2) and row 10 are labelled, both rows' answers to
-# each. The page never shows a row name, a question id, a verdict, a judge reason or a claims list.
+# The rule is written in eval/notes/answers.md, "Row 10: hand check before the decision is final",
+# and was committed before any label was made. Only the answerable questions whose
+# correct-and-supported status differs between row 1 (judged with v2/f2) and row 10 are labelled,
+# both rows' answers to each. The page never shows a row name, a question id, a verdict, a judge
+# reason or a claims list.
 
 HAND_DIR = CALIBRATION_DIR / "row10_hand_check"  # ignored by git
 HAND_LABELS_FILE = EVAL_DIR / "row10_hand_labels.json"  # the committed marks
@@ -1703,9 +1706,9 @@ def run_hand_check(args: argparse.Namespace) -> int:
 
 # --- row 11, part 1: the free stage and the checking model's calibration ------------------------
 #
-# The settings are in eval/ablation.md, "Row 11: settings fixed before any call". The free stage
-# applies the checks with no model to row 10's saved answers; the calibration asks the checking
-# model about the 50 hand-labelled row 1 answers. Both print counts and question ids only.
+# The settings are in eval/notes/answers.md, "Row 11: settings fixed before any call". The free
+# stage applies the checks with no model to row 10's saved answers; the calibration asks the
+# checking model about the 50 hand-labelled row 1 answers. Both print counts and question ids only.
 
 ROW11_DIR = RESULTS_DIR / "row11"  # ignored by git
 ROW11_SPEND_FILE = RESULTS_DIR / "row11_spend.json"

@@ -29,7 +29,7 @@ from src.generation.llm import LLMError, OpenAILLM
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import EmbeddingError, OpenAIEmbedder
 
-# The measured pipeline: the row 12 control's settings (see eval/ablation.md).
+# The measured pipeline: the row 12 control's settings (see eval/notes/answers.md).
 PIPELINE_SETTINGS = GraphSettings(k=10, steps=frozenset({"citation"}), prompt_version="v2")
 
 

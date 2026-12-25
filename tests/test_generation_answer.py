@@ -243,7 +243,7 @@ def test_the_pdf_citation_for_the_command_line_is_the_same_text_as_before() -> N
 
 # v1's system prompt, pinned: prompt v2 must leave it byte for byte as it is.
 V1_SYSTEM_SHA256 = "03d3dbe286662bb7a2b3f746e5f979b7ea81e40a349e68b6778cc07b34621ab5"
-NOTES = Path(__file__).parents[1] / "eval" / "ablation.md"
+NOTES = Path(__file__).parents[1] / "eval" / "notes" / "answers.md"
 
 
 def row10_notes() -> str:

@@ -1245,7 +1245,7 @@ def test_the_command_says_so_when_the_file_format_column_is_missing(monkeypatch,
 
 # --- filling in the text counts of documents stored before they were recorded ---------------------
 #
-# Documents ingested in Phase 1 have NULL in characters_parsed, characters_removed and
+# The first documents ingested have NULL in characters_parsed, characters_removed and
 # pages_without_text. --fill-counts reads and cleans each PDF again (no OpenAI, no cost) and
 # writes the counts, but only into rows where all three are NULL and only if the file on disk is
 # the file that was stored (same SHA-256) and was read by the same parser.
@@ -1293,7 +1293,7 @@ def other_columns(factory) -> list[tuple]:
 
 
 def forget_counts(factory, where: str = "TRUE") -> None:
-    """Make rows look like Phase 1 rows: no counts."""
+    """Make rows look like the first rows stored: no counts."""
     with factory() as s, s.begin():
         s.execute(
             text(
@@ -1519,7 +1519,7 @@ def test_the_same_name_in_two_workspaces_is_filled_separately(
 
 @pytest.fixture
 def stored_by_the_command(command, engine, factory, tmp_path):
-    """Three documents stored through main(), then made to look like Phase 1 rows (no counts)."""
+    """Three documents stored through main(), then made to look like the first ones (no counts)."""
     assert main(["--yes", "--workers", "1"]) == 0
     command.built.clear()  # storing the documents needed an embedder; filling counts must not
     forget_counts(factory)
