@@ -53,6 +53,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.agent.graph import GraphPipeline, Reply
 from src.api import sessions
@@ -98,7 +99,10 @@ def web_state() -> WebState:
     """The web app's database login, embedder and upload folder, built once."""
     settings = get_settings()
     if settings.openai_api_key is None:
-        raise MissingSettingError("OPENAI_API_KEY is not set.")
+        raise MissingSettingError(
+            "OPENAI_API_KEY is not set. Put your OpenAI API key in .env: the app does not start "
+            "without one."
+        )
     return WebState(
         session_factory=make_session_factory(make_engine(web_database_url(settings))),
         # No retries: a failed request is never sent (and paid for) again without the visitor.
@@ -157,7 +161,11 @@ async def sweep_every_ten_minutes(state: WebState) -> None:
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """At start-up: settle every open reservation as spent, mark jobs a stopped process left
     unfinished as failed, and sweep. Then sweep every 10 minutes."""
-    state = application.dependency_overrides.get(web_state, web_state)()
+    try:
+        state = application.dependency_overrides.get(web_state, web_state)()
+    except MissingSettingError as exc:
+        application.state.missing_setting = str(exc)  # read by PlainStartUpError
+        raise
     now = application.dependency_overrides.get(current_time, current_time)()
     await asyncio.to_thread(sessions.on_start, state.session_factory, now)
     task = asyncio.create_task(sweep_every_ten_minutes(state))
@@ -169,9 +177,27 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             await task
 
 
+class PlainStartUpError:
+    """When a missing setting stops the start-up, the server prints the setting's own plain
+    sentence instead of a stack trace. Any other failure is passed on unchanged."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_plainly(message: Message) -> None:
+            missing = getattr(scope["app"].state, "missing_setting", None)
+            if message["type"] == "lifespan.startup.failed" and missing:
+                message = {**message, "message": missing}
+            await send(message)
+
+        await self.app(scope, receive, send_plainly if scope["type"] == "lifespan" else send)
+
+
 app = FastAPI(
     title="rag-engine", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
 )
+app.add_middleware(PlainStartUpError)
 
 
 @app.exception_handler(LimitReached)

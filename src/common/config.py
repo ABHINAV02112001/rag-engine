@@ -11,7 +11,7 @@ stops with a plain message when it is missing. Settings that need no database st
 
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DATABASE_URL_MISSING = (
@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     # grading its own tier's work.
     answer_model: str = "gpt-6.1-terra"
     answer_reasoning_effort: str = "none"
+
+    @field_validator("openai_api_key", "langsmith_api_key", mode="before")
+    @classmethod
+    def blank_key_is_no_key(cls, value: object) -> object:
+        """``OPENAI_API_KEY=`` with nothing after it, as in .env.example, means "not set"."""
+        return None if isinstance(value, str) and not value.strip() else value
 
     def require_database_url(self) -> str:
         """The database URL, or a plain-language error if it is missing or still a placeholder.

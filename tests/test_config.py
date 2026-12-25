@@ -28,6 +28,16 @@ def test_loads_values_from_env_file(tmp_path: Path) -> None:
     assert settings.langsmith_tracing is True
 
 
+def test_a_blank_key_counts_as_no_key(tmp_path: Path, monkeypatch) -> None:
+    """.env.example leaves the keys blank: a copy of it must read as "not set"."""
+    for name in ("OPENAI_API_KEY", "LANGSMITH_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for blank in ("", "   ", '""'):
+        env_file = write_env(tmp_path, f"OPENAI_API_KEY={blank}\nLANGSMITH_API_KEY={blank}\n")
+        settings = Settings(_env_file=env_file)
+        assert settings.openai_api_key is None and settings.langsmith_api_key is None
+
+
 def test_ignores_extra_variables(tmp_path: Path) -> None:
     env_file = write_env(tmp_path, "SOMETHING_UNRELATED=1\nANOTHER_ONE=two\n")
     settings = Settings(_env_file=env_file)  # must not raise

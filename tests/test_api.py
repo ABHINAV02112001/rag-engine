@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text, update
@@ -2041,3 +2042,46 @@ def test_the_browser_fixture_holds_the_real_api_replies(web_factory, tmp_path, o
         "against. Update the client and its tests, then rewrite the fixture with "
         "UPDATE_API_REPLIES=1."
     )
+
+
+# --- a missing setting stops the start with a plain sentence --------------------------------------
+
+
+def start_the_server(monkeypatch: pytest.MonkeyPatch, make_state) -> str:
+    """Start the app under uvicorn, with ``make_state`` for ``web_state``; return what it logs."""
+    monkeypatch.setitem(app.dependency_overrides, web_state, make_state)
+    monkeypatch.setattr(app.state, "missing_setting", None, raising=False)
+    lines: list[str] = []
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_config=None))
+    monkeypatch.setattr(
+        logging.getLogger("uvicorn.error"), "error", lambda text, *a, **k: lines.append(str(text))
+    )
+    with pytest.raises(SystemExit):  # uvicorn gives up when the start-up fails
+        server.run()
+    assert server.started is False
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("line", ["OPENAI_API_KEY=", ""])
+def test_a_blank_or_missing_openai_key_stops_the_start_in_plain_words(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, line: str
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(line + "\n", encoding="utf-8")
+    monkeypatch.setattr("src.api.app.get_settings", lambda: Settings(_env_file=env_file))
+    shown = start_the_server(monkeypatch, web_state.__wrapped__)
+    assert shown.splitlines()[0] == (
+        "OPENAI_API_KEY is not set. Put your OpenAI API key in .env: the app does not start "
+        "without one."
+    )
+    assert "Traceback" not in shown and "File " not in shown
+
+
+def test_any_other_start_up_failure_still_shows_where_it_happened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken():
+        raise RuntimeError("a made-up fault")
+
+    assert "Traceback" in start_the_server(monkeypatch, broken)

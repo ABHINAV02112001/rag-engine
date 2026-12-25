@@ -24,7 +24,12 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
             context.run_migrations()
+            version = context.get_context().get_current_revision()
     engine.dispose()
+    # Alembic itself prints nothing. Only the command line has cmd_opts, so tests stay quiet.
+    command = getattr(config.cmd_opts, "cmd", None)
+    if command and command[0].__name__ == "upgrade":
+        print(f"The database tables are ready (version {version}).")
 
 
 if context.is_offline_mode():
