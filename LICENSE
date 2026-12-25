@@ -1,0 +1,83 @@
+MIT License
+
+Copyright (c) 2026 Aditya Gopavarapu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+WHAT THE LICENSE ABOVE DOES NOT COVER
+===============================================================================
+
+The MIT License above covers this project's own code and documentation. The
+parts below belong to other people and stay under their own terms.
+
+1. The FinanceBench questions: NON-COMMERCIAL USE ONLY
+
+   eval/financebench_open_v0.json, and anything made from it, is under the
+   Creative Commons Attribution-NonCommercial 4.0 International license
+   (CC BY-NC 4.0): https://creativecommons.org/licenses/by-nc/4.0/
+
+   Credit: FinanceBench open-source sample, by Pranab Islam, Anand Kannappan,
+   Douwe Kiela, Rebecca Qian, Nino Scherrer and Bertie Vidgen (Patronus AI),
+   from "FinanceBench: A New Benchmark for Financial Question Answering",
+   2023, https://arxiv.org/abs/2311.11944
+   Source: https://github.com/patronus-ai/financebench
+   Changes made here: converted to this project's question format, page
+   numbers counted from 1, questions given new ids and a type, and the long
+   evidence text left out.
+
+   "Anything made from it" includes the files the evaluation writes from these
+   questions on your own computer, such as saved answers and score files.
+
+2. The fonts of the web page: SIL Open Font License 1.1
+
+   Inter, Copyright 2016 The Inter Project Authors, and Source Serif 4,
+   (c) 2014 - 2021 Adobe Systems Incorporated, with Reserved Font Name
+   "Source". The font files are not in this repository. Building the page
+   copies them into it, together with their notices and the full license text,
+   which are in web/public/font-licenses.txt.
+
+3. Interface code copied from shadcn/ui: MIT License
+
+   The components in web/src/components/ui/ and the file web/src/shadcn.css
+   were copied from shadcn/ui and may have been changed. Copyright (c) 2023 shadcn.
+   They are under the same MIT terms as above, with that copyright notice.
+
+4. Passages quoted in eval/golden_set_v0.json
+
+   The questions are this project's own. The short evidence passages are quoted
+   from three documents, which keep their own terms: "Lost in the Middle"
+   (Liu et al., 2024) under CC BY 4.0, and two publications of the United
+   States government. Credits and links are in eval/sources.md.
+
+5. The sample document: a United States government publication
+
+   NIST AI 100-1, Artificial Intelligence Risk Management Framework (AI RMF
+   1.0), National Institute of Standards and Technology, January 2023,
+   https://doi.org/10.6028/NIST.AI.100-1
+   It is not in this repository; docs/answer-view.png shows a passage of it.
+   NIST states that works of its employees are generally not subject to
+   copyright in the United States and may be in other countries. NIST has not
+   reviewed or endorsed this project.
+
+6. The packages this project uses
+
+   They are installed, not stored here, and are under their own licenses. The
+   ones built into the web page have their notices in
+   web/public/package-licenses.txt, which the build copies into the page.

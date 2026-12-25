@@ -1,7 +1,10 @@
 // The dependency allowlist. Any package added to package.json fails this test until it is
 // reviewed and added here; anything shipped in the page must be in RUNTIME.
 import { expect, test } from 'vitest'
+import inter from '../../node_modules/@fontsource-variable/inter/LICENSE?raw'
+import serif from '../../node_modules/@fontsource-variable/source-serif-4/LICENSE?raw'
 import manifest from '../../package.json'
+import carried from '../../public/font-licenses.txt?raw'
 
 const RUNTIME = [
   '@fontsource-variable/inter',
@@ -61,4 +64,18 @@ test('every version is pinned exactly', () => {
     ...(sections.devDependencies as object),
   }) as string[]
   expect(versions.filter((version) => !/^\d+\.\d+\.\d+$/.test(version))).toEqual([])
+})
+
+test('the page carries the notices and the license of every font built into it', () => {
+  const fonts = names('dependencies').filter((name) => name.startsWith('@fontsource'))
+  expect(fonts).toEqual(['@fontsource-variable/inter', '@fontsource-variable/source-serif-4'])
+  for (const license of [inter, serif]) {
+    const terms = license.slice(license.indexOf('SIL OPEN FONT LICENSE Version 1.1'))
+    expect(terms.length).toBeGreaterThan(3000)
+    expect(carried).toContain(terms.trim())
+  }
+  expect(carried).toContain('Copyright 2016 The Inter Project Authors')
+  // The package names only "Google Inc."; this is the notice inside the font files themselves.
+  expect(carried).toContain('2014 - 2021 Adobe Systems Incorporated')
+  expect(carried).toContain('Reserved Font Name')
 })

@@ -2,7 +2,8 @@
 
 Endpoints so far:
 
-- ``GET /``: the React app's built page; its files at ``/assets/...`` and ``/favicon.svg``.
+- ``GET /``: the React app's built page; its files at ``/assets/...`` and ``/favicon.svg``, and
+  the licenses of its fonts and packages at ``/font-licenses.txt`` and ``/package-licenses.txt``.
 - ``POST /sessions``: start an anonymous session (at most 5 an hour from one network address:
   the connection's own; no header can name another).
   Answers with a signed token; every other request carries it in the ``X-Session-Token``
@@ -547,6 +548,27 @@ def page(folder: Page) -> FileResponse:
 @app.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
 def favicon(folder: Page) -> FileResponse:
     return page_file(folder, "favicon.svg", "no-cache")
+
+
+def license_file(folder: Path, name: str) -> FileResponse:
+    """The notices that must go wherever the page goes. The only text files served: ``.txt`` is
+    not in MEDIA_TYPES, so none in ``/assets`` can be."""
+    path = folder / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    return FileResponse(
+        path, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-cache"}
+    )
+
+
+@app.api_route("/font-licenses.txt", methods=["GET", "HEAD"], include_in_schema=False)
+def font_licenses(folder: Page) -> FileResponse:
+    return license_file(folder, "font-licenses.txt")
+
+
+@app.api_route("/package-licenses.txt", methods=["GET", "HEAD"], include_in_schema=False)
+def package_licenses(folder: Page) -> FileResponse:
+    return license_file(folder, "package-licenses.txt")
 
 
 @app.api_route("/assets/{name}", methods=["GET", "HEAD"], include_in_schema=False)

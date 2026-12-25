@@ -44,6 +44,9 @@ know." when the evidence is weak. Every change and its numbers are in
 
 **Status:** the web app is built and runs on your own machine. It is not deployed anywhere.
 
+**License:** the code is MIT. The FinanceBench questions in `eval/` are not: they are for
+non-commercial use only. See [License](#license).
+
 ## Build and run it
 
 You need [Git](https://git-scm.com/), [uv](https://docs.astral.sh/uv/) (it installs Python 3.11 for
@@ -468,7 +471,8 @@ over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read
 - `golden_set_v0.json`: 47 hand-written questions over three public documents, 8 of them
   unanswerable (the system should abstain).
 - `financebench_open_v0.json`: 150 questions about company filings, converted from the
-  FinanceBench open sample. It is licensed **CC BY-NC 4.0, for non-commercial use only**.
+  FinanceBench open sample. It is licensed **CC BY-NC 4.0, for non-commercial use only**, unlike
+  the code (see [License](#license)).
 
 The source PDFs are not in this repository. `eval/sources.md` has the links, licenses and
 instructions for downloading them into `data/` (also ignored by git).
@@ -506,6 +510,7 @@ src/api/       the web app's API: uploads and their jobs (jobs.py), sessions, li
 web/           the page, in React and TypeScript, built into files the API serves; its tests are
                in web/src/test/
 docs/          the picture at the top of this file
+LICENSE        the MIT License, and what it does not cover
 migrations/    the database tables (Alembic), one numbered file per change
 eval/          question sets, metrics, judge, answer cache, the run command, bakeoff.py (the parser
                comparison), ablation.md (the summary of every change)
@@ -619,3 +624,24 @@ What was tried, what was measured, and what was dropped. The numbers are in
 - **How these decisions are made.** Each change is scored against the last kept row, on the same
   questions. Where a result could be argued either way, the rule for accepting it is written
   down before the test is run. A change that does not help is dropped and recorded, not hidden.
+
+## License
+
+**The code is under the MIT License** ([`LICENSE`](LICENSE)). These parts are not this project's own,
+and keep their own terms:
+
+| Part | Terms | What that means for you |
+| --- | --- | --- |
+| [`eval/financebench_open_v0.json`](eval/financebench_open_v0.json), and anything made from it, such as saved answers and score files | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | **Non-commercial use only,** with credit to its authors. To use this project commercially, leave this file out |
+| The page's two fonts, Inter and Source Serif 4 | [SIL Open Font License 1.1](web/public/font-licenses.txt) | Their notices and license must go wherever the built page goes. The build puts them in it, and the app serves them at `/font-licenses.txt` |
+| The packages built into the page, such as React and Radix | [Their own licenses](web/public/package-licenses.txt): MIT, ISC, Apache 2.0 and 0BSD | The same: the notices are in the built page, and served at `/package-licenses.txt` |
+| `web/src/components/ui/` and `web/src/shadcn.css`, copied from [shadcn/ui](https://github.com/shadcn-ui/ui) | MIT, (c) 2023 shadcn | Keep that notice with them |
+| The short passages quoted in [`eval/golden_set_v0.json`](eval/golden_set_v0.json) | Those of the three documents they come from | Credits and links are in [`eval/sources.md`](eval/sources.md) |
+| The sample document, NIST AI 100-1 | A United States government publication | Not in this repository; you download it from NIST. NIST says such works are generally not under copyright in the United States, but may be elsewhere. NIST has not endorsed this project |
+
+**FinanceBench** is by Pranab Islam, Anand Kannappan, Douwe Kiela, Rebecca Qian, Nino Scherrer and
+Bertie Vidgen (Patronus AI): [paper](https://arxiv.org/abs/2311.11944),
+[dataset](https://github.com/patronus-ai/financebench). It was converted to this project's format:
+page numbers count from 1, ids and types were added, and the long evidence text was left out.
+
+The scores in this file were measured partly on those questions. The app itself does not use them.

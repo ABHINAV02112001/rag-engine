@@ -1548,6 +1548,8 @@ EXPECTED_HEADERS = {
 PAGE_FILES = {
     "index.html": b"<!doctype html><title>RAG Engine</title>",
     "favicon.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+    "font-licenses.txt": b"SIL OPEN FONT LICENSE",
+    "package-licenses.txt": b"MIT License",
     "assets/index-abc123.js": b"console.log(1)",
     "assets/index-abc123.css": b"body{}",
     "assets/inter-latin-abc123.woff2": b"wOF2",
@@ -1579,6 +1581,8 @@ def test_the_page_and_its_files_are_served_at_the_root(client, built) -> None:
     for path, name, media_type, cache in [
         ("/", "index.html", "text/html; charset=utf-8", "no-cache"),
         ("/favicon.svg", "favicon.svg", "image/svg+xml", "no-cache"),
+        ("/font-licenses.txt", "font-licenses.txt", "text/plain; charset=utf-8", "no-cache"),
+        ("/package-licenses.txt", "package-licenses.txt", "text/plain; charset=utf-8", "no-cache"),
         (
             "/assets/index-abc123.js",
             "assets/index-abc123.js",
@@ -1722,6 +1726,8 @@ def test_the_api_starts_and_answers_when_the_page_has_not_been_built(
             assert page.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
             assert started.get("/assets/index-abc123.js").status_code == 404
             assert started.get("/favicon.svg").status_code == 404
+            assert started.get("/font-licenses.txt").status_code == 404
+            assert started.get("/package-licenses.txt").status_code == 404
     finally:
         app.dependency_overrides.clear()
 
