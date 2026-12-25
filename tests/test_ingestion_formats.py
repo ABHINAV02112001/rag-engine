@@ -10,7 +10,6 @@ from pathlib import Path
 import docx
 import pytest
 from lxml import etree
-from PIL import Image
 
 from src.common.types import PageText
 from src.ingestion import formats
@@ -34,6 +33,7 @@ from src.ingestion.formats import (
 from src.ingestion.ingest import prepare_document
 from src.ingestion.parsers import read_document
 from src.ingestion.pdf_text import ExtractionError, PypdfParser
+from tests.pdf_fixtures import make_picture
 from tests.test_ingestion_chunking import WordEncoder
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -470,13 +470,6 @@ def save(tmp_path: Path, document, name: str = "a.docx") -> Path:
     return path
 
 
-def picture() -> io.BytesIO:
-    buffer = io.BytesIO()
-    Image.new("RGB", (20, 20), (200, 30, 30)).save(buffer, "PNG")
-    buffer.seek(0)
-    return buffer
-
-
 def test_headings_paragraphs_lists_and_tables_become_markdown_in_order(tmp_path) -> None:
     document = docx.Document()
     document.add_heading("Annual report", level=1)
@@ -590,8 +583,8 @@ def test_headers_and_footers_are_left_out_of_the_text_but_kept_as_left_out(tmp_p
 
 def test_a_document_of_only_pictures_says_so(tmp_path) -> None:
     document = docx.Document()
-    document.add_picture(picture())
-    document.add_picture(picture())
+    document.add_picture(make_picture())
+    document.add_picture(make_picture())
     with pytest.raises(ExtractionError, match="only has 2 pictures"):
         DocxParser().parse(save(tmp_path, document))
 
@@ -599,7 +592,7 @@ def test_a_document_of_only_pictures_says_so(tmp_path) -> None:
 def test_pictures_next_to_text_are_ignored_and_the_text_is_kept(tmp_path) -> None:
     document = docx.Document()
     document.add_paragraph("Words before.")
-    document.add_picture(picture())
+    document.add_picture(make_picture())
     document.add_paragraph("Words after.")
     assert text_of(DocxParser(), save(tmp_path, document)) == "Words before.\n\nWords after."
 

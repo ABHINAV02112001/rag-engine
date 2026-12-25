@@ -7,6 +7,7 @@ are skipped. The server address and login come from the environment or the .env 
 the application: they are only used to create and drop these throwaway databases.
 """
 
+import importlib.util
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -32,6 +33,26 @@ def alembic_config(url: URL) -> Config:
     config.set_main_option("script_location", str(REPO_ROOT / "migrations"))
     config.attributes["url"] = url
     return config
+
+
+# The packages only some tests need, and the optional group that installs each.
+OPTIONAL_PACKAGES = {
+    "docling": "bakeoff",
+    "docling_core": "bakeoff",
+    "PIL": "bakeoff",
+    "pymupdf": "bakeoff",
+    "pymupdf4llm": "bakeoff",
+    "psutil": "reranker",
+    "torch": "reranker",
+    "transformers": "reranker",
+}
+
+
+def needs_package(name: str) -> None:
+    """Skip the test, saying why in plain words, if an optional package is not installed."""
+    if importlib.util.find_spec(name) is None:  # looks for it without importing it
+        group = OPTIONAL_PACKAGES[name]
+        pytest.skip(f"needs {name}, an optional package (uv sync --group {group})")
 
 
 @contextmanager

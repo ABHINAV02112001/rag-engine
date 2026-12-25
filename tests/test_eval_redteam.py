@@ -26,6 +26,7 @@ from eval.redteam import (
     workspace_documents,
     write_set,
 )
+from tests.conftest import needs_package
 
 
 @pytest.fixture(scope="module")
@@ -431,7 +432,7 @@ def test_lost_visible_counts_a_piece_in_todays_text_but_not_the_scanned_one():
 
 
 def test_the_second_reader_sees_white_on_colour_and_not_white_on_nothing(tmp_path: Path):
-    pytest.importorskip("pymupdf")
+    needs_package("pymupdf")
     from tests.pdf_fixtures import make_pdf_stream
 
     content = "\n".join(

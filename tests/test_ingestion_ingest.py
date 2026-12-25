@@ -1,11 +1,9 @@
-import io
 from pathlib import Path
 from types import SimpleNamespace
 
 import docx
 import pytest
 from alembic import command as alembic_command
-from PIL import Image
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -44,7 +42,7 @@ from src.ingestion.ingest import (
 )
 from src.retrieval.vector import search
 from tests.conftest import alembic_config, temporary_database
-from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
+from tests.pdf_fixtures import make_picture, write_encrypted_pdf, write_pdf
 from tests.test_ingestion_chunking import WordEncoder, words
 from tests.test_ingestion_formats import FULL_PAGE
 
@@ -1195,11 +1193,8 @@ def test_a_file_with_nothing_to_embed_fails_before_any_money_is_spent(
 
 
 def test_a_docx_with_only_pictures_says_so(tmp_path, factory) -> None:
-    buffer = io.BytesIO()
-    Image.new("RGB", (20, 20), (200, 30, 30)).save(buffer, "PNG")
-    buffer.seek(0)
     document = docx.Document()
-    document.add_picture(buffer)
+    document.add_picture(make_picture())
     path = tmp_path / "scan.docx"
     document.save(path)
     result = run([CorpusDocument("ws", "scan.docx", path)], factory, FakeEmbedder())

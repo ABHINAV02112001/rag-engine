@@ -1,8 +1,24 @@
-"""Build tiny real PDFs for tests, so no test needs your documents."""
+"""Build tiny real PDFs and a picture for tests, so no test needs your documents."""
 
+import io
+import struct
+import zlib
 from pathlib import Path
 
 from pypdf import PdfReader, PdfWriter
+
+
+def make_picture() -> io.BytesIO:
+    """A valid PNG, 20 by 20 red pixels, made by hand so that no imaging package is needed."""
+
+    def part(kind: bytes, data: bytes) -> bytes:
+        checksum = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + checksum
+
+    header = struct.pack(">IIBBBBB", 20, 20, 8, 2, 0, 0, 0)  # 8 bits a colour, red-green-blue
+    rows = (b"\x00" + bytes((200, 30, 30)) * 20) * 20
+    parts = part(b"IHDR", header) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")
+    return io.BytesIO(b"\x89PNG\r\n\x1a\n" + parts)
 
 
 def make_pdf(page_texts: list[str]) -> bytes:

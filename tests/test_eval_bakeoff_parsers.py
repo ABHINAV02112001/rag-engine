@@ -12,6 +12,7 @@ import pytest
 from eval.experiments.bakeoff_parsers import DOCLING_MODELS_DIR, DoclingParser, PyMuPDF4LLMParser
 from src.ingestion.parsers import ScannedPdfError, has_no_text, read_document
 from src.ingestion.pdf_text import ExtractionError
+from tests.conftest import needs_package
 from tests.pdf_fixtures import write_encrypted_pdf, write_pdf
 
 TEXT = "A page with plenty of ordinary visible text on it."  # well over 20 visible characters
@@ -22,7 +23,7 @@ TEXT = "A page with plenty of ordinary visible text on it."  # well over 20 visi
 
 @pytest.fixture
 def pymupdf4llm_parser() -> PyMuPDF4LLMParser:
-    pytest.importorskip("pymupdf4llm")
+    needs_package("pymupdf4llm")
     return PyMuPDF4LLMParser()
 
 
@@ -86,7 +87,7 @@ def test_pymupdf4llm_name_has_both_versions(pymupdf4llm_parser: PyMuPDF4LLMParse
 
 
 def test_docling_runs_with_ocr_off_and_the_table_model_on() -> None:
-    pytest.importorskip("docling")
+    needs_package("docling")
     options = DoclingParser().pipeline_options()
     assert options.do_ocr is False  # Docling's own default is True
     assert options.do_table_structure is True
@@ -112,17 +113,19 @@ def test_docling_parser_can_be_sent_to_a_worker_process() -> None:
 @pytest.fixture(scope="module")
 def docling_parser() -> DoclingParser:
     """One parser for all real-Docling tests: loading its models takes about ten seconds."""
-    pytest.importorskip("docling")
+    needs_package("docling")
     if not DOCLING_MODELS_DIR.exists():
-        pytest.skip("Docling's models are not downloaded")
+        pytest.skip("needs Docling's models, which are not downloaded")
     return DoclingParser()
 
 
 def make_image_only_pdf(path: Path, pages: int) -> Path:
     """A PDF whose pages are pictures of big words and have NO text layer: a scan."""
-    image_module = pytest.importorskip("PIL.Image")
-    font_module = pytest.importorskip("PIL.ImageFont")
-    draw_module = pytest.importorskip("PIL.ImageDraw")
+    needs_package("PIL")
+    from PIL import Image as image_module
+    from PIL import ImageDraw as draw_module
+    from PIL import ImageFont as font_module
+
     images = []
     for _ in range(pages):
         image = image_module.new("RGB", (1000, 400), "white")

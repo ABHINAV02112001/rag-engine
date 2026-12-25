@@ -19,6 +19,7 @@ from eval.experiments.bakeoff_parsers import DoclingParser
 from src.common.types import PageText
 from src.ingestion.corpus import CorpusDocument
 from src.ingestion.pdf_text import ExtractionError
+from tests.conftest import needs_package
 from tests.test_ingestion_chunking import WordEncoder, table
 from tests.test_ingestion_chunking import words as numbered_words
 
@@ -153,7 +154,10 @@ def test_every_golden_evidence_page_is_a_page_named_in_the_golden_answer_keys() 
     assert all(e.page in keys[(e.workspace, e.document)] for e in golden)
 
 
-@pytest.mark.skipif(not FINANCEBENCH_SOURCE.exists(), reason="FinanceBench source not downloaded")
+@pytest.mark.skipif(
+    not FINANCEBENCH_SOURCE.exists(),
+    reason="needs FinanceBench's own questions file, not in the repository (see eval/sources.md)",
+)
 def test_every_financebench_evidence_page_is_a_page_named_in_our_answer_keys() -> None:
     """Catches the 0-based to 1-based shift being applied wrongly in either place."""
     keys = answer_key_pages(["eval-financebench"])
@@ -277,7 +281,7 @@ def test_a_parse_is_disturbed_only_when_other_programs_used_the_computer(
 
 
 def test_the_cpu_monitor_takes_samples_while_it_runs() -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import CpuMonitor
 
     with CpuMonitor(interval=0.05) as monitor:
@@ -410,7 +414,7 @@ def fake_documents(tmp_path, names):
 def test_resuming_a_parse_does_not_parse_finished_documents_again(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import PARSERS, load_timing, parse_phase
     from src.common.types import ParsedDocument
     from src.ingestion.cache import ParseCache
@@ -445,7 +449,7 @@ def test_resuming_a_parse_does_not_parse_finished_documents_again(
 def test_a_document_that_cannot_be_read_is_reported_and_the_rest_carry_on(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import PARSERS, parse_phase
     from src.common.types import ParsedDocument
     from src.ingestion.cache import ParseCache
@@ -628,11 +632,9 @@ def test_the_pypdf_parser_can_warm_up_quietly(capsys: pytest.CaptureFixture[str]
 def test_the_pymupdf4llm_parser_warms_up_without_printing_its_advertisement(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import importlib.util
 
-    # find_spec does not import the library: importing it here would print the advertisement
-    if importlib.util.find_spec("pymupdf4llm") is None:
-        pytest.skip("pymupdf4llm is not installed")
+    # needs_package does not import the library: importing it here would print the advertisement
+    needs_package("pymupdf4llm")
     from eval.experiments.bakeoff_parsers import PyMuPDF4LLMParser
 
     parser = PyMuPDF4LLMParser()
@@ -643,7 +645,7 @@ def test_the_pymupdf4llm_parser_warms_up_without_printing_its_advertisement(
 
 
 def test_free_memory_is_a_positive_number_of_gb() -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import free_memory_gb
 
     assert 0 < free_memory_gb() < 100_000
@@ -741,7 +743,7 @@ def test_an_unknown_parser_cannot_be_retimed() -> None:
 def test_the_library_is_warmed_up_once_before_the_first_document_is_timed(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import PARSERS, load_timing, parse_phase
     from src.common.types import ParsedDocument
     from src.ingestion.cache import ParseCache
@@ -823,7 +825,7 @@ class FakeConverter:
 
 
 def batched_parser(converter, batch_pages=25):
-    pytest.importorskip("docling_core")
+    needs_package("docling_core")
     parser = DoclingParser(batch_pages=batch_pages)
     parser._converter = converter
     return parser
@@ -994,7 +996,7 @@ def test_the_three_checked_documents_include_a_forced_boundary_and_the_real_batc
 
 
 def test_the_cpu_monitor_also_measures_memory() -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     from eval.bakeoff import CpuMonitor
 
     with CpuMonitor(interval=0.05) as monitor:

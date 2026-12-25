@@ -26,6 +26,7 @@ from eval.experiments.rerank import (
     rerank_search,
 )
 from src.retrieval.vector import SearchHit
+from tests.conftest import needs_package
 from tests.test_retrieval_vector import MODEL, blend, unit
 from tests.test_retrieval_vector import store as store_chunks
 
@@ -345,12 +346,13 @@ class FakeModel:
 
 
 def bge_scorer(batch_size: int = 16):
-    pytest.importorskip("torch")
+    needs_package("torch")
     model = FakeModel()
     return rerank.BgeScorer(model, cls_id=0, sep_id=2, pad_id=1, batch_size=batch_size), model
 
 
 def test_the_scorer_lays_a_pair_out_with_four_special_tokens_and_pads_the_rest() -> None:
+    needs_package("torch")
     import torch
 
     scorer, model = bge_scorer()
@@ -393,7 +395,8 @@ def test_the_scorer_refuses_a_pair_longer_than_the_model_can_read() -> None:
 def test_a_model_that_is_not_in_the_local_cache_gives_a_clear_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    transformers = pytest.importorskip("transformers")
+    needs_package("transformers")
+    import transformers
 
     def missing(*args, **kwargs):
         raise OSError("not in the cache")
@@ -409,7 +412,7 @@ def test_a_model_that_is_not_in_the_local_cache_gives_a_clear_error(
 
 @pytest.mark.skipif(
     os.environ.get("RERANKER_REAL_TEST") != "1",
-    reason="loads the 1.1 GB model; set RERANKER_REAL_TEST=1 to run it",
+    reason="needs the 1.1 GB reranker model; set RERANKER_REAL_TEST=1 to run it",
 )
 def test_the_real_model_ranks_a_relevant_passage_above_an_unrelated_one() -> None:
     reranker = rerank.load_bge_reranker()

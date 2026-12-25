@@ -42,6 +42,7 @@ from src.generation.llm import LLMError, LLMResult
 from src.ingestion.cache import text_sha256
 from src.ingestion.chunking import EMBEDDING_MODEL
 from src.ingestion.embedder import LARGE_EMBEDDING_MODEL, META_EMBEDDING_MODEL, EmbeddingResult
+from tests.conftest import needs_package
 from tests.test_eval_judge import FakeInvoke
 from tests.test_ingestion_chunking import WordEncoder
 from tests.test_retrieval_vector import blend, unit
@@ -749,7 +750,7 @@ def test_the_full_retrieval_only_vector_run_reproduces_row_1() -> None:
     """
     runs = full_retrieval_only_runs()
     if not ROW_1_SCORE_FILE.exists() or not runs:
-        pytest.skip("needs Row 1's score file and a full retrieval-only run (local files)")
+        pytest.skip("needs saved score files from eval/results/, not in the repository")
     row_1 = json.loads(ROW_1_SCORE_FILE.read_text(encoding="utf-8"))
     rerun = json.loads(runs[-1].read_text(encoding="utf-8"))
     for report in (row_1, rerun):
@@ -1101,7 +1102,7 @@ def test_the_latency_summary_gives_the_median_the_slowest_and_the_mean() -> None
 
 
 def test_peak_memory_is_the_process_peak_from_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("psutil")
+    needs_package("psutil")
     measured = run_module.peak_memory()
     assert measured["peak_memory_bytes"] > 10_000_000
     assert measured["peak_memory_source"].startswith("psutil")
@@ -2149,7 +2150,8 @@ def test_the_control_dry_run_counts_ten_passages_and_sends_nothing(control, tmp_
     assert "cap $0.65" in out and "nothing was sent" in out
     assert FakeCitedAnswerLLM.instances == 0 and JUDGE_SEEN == []
     assert not out_dir.exists()
-    assert main(control_args(out_dir, "full", "--dry-run")) == 0
+    baseline = str(control_baseline_file(tmp_path))  # the real one is not in the repository
+    assert main(control_args(out_dir, "full", "--dry-run", "--row10-file", baseline)) == 0
     assert "cap $2.00" in capsys.readouterr().out
 
 

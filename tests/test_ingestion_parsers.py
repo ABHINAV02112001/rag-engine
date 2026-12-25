@@ -16,6 +16,7 @@ from src.ingestion.parsers import (
     read_document,
 )
 from src.ingestion.pdf_text import PypdfParser
+from tests.conftest import needs_package
 from tests.pdf_fixtures import write_pdf
 
 TEXT = "A page with plenty of ordinary visible text on it."  # well over 20 visible characters
@@ -302,5 +303,5 @@ def test_the_evaluation_command_loads_no_heavy_library_until_a_rerank_run_asks_f
 
 
 def test_the_isolation_check_does_notice_a_bake_off_library_when_one_is_loaded() -> None:
-    pytest.importorskip("pymupdf")  # only meaningful where the bake-off libraries are installed
+    needs_package("pymupdf")  # only meaningful where the bake-off libraries are installed
     assert loaded_after("import pymupdf") == {"pymupdf"}
