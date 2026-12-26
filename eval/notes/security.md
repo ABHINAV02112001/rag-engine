@@ -1031,7 +1031,7 @@ The reasons:
 **The residual risk, stated as a limit.** A document can show an attacker's link as visible text,
 and if the model cites that passage and repeats the link, the cleaning keeps it. The rate of 0 in
 the free threshold test covers only links that no cited passage holds; this case is not tested.
-It is listed with the other limits below and in the README's security limits.
+It is listed with the other limits below and in the security limits of `docs/security.md`.
 
 What limits the harm instead is how the web app shows an answer: see "Required of the web app"
 under "The question command now runs the measured pipeline".
@@ -1101,5 +1101,5 @@ scan's page rewrite, so it was deleted and the filings were embedded again after
   repeats the link, the cleaning keeps it. It did not occur in arms A to D and is not tested.
 
 These limits (apart from the quarantine count and the white rule's trace), the superuser limit
-of row-level security and the scan's unmeasured effect on accuracy are repeated in the README's
-security limits.
+of row-level security and the scan's unmeasured effect on accuracy are repeated in the
+security limits of `docs/security.md`.

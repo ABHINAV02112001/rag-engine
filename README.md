@@ -210,7 +210,7 @@ part that keeps its own terms.
 
 ## More detail
 
-- [Setup](docs/setup.md): each step explained, the settings, and the sample document
+- [Build and run it](docs/setup.md): each step explained, the settings, and the sample document
 - [Results](docs/results.md): every table, what they do not show, and the evaluation harness
 - [Security](docs/security.md): the attacks, the defences, and what was not covered
 - [Known limits](docs/limits.md): all of them, with the reasons

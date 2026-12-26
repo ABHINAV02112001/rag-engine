@@ -1,5 +1,8 @@
 # Evaluation
 
+This page covers running the tests and the evaluation, storing the evaluation documents, asking a
+question from the command line, and how each file type is read.
+
 ## Check the code and run the evaluation
 
 With the first five steps of [Build and run it](setup.md#build-and-run-it) done:

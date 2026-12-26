@@ -1,5 +1,7 @@
 # How it works
 
+This page covers how the web app shows answers and how it keeps visitors apart.
+
 ## How answers are shown
 
 - **Everything is plain text.** Answers, passages and file names come from a model or from someone's
