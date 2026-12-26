@@ -1,5 +1,8 @@
 """Add a full-text index on the chunk text, for keyword search.
 
+Kept only to reproduce row 5 (hybrid search, dropped: eval/notes/retrieval.md). The app never
+searches with this index, though Postgres still updates it whenever a chunk is stored.
+
 One index is created and nothing else changes: no column is added and no row is rewritten or
 touched. It is an index on the expression to_tsvector('english', text), so the search vectors are
 kept inside the index and not in a new column. Keyword queries must use exactly that expression

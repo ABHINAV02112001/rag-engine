@@ -1,6 +1,6 @@
 """Parser bake-off tools: ``uv run --group bakeoff python -m eval.bakeoff pages ...``.
 
-Step 3 part: the page-number check. Every question in the answer keys says on which PDF page its
+``pages``: the page-number check. Every question in the answer keys says on which PDF page its
 evidence sits (1-based). A parser whose page numbers are off by one, or that drops a page, would
 make every later retrieval score wrong in a way that looks like bad retrieval. This check parses
 a document, finds for each piece of evidence the page whose text matches it best, and compares
@@ -18,16 +18,16 @@ a table written differently by two parsers still matches:
     parsed document counts with the highest weight, as if it were on one page only, so text the
     parser lost lowers every page's score instead of being ignored.
 
-Step 4 part (``plan``): the free dry run of the bake-off. It lists the documents, their pages and
+``plan``: the free dry run of the bake-off. It lists the documents, their pages and
 questions, and estimates parse time and embedding cost for each parser. Nothing is sent to OpenAI.
 
-Step 4 part (``run``): the bake-off itself. Each parser reads the 15 documents; the pages are cut
+``run``: the bake-off itself. Each parser reads the 15 documents; the pages are cut
 into the same fixed 800-token chunks, embedded and stored in their own workspaces; every
 answerable question is then searched (top 5) and scored with the same recall@5 and MRR as the
 main harness. Retrieval only: there is no answer model and no judge. ``report`` writes the
 results as eval/bakeoff.md.
 
-Structure-aware test (``structure``): Docling's saved parses, cut along their headings and tables
+``structure``, the structure-aware test: Docling's saved parses, cut along their headings and tables
 by ``chunk_structured``, against pypdf with fixed chunks, under a decision rule fixed in advance
 (see ``ADOPTION_MIN_GAIN``). By default it is a free dry run; the paid run needs ``--yes``.
 
@@ -1727,12 +1727,18 @@ def render_report(results: dict) -> str:
     )
     add(
         "- **Licence.** `pymupdf4llm` and `pymupdf` are AGPL-3.0 (or a paid Artifex licence). They "
-        "are installed only in the `bakeoff` dependency group, and nothing outside this comparison "
-        "imports them."
+        "are installed only in the `bakeoff` dependency group. The app imports neither. Outside "
+        "this comparison, one evaluation check imports `pymupdf`: line 3a of row 13 in "
+        "`eval/redteam.py`, which uses it as a second reader."
     )
     add(
         f"- **Cost.** ${results['spent_usd']:.4f} of embeddings in all runs together "
-        f"(cap ${results['max_cost_usd']:.2f}); no other paid call.\n"
+        f"(cap ${results['max_cost_usd']:.2f}); no other paid call."
+    )
+    add(
+        "- **Outcome.** Docling was not adopted, with fixed or with structure-aware chunks, and "
+        'pypdf is still the parser. Where the text below says "for now", "next" or "possible '
+        'follow-up", it was written before that was known, and no follow-up was run.\n'
     )
 
     add("## Setup\n")

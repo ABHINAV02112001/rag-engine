@@ -73,7 +73,8 @@ class PypdfParser:
     name = f"pypdf {importlib.metadata.version('pypdf')} reader {READER_VERSION}"
 
     def warm_up(self) -> None:
-        """Read one tiny page, so the first real document is not timed with first-use costs."""
+        """Read one tiny page, so the first real document is not timed with first-use costs.
+        Kept only for the parse times in eval/bakeoff.md; the app does not call it."""
         import io
 
         from pypdf import PdfWriter

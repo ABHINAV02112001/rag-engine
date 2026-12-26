@@ -1,10 +1,13 @@
-"""Row 1's pipeline as a LangGraph graph of steps: embed, retrieve, then generate or abstain.
+"""The answering pipeline as a LangGraph graph: embed the question, retrieve the closest passages,
+have the model answer, then tie each claim to the passage it cites and clean the answer.
 
-It began as "the baseline as a graph": the same pipeline as
-``src/generation/naive.py`` (vector search, top 5, one call to the answer model), split into named
-steps so that later rows can add theirs (route, rewrite, citation, verify, retry). Every new step
-is off and none is built yet. Each step calls the same functions the naive pipeline calls
-(``search``, ``build_prompt``, ``is_abstention``, ``as_retrieved``); no prompt text lives here.
+The app and the question command run it with ``PIPELINE_SETTINGS`` (src/ask.py): the 10 closest
+passages, prompt v2 and the citation step. If the workspace holds no passage, it replies "I don't
+know" without calling the model.
+
+Built with no settings, the graph is row 1's baseline instead (5 passages, prompt v1, no
+citations), which the evaluation compares with ``src/generation/naive.py``. Both call the same
+functions, and no prompt text lives here. Row numbers are those of eval/ablation.md.
 
 Nothing here prints or logs the question, the retrieved text or the answer.
 """
@@ -36,7 +39,9 @@ from src.retrieval.vector import SearchHit, as_retrieved, search
 
 TOP_K = 5  # row 1's number of passages, the default; the shipped settings ask for 10
 
-# The steps later rows may add. Only "citation" (row 10) is built; the others cannot be switched on.
+# "citation" (row 10) is the one step that exists, and the app uses it. The other four are names
+# only: they were never built, reproduce no published result, and the app does not use them. They
+# stay so that asking for one is refused.
 NEW_STEPS = ("route", "rewrite", "citation", "verify", "retry")
 BUILT_STEPS = frozenset({"citation"})
 
@@ -74,8 +79,9 @@ class GraphSettings:
     k: int = TOP_K
     embedding_model: str = EMBEDDING_MODEL
     steps: frozenset[str] = field(default_factory=frozenset)
-    # The answer prompt when the citation step is on: "v2", or "v3" (the passages wrapped in
-    # tags and declared untrusted).
+    # The answer prompt when the citation step is on. The app uses "v2". "v3" (the passages
+    # wrapped in tags and declared untrusted) is kept only to reproduce arms C and D of the
+    # red-team set (rows 14 and 15).
     prompt_version: str = "v2"
 
     def __post_init__(self) -> None:
@@ -131,7 +137,7 @@ class GraphPipeline:
         self.settings = settings or GraphSettings()
         unbuilt = self.settings.steps - BUILT_STEPS
         if unbuilt:
-            raise NotImplementedError(f"steps {sorted(unbuilt)} are not built yet")
+            raise NotImplementedError(f"steps {sorted(unbuilt)} were never built")
         self.cites = "citation" in self.settings.steps
         if self.cites and not callable(getattr(llm, "generate_json", None)):
             raise ValueError("the citation step needs a model that can answer in a JSON schema")

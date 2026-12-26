@@ -3,7 +3,8 @@
 Every search is limited to ONE workspace and ONE embedding model, and both are required
 arguments, so a caller cannot forget the filter. Vectors from different embedding models are
 never compared with each other. This is exact search (no approximate index), which is fast
-enough for tens of thousands of chunks and gives the same answer every time.
+enough for tens of thousands of chunks and gives the same answer every time. The app asks for the
+10 closest chunks; the default of 5 is row 1's (eval/ablation.md).
 
 Nothing here prints or logs chunk text or the query.
 """
@@ -31,7 +32,7 @@ class SearchHit:
     # The headings above the chunk, outermost first. Empty for PDFs and for files without
     # headings. Formats without pages are cited by this instead of by page.
     section: tuple[str, ...] = ()
-    source_format: str = "pdf"  # pdf, markdown, text, html or docx
+    source_format: str = "pdf"  # pdf, markdown, text, html, docx or csv
 
 
 def search(

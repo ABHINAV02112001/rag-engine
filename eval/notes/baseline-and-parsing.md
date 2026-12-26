@@ -10,7 +10,7 @@ lost when the PDFs are read. The summary table of every row is in
 
 | Part | Value |
 | --- | --- |
-| Code | commit `a8f4b83` (the score file records it, with no uncommitted changes). The `phase-1` tag will sit on a later commit that only adds judge-cost recording, which changes no score and no cache key |
+| Code | commit `a8f4b83` (the score file records it, with no uncommitted changes). The `phase-1` tag sits on a later commit that only adds judge-cost recording, which changes no score and no cache key |
 | Run date | 2026-11-29 |
 | Parsing | `pypdf` plain text per page. No layout, no tables |
 | Chunking | fixed windows of 800 tokens with 100 tokens of overlap (`cl100k_base` tokenizer) |
@@ -54,9 +54,9 @@ lost when the PDFs are read. The summary table of every row is in
   top 5 passages.
 - **Faithfulness is the weak spot.** Of 119 judged answers, 28 were correct but not supported
   by the passages (64 were correct and supported, 13 wrong but supported, 14 wrong and
-  unsupported). The model may be answering from memory, or the judge may be strict. The judge
-  has not been compared with human labels yet (planned for later), so treat faithfulness as a
-  first reading.
+  unsupported). The model may be answering from memory, or the judge may be strict. When
+  this was written the judge had not been compared with human labels. It has been since, and it
+  failed: see [the judge calibration](answers.md#result-of-the-judge-calibration-fails-both-pass-marks).
 - **Abstention works on unanswerable questions** (8 of 8), but the sample is small.
 
 ### Cost
@@ -80,7 +80,7 @@ at a time, from a laptop. It is a mean of 1.41 seconds, and does not include the
   an answer cache, so reruns of the same setup reproduce these numbers for free, on a machine
   that has the saved answers (they are git-ignored).
 - Page numbers come from `pypdf`, and ligatures such as "ti" are sometimes dropped from the
-  text. Parsing is a later topic.
+  text. Other parsers were compared later, in rows 2 and 3, and `pypdf` was kept.
 - The golden set has 47 questions, so its scores move in steps of about 2 points. FinanceBench
   has 150, so a difference of a few points between rows is within noise.
 - The run used the answer keys as committed. None was changed or corrected afterwards.

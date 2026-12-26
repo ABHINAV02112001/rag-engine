@@ -1,4 +1,5 @@
-"""Which PDFs belong to which workspace.
+"""Which PDFs belong to which evaluation workspace. Kept to load the 87 documents behind the
+197 evaluation questions; the app does not use it.
 
 The two question sets under eval/ each list their source documents in a ``documents`` section.
 This module reads that list. It does not import anything from ``eval``.

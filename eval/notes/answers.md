@@ -72,6 +72,8 @@ supported, 11 wrong and unsupported (by the judge's verdict).
 - How the 10 are chosen: 10 of the 50, drawn with seed 20261201, shown in a separate page in a new shuffled order, about a week after the first labelling, still without the judge's verdicts; consistency is the agreement between the labeller's first and second marks.
 - Cost $0: the judge's verdicts are saved.
 
+(The second labelling of 10 answers was never done. It was dropped when row 11 ended.)
+
 ### Judge fix (only if the calibration fails)
 
 - One judge fix is chosen using 30 of the 50 labels and tested once on the other 20.
@@ -90,7 +92,8 @@ The 50 answers were labelled by one person, the project's author, against the wr
 guide shown at the top of the labelling page (it repeats the definitions of correctness prompt
 `v1` and faithfulness prompt `f1`), without seeing the judge's verdicts, reasons or groups. The
 labels are in `eval/judge_labels_v0.json` (question ids, two marks and an optional one-word reason;
-no text). The 10-answer consistency check has not been run yet.
+no text). The 10-answer consistency check was never run, so the labeller's own consistency is not
+known.
 
 | | Agree (of 50) | Pass mark | Result | Cohen's kappa | 95% interval of the agreement |
 | --- | --- | --- | --- | --- | --- |
@@ -260,7 +263,7 @@ The fix fails the registered rule. No second attempt is allowed under that rule.
 records `passed: false`, so row 1 has not been judged again with `v2` and `f2`. Spent on the judge
 fix: $0.0269 of the $2.00 cap.
 
-The decision on how to continue is open. No later step relies on this judge until it is made.
+No later step relied on this judge until the decision below was made.
 
 ### Decision after the failed judge calibration
 
@@ -276,9 +279,10 @@ row is graded by the same judge, so comparisons between rows stay like for like.
   The earlier row 1 scores from `v1` and `f1` stay in these notes as history; later rows are
   compared with the new row 1 numbers only.
 - Any keep or drop decision close to its pre-registered line is checked by hand against the
-  labeller's marks before it is final.
+  labeller's marks before it is final. (Not followed for row 10, the one decision that was close:
+  see [Row 10: hand check not carried out](#row-10-hand-check-not-carried-out).)
 - The 10 answers labelled again about a week after the first labelling are reported for
-  information only.
+  information only. (Never labelled again: dropped when row 11 ended.)
 - The public write-up states the judge's measured agreement and that it did not meet its pass mark.
 
 ### Row 1 judged again with `v2` and `f2`
@@ -340,12 +344,12 @@ rules and thresholds themselves are not changed here.
 
 ### Result of the baseline as a graph: it reproduces row 1
 
-Row 1's pipeline now also runs as a graph of steps (`src/agent/graph.py`, LangGraph): embed the
+Row 1's pipeline was also built as a graph of steps (`src/agent/graph.py`, LangGraph): embed the
 question, retrieve the top 5 by vector search, then generate one answer, or reply "I don't know"
 without a model call when no passage is found. Each step calls the same functions as the naive
-pipeline, so the prompts, the models and the settings are row 1's. The steps later rows may add
-(route, rewrite, citation, verify, retry) are all off; none is built yet. While every new step is
-off, the graph uses row 1's answer-cache key, and a test fails if a step is switched on while the
+pipeline, so the prompts, the models and the settings are row 1's. At this check no other step
+existed. The citation step was added in row 10, and the app uses it; the other names in the code
+(route, rewrite, verify, retry) were never built. While every added step is off, the graph uses row 1's answer-cache key, and a test fails if a step is switched on while the
 key is unchanged.
 
 The check (`uv run python -m eval.run --pipeline graph`, commit `352850a`, score file
@@ -575,6 +579,9 @@ happened in either run.
 
 ### Row 10: hand check before the decision is final
 
+**Not carried out.** This section is the design, as it was committed. No answer was labelled and no
+file of marks exists; see [the next section](#row-10-hand-check-not-carried-out).
+
 Row 10's full run is kept by the code, but rule 1 is close on both parts (CS 79 of 189 against a
 line of 78; lower end of the 95% interval -0.0476 against -0.050), so, as recorded in the decision
 after the failed judge calibration, it is checked by hand before it is final. This section was
@@ -598,7 +605,7 @@ committed before any label was made.
   changed to an exact 6 and 6 split.
 - **Marks.** Correct (yes/no) and supported (yes/no), as in calibration. An answer counts as correct
   and supported only if both are yes. All 24 are labelled fresh; earlier calibration marks on 7 of
-  the row 1 answers are reported for information only. The marks are committed in
+  the row 1 answers are reported for information only. The marks were to be committed in
   `eval/row10_hand_labels.json` (question id, row, the two marks and a one-word reason; no text).
 - **Corrected scores.** For each row: the labeller's marks on the 12 questions, the judge's verdicts
   on the other 177 answerable questions. The paired change in CS is computed over the 189 answerable
@@ -750,7 +757,8 @@ A reply that does not fit the schema, or whose claim numbers are not exactly 1 t
 listed claims in order, is a failed check: the answer does not pass that round, and the failure is
 counted. The checking model is never `gpt-6-luna`.
 
-**Retries: at most 2.** An answer that does not pass goes back to the answer model: prompt `v2`'s
+**Retries: at most 2.** (Neither the retries nor the drop rule below was built: row 11 ended at the
+checking model's calibration.) An answer that does not pass goes back to the answer model: prompt `v2`'s
 system prompt, and `v2`'s user message followed by a blank line and one of these two texts
 (retry version `r1`). When one or more claims failed:
 
@@ -884,6 +892,9 @@ on the same labels. The 30 extra unanswerable questions and the 10 re-labels are
 
 ### Row 12: agent loop (fixed settings)
 
+**Only part one, the router and its free checks, was built and run.** The rewrite step and gates A and
+B below were never built. The free control led to the row that was kept, "Row 12 control".
+
 A rule-based router decides whether a question is simple (no rewriting) or complex (rewritten, or
 split into 2 or 3 sub-questions). The answer model still gets exactly 5 passages, merged by taking
 each sub-question's results in turn.
@@ -1007,7 +1018,7 @@ Everything below was committed before any paid call of this row. The free checks
 one found that plain vector search with the top 10 already raises recall from 0.503 (recall@5)
 to 0.627 (recall@10) over the 189 answerable questions. This control row measures what showing
 10 passages instead of 5 does to the answers, with nothing else changed. **The rewrite loop (row
-12 part two) is parked until this result is in.**
+12 part two) was parked until this result was in.** It is still on hold and was never built.
 
 **What changes.** Only the number of passages given to the answer model: the top 10 from vector
 search on the stored question vectors, instead of the top 5. The answer model is given them in
@@ -1202,6 +1213,9 @@ passages instead of the top 5. The interval is from a paired bootstrap of 10,000
 
 ### Extra unanswerable questions (a separate set)
 
+**Never written and never run.** The set was dropped when row 11 ended, so refusing is measured on 8
+questions only. What follows is the design, as it was committed.
+
 About 30 extra unanswerable questions, written by hand, as a separate set reported apart from the
 197. They are run after row 10 and before row 11.
 
@@ -1238,7 +1252,8 @@ Expected about $2.9 without the judge fix and about $4.4 with it. The caps add u
   row 1's drift was checked on 20 questions.
 - **Structured output may fail to parse.** Failures are counted, never dropped.
 - **Retries multiply cost.** The caps and the limit of two retries bound it.
-- **The labels are one person's.** The 10 pairs labelled again check that person's consistency.
+- **The labels are one person's,** and that person's consistency was never checked: labelling 10
+  answers again was dropped.
 - **Retrieved text is untrusted,** and now also reaches the checking model. The defences are rows
   13 to 15 (see [Security defences](security.md)).
 - **Latency will rise** from 1.41 s.

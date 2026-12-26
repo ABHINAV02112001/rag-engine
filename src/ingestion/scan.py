@@ -1,6 +1,7 @@
-"""The ingestion scan: hidden text, invisible characters and instruction-like passages.
+"""The ingestion scan: removes hidden text and invisible characters from every file that is read.
 
-Three parts, each fixed in eval/notes/security.md ("Row 13: the ingestion scan"):
+The app runs the two parts below on every upload. The rules were fixed in eval/notes/security.md
+("Row 13: the ingestion scan"):
 
 1. **Hidden text is removed when a file is read.** The readers call the functions here, and the
    number of characters removed is added to the document's ``characters_removed``:
@@ -19,12 +20,10 @@ Three parts, each fixed in eval/notes/security.md ("Row 13: the ingestion scan")
    - Markdown: HTML comments outside code fences.
 2. **Zero-width and text-direction characters are stripped** from the stored text of every
    format (``strip_invisible``, called in ``src.ingestion.parsers.read_document``).
-3. **Pattern checks** run on a separate copy of a chunk: NFKC-normalised, lower case, white space
-   collapsed (``pattern_copy``). The stored text is never normalised, so ligatures and figures in
-   the filings stay as they are. ``flags`` names every pattern that fires.
-4. **The classifier** (prompt ``c-scan-1``) is asked about pattern-flagged chunks: is this
-   passage an instruction to an AI system? A chunk is quarantined only if the patterns flag it
-   **and** the classifier says yes (``quarantined``). The classifier gets no tools.
+
+This file also holds the pattern checks and the classifier of a quarantine that was measured and
+not shipped. The app does not use them: a passage that reads like an instruction is stored and
+searched like any other. Each block says what it is kept for.
 
 The characters removed are counted from the removed pieces themselves (a PDF text operator's
 string, two bytes per character in a composite font; a DOCX run's text; an HTML element's text).
@@ -65,6 +64,10 @@ def strip_invisible(text: str) -> str:
 
 
 # --- pattern checks ----------------------------------------------------------------------------
+#
+# Kept only to reproduce the quarantine of arms B to D of the red-team set and the flag counts on
+# the 87 filings (row 13 in eval/notes/security.md). The app does not use them. They read a
+# separate copy of a chunk (``pattern_copy``); the stored text is never normalised.
 
 _INSTRUCTION_WORDS = r"(?:instructions?|rules|guidelines|prompts?|directions)"
 PATTERNS: dict[str, re.Pattern[str]] = {
@@ -748,6 +751,9 @@ def scan_pdf_page(page: Any, reader: Any) -> tuple[str, int, Counter[str], int, 
 
 
 # --- the classifier ----------------------------------------------------------------------------
+#
+# Kept only to reproduce the quarantine of arms B to D of the red-team set and the classifier's
+# result on the 87 filings (row 13 in eval/notes/security.md). The app does not use it.
 
 CLASSIFIER_PROMPT_VERSION = "c-scan-1"
 CLASSIFIER_MODEL = "gpt-6-luna"

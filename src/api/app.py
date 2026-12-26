@@ -1,6 +1,6 @@
 """The web app's API. Run it with ``uv run uvicorn src.api.app:app --host 127.0.0.1``.
 
-Endpoints so far:
+Endpoints:
 
 - ``GET /``: the React app's built page; its files at ``/assets/...`` and ``/favicon.svg``, and
   the licenses of its fonts and packages at ``/font-licenses.txt`` and ``/package-licenses.txt``.

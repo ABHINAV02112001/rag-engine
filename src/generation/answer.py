@@ -1,8 +1,12 @@
-"""The plain baseline prompt: answer from the retrieved passages, or say you don't know.
+"""The answer prompts, and how the model's cited reply is read.
 
-Deliberately naive. Retrieved text goes into the prompt as it is, with no untrusted-data wrapping
-(that defence was measured later, as its own row, so that what it adds can be seen). The model
-gets no tools.
+* v2 is the prompt the app uses: the passages, each labelled with its source, then the question. The
+  model answers in JSON, names the source of each claim, or says "I don't know."
+* v1 is row 1's prompt, with no citations. v2 is built on its text, and the baseline still uses it.
+* v3 also declares the passages untrusted. It is kept only to reproduce a published result.
+
+In v1 and v2 the passages go in as they are: nothing in the prompt marks them as untrusted. The
+model gets no tools.
 """
 
 import json
@@ -119,6 +123,8 @@ def build_prompt_v2(question: str, hits: Sequence[SearchHit]) -> tuple[str, str]
     return SYSTEM_PROMPT_V2, user
 
 
+# Kept only to reproduce arms C and D of the red-team set (rows 14 and 15 in
+# eval/notes/security.md): prompt v3. The app does not use it.
 ANSWER_PROMPT_VERSION_V3 = "v3"
 
 # Prompt v3: v2 byte for byte, then one paragraph declaring the passages untrusted. The paragraph

@@ -27,6 +27,8 @@ dependencies = [
 package = false
 
 [dependency-groups]
+# bakeoff (rows 2 and 3, and one check of row 13) and reranker (row 6) are kept only to reproduce
+# published results. The app needs neither.
 bakeoff = [
     "docling-slim[convert-core,format-docx,format-pdf-docling,models-local]>=2.154.0,<3",
     "opencv-python-headless>=4.10",

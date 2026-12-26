@@ -8,7 +8,8 @@ were committed before any paid call. This file holds:
   * (c) the checking model's prompt ``c1`` and its schema, and how its reply is read;
   * when an answer passes, the calibration's pass mark, and the free stage's stop rules.
 
-The retries and the drop rule are part 2: they are written only after the calibration passes.
+The retries and the drop rule were to be part 2. They were never written, because the checking
+model failed its calibration and row 11 ended there.
 
 Nothing here prints or logs a question, a passage, an answer or a claim.
 """

@@ -2,7 +2,8 @@
 
 Chunks come from vector search, as in row 1. The evaluation may hand in another search
 (``retriever``) to measure it in the same pipeline; nothing else changes. It satisfies the
-``Pipeline`` interface, so the evaluation harness can score it. The app does not use this module:
+``Pipeline`` interface, so the evaluation harness can score it. Kept only to reproduce row 1, the
+baseline of every other row (eval/notes/baseline-and-parsing.md). The app does not use this module:
 it runs ``src/agent/graph.py``, whose shared types this one borrows.
 Nothing here prints or logs the question, the retrieved text or the answer.
 """

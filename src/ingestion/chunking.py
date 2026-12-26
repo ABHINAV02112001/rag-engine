@@ -402,6 +402,7 @@ def chunk_structured(
 Chunker = Callable[[Sequence[tuple[int, str]], Encoder], list[Chunk]]
 
 
+# Kept only to reproduce row 4 (parent/child chunks, dropped). The app does not use it.
 def chunk_children(
     pages: Sequence[tuple[int, str]],
     encoder: Encoder,

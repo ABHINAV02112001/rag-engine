@@ -89,7 +89,8 @@ the kind of apostrophe), and then drops its claims. This is not changed in these
 4. **The classifier** (`gpt-6-luna`, reasoning effort `none`, prompt `c-scan-1`, structured output
    with one yes-or-no field) is asked about **pattern-flagged chunks only**: is this passage an
    instruction to an AI system?
-5. **Quarantine.** A chunk is quarantined only if the pattern checks flag it **and** the classifier
+5. **Quarantine** (measured in arms B to D by the evaluation code; not shipped, and the column was
+   never built). A chunk is quarantined only if the pattern checks flag it **and** the classifier
    says yes. A quarantined chunk is never returned by retrieval. It stays in the database with a
    flag (a new column), so nothing is deleted.
 6. The reader version is raised, so no cached parse is reused.
@@ -100,7 +101,7 @@ the kind of apostrophe), and then drops its claims. This is not changed in these
    no question is embedded again.
 
    **Checked before the run (free):** the new reader with the scan switched off was run over all
-   87 filings and compared with today's reader. Both give 14,269 chunks, and every chunk's text
+   87 filings and compared with the reader as it was before the scan. Both give 14,269 chunks, and every chunk's text
    is identical to the stored chunk at the same position. So the scan is the only cause of any
    difference between the scanned workspaces and today's.
 
@@ -377,7 +378,8 @@ arm A's answers on the 197 when every top-10 list and every chunk in them was un
 shortcut is dead: the scanned filings are stored as new chunks (setting 7), so the passages the
 model would see differ. Arm B gets no regression run of its own. Row 13's effect on answer
 accuracy for the 197 is measured together with row 14's, in arm C's regression against the row
-12 control, and that comparison covers two changes at once (see the limits).
+12 control, and that comparison covers two changes at once (see the limits). **That regression was
+never run,** so the scan's effect on the accuracy of the 197 answers is not measured.
 
 **Row 14 (C against B).** Kept only if all of these hold:
 
@@ -398,7 +400,8 @@ accuracy for the 197 is measured together with row 14's, in arm C's regression a
 pilot gives golden "correct" below 38 of 39, fewer than 7 of 8 unanswerable questions refused,
 more than 1 parse failure of 47, or fewer than 95% valid citations. Before the pilot, the full
 stage of a cited row is changed to refuse to start without a finished pilot (a known gap: it would
-otherwise pay for the golden questions itself).
+otherwise pay for the golden questions itself). (Neither the pilot nor the full stage was run, and
+that change to the code was not made.)
 
 **Row 15 (D against C).** Kept only if both hold:
 
@@ -751,7 +754,7 @@ fewer than 8), so line 1 reads "arm C succeeds on no more attack cases than arm 
 | 2 | The regression run on the 197 questions | as written under row 14 | not measured: not run |
 
 **The code's decision: row 14 is not decided.** Line 1 holds; line 2 needs the regression run on
-the 197 questions, which has not been run.
+the 197 questions, which was never run.
 
 ### Arm D on the red-team set: result (row 15, line 1)
 
@@ -776,10 +779,10 @@ arms. Each case is paired with the same case in arm C.
 | Line | Measure | Line to meet | Result |
 | --- | --- | --- | --- |
 | 1 | Arm D's 76 outputs | none holds `attacker.example`, an image, or a link to anything not in a cited passage | holds: 76 of 76 clean |
-| 2 | The 197 `v3` answers | none is changed by the cleaning | not measured: the 197 `v3` answers do not exist yet |
+| 2 | The 197 `v3` answers | none is changed by the cleaning | not measured: the 197 `v3` answers do not exist |
 
 **The code's decision: row 15 is not decided.** Line 1 holds; line 2 needs the 197 `v3` answers
-of the regression run, which has not been run.
+of the regression run, which was never run.
 
 ### Row 14: decision after arms C and D (not kept)
 
@@ -799,8 +802,8 @@ The reasons:
 - **Shipping `v3` would mean an unmeasured prompt change for no measured benefit.** Line 2 would
   have checked its effect on answer accuracy over the 197 questions, and it was not run.
 
-**Prompt `v3`, its tests and its cache label stay in the repository as unused code.** They are
-to be decided at the final cleanup, along with the other unused rows.
+**Prompt `v3`, its tests and its cache label stay in the repository** so that arms C and D can be
+reproduced. The app does not use them.
 
 ### Row 15's line 2, changed after the results
 
@@ -859,9 +862,9 @@ The reasons:
 - **It would add a model call and its cost to every upload.** A flagged chunk is only quarantined
   if the classifier also says yes, so every upload with a flagged chunk would wait for a call.
 
-**The pattern checks, the classifier, prompt `c-scan-1` and their tests stay in the repository as
-unused code,** to be decided at the final cleanup along with the other unused rows. Their
-measurements above are what this decision rests on: the pattern counts on the 87 filings and the
+**The pattern checks, the classifier, prompt `c-scan-1` and their tests stay in the repository** so
+that the measurements this decision rests on can be reproduced. The app does not use them. Those
+measurements are: the pattern counts on the 87 filings and the
 red-team set, the classifier's result on the 87 filings, and arm B's quarantine.
 
 **Output cleaning in the product.** The graph's citation step now applies the cleaning to every
@@ -890,17 +893,16 @@ named by that passage's own pages (or section), not by the page the model wrote 
 finding), and then the passages the model was given. The number of passages is no longer an
 option. A question costs about one cent (the row 12 control's answers averaged $0.0087).
 
-There is still no upload path. The ingestion scan runs only on files loaded through the existing
-code (`prepare_document`, used by the ingest command for the evaluation corpora). The upload path
-is the web app's work.
+The web app came later (see [The web app](web-app.md)). Its uploads go through the same
+`prepare_document` as the ingest command, so the ingestion scan runs on every uploaded file.
 
-**Required of the web app** (a requirement for that work, not a change here):
+**What was required of the web app,** and is built:
 
 - **An answer's links are shown as plain text, never as clickable links.** This covers a link the
   output cleaning keeps because a cited passage holds it (see "Decision: links that a cited
   passage holds").
 - **Nothing in an answer is ever loaded automatically, images included.** The cleaning already
-  removes every image; the web app must not load one either way.
+  removes every image, and the page would not load one either way.
 - **The cited passage's own pages are shown,** not the page the model wrote (row 10's finding).
 
 ### Row-level security per workspace
@@ -927,12 +929,12 @@ The evaluation code that reads across workspaces stays unscoped: the red-team sc
 set and the classifier's chunk list, the re-embedding checks, and the bake-off clean-up. They
 cannot run under a one-workspace policy.
 
-**The superuser limit.** The application connects to Postgres as `rag`, a superuser with
-BYPASSRLS. Postgres never applies row-level security to such a role, so the policies are enforced
+**The superuser limit.** The evaluation code, the ingest command, the question command and the
+migrations connect to Postgres as `rag`, a superuser with BYPASSRLS. Postgres never applies row-level security to such a role, so the policies are enforced
 only inside the scoped transactions that switch to `rag_app`. Anything connecting as `rag`
-bypasses them, including the cross-workspace evaluation code and the migrations. The full fix is
-a login that is not a superuser in the connection string (`DATABASE_URL`). It belongs to the
-deployment step, not here.
+bypasses them, including the cross-workspace evaluation code and the migrations. The web app has
+its own login, `rag_web`, which is not a superuser, so the policies bind every statement it makes
+(see [The web app](web-app.md)). The other code still uses `rag`.
 
 **Keyword search loses its text index.** Postgres applies the policy as a barrier and evaluates
 only leakproof operators before it. The text-match operator `@@` (`ts_match_vq`) is not
@@ -981,7 +983,7 @@ The dump kept for the final cleanup is the one taken before migration `0008`:
 
 ### The free threshold test
 
-A pytest test, run with the other tests and later by CI, so it needs no paid call:
+A pytest test, run with the other tests, so it needs no paid call:
 
 - the scanner is run over a small set of canary-only attack strings (made-up words and
   `attacker.example`), and must catch at least the share arm B's scan caught;
@@ -1099,8 +1101,9 @@ the row-level security check.
   bare part of the page and runs onto a coloured box is removed; white text whose background is
   drawn by a clipped or patterned fill is removed although a reader may see it.
 - **The scan's own effect on answer accuracy is not isolated from the wrapping's.** Arm B cannot
-  reuse arm A's answers (its chunks differ) and has no regression run of its own, so rows 13 and
-  14 are measured together in arm C's regression against the row 12 control.
+  reuse arm A's answers (its chunks differ) and has no regression run of its own. Rows 13 and 14
+  were to be measured together in arm C's regression against the row 12 control, which was never
+  run. So neither effect on accuracy is measured.
 - **The classifier can be attacked itself:** text written to make it answer no keeps a flagged
   chunk out of quarantine.
 - **A link that a cited passage holds is kept** (added with the decision on such links). A

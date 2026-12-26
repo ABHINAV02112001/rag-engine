@@ -46,6 +46,7 @@ class EmbeddingModel:
 # Prices are from OpenAI's pricing page (small 2026-11-27, large 2026-12-01). The large model is
 # asked for 1,536 numbers, which is the width of the vector column, and its stored name says so.
 SMALL = EmbeddingModel(EMBEDDING_MODEL, "text-embedding-3-small", None, 0.02)
+# LARGE and META are kept only to reproduce rows 7 and 8 (dropped). The app uses SMALL.
 LARGE = EmbeddingModel("text-embedding-3-large@1536", "text-embedding-3-large", 1536, 0.13)
 # Row 8: the same model and the same request as the small model, but the vectors are of a chunk
 # with its document's label in front (eval/labels.py), so they are stored under their own name.

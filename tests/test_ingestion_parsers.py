@@ -298,7 +298,8 @@ def test_importing_the_bake_off_code_itself_does_not_load_them_either() -> None:
 
 
 def test_the_evaluation_command_loads_no_heavy_library_until_a_rerank_run_asks_for_it() -> None:
-    # CI has no torch: importing eval.run (which knows about the reranker) must not need it.
+    # A plain `uv sync` installs no torch, so importing eval.run (which knows about the reranker)
+    # must not need it.
     assert loaded_after("import eval.run, eval.experiments.rerank") == set()
 
 

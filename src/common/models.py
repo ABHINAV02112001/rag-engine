@@ -38,6 +38,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 EMBEDDING_DIMENSIONS = 1536
 
 
+# Kept only to reproduce row 5 (hybrid search, dropped). The app does not use keyword search.
 # Keyword search runs on the chunk text through this Postgres text-search configuration. The
 # index below (migration 0005) is built on the expression, so a query must use the same one.
 TEXT_SEARCH_CONFIG = "english"

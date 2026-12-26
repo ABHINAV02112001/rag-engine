@@ -1,5 +1,8 @@
 """LangSmith tracing, switched on explicitly and only around the code that asks for it.
 
+Kept only for eval/trace_check.py, which makes one traced call. It reproduces no published result,
+and the app does not use it: neither the app nor any evaluation run is traced.
+
 A trace uploads prompts and answers to LangSmith's servers, so nothing here switches tracing on
 by itself. The library reads tracing switches from operating-system environment variables, and
 our ``Settings`` class does not export ``.env`` values to the environment, so ``LANGSMITH_TRACING``

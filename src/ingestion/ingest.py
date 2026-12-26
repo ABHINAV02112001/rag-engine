@@ -1,7 +1,10 @@
 """Embed and store the evaluation documents: ``uv run python -m src.ingestion.ingest``.
 
+The web app does not run this command, but its upload job (src/api/jobs.py) prepares and stores a
+file with the functions here.
+
 For each file: pick the reader and the way of cutting it from its extension (src/ingestion/
-formats.py: PDF, Markdown, plain text, HTML, DOCX), parse it, clean and check the text
+formats.py: PDF, Markdown, plain text, HTML, DOCX, CSV), parse it, clean and check the text
 (src/ingestion/parsers.py: scanned PDFs are rejected, what cleaning removed is counted), chunk
 it, embed the chunks with OpenAI, and store the document and its chunks in Postgres in ONE
 transaction (so a document is either fully stored or not at all). The file's format and, for
@@ -17,9 +20,10 @@ Safety:
     chunks never embedded before, for this workspace and model, are sent to OpenAI. A dry run
     reads the cache too, so its estimate is what a real run would spend.
 
-``--fill-counts`` is a separate job: it fills the lost-character counts of documents stored
-before those counts existed. It reads PDFs and writes three columns; it sends nothing to OpenAI
-and costs nothing (see ``fill_text_counts`` for the rules).
+``--fill-counts`` is a separate job that filled the lost-character counts of the documents stored
+before those counts existed. It is kept only because the table in eval/notes/baseline-and-parsing.md
+came from it, and the app does not use it. It finds nothing to fill today: ingestion always stores
+the counts, and rows stored by an earlier version of the reader are skipped.
 
 The console shows counts and document names only: never document text, and never a key.
 """
@@ -607,6 +611,9 @@ def print_result(result: IngestResult, *, dry_run: bool, max_cost_usd: float) ->
 
 
 # --- filling in the text counts of documents stored before they were recorded -----------------
+#
+# Kept only because the lost-character table in eval/notes/baseline-and-parsing.md came from it.
+# The app does not use it.
 #
 # The first documents ingested have no lost-character counts (the three columns were added
 # later, by migration 0002). ``--fill-counts`` reads and cleans each of those PDFs again, with

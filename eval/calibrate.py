@@ -9,7 +9,8 @@ calibration", before any label was made. This file carries them out in three com
   import-marks   check the marks downloaded from the page and write eval/judge_labels_v0.json
   report         compare the labels with the judge's verdicts and apply the pass marks
   demo           write a demo page from made-up answers, to try the page before the real one
-  hand-check     row 10's hand check, in three steps (rule in eval/notes/answers.md):
+  hand-check     row 10's hand check, in three steps (rule in eval/notes/answers.md). The check
+                 was never carried out: no answer was labelled, so there are no marks to import
                    prepare       write the page and its key file (reads only; no model call)
                    import-marks  check the downloaded marks; write eval/row10_hand_labels.json
                    score         corrected CS for both rows, the paired change and rule 1
@@ -1304,6 +1305,10 @@ def run_fix_stage(
 
 # --- the hand check of row 10 ---------------------------------------------------------------------
 #
+# Never carried out: the page was built, but no answer was labelled, so eval/row10_hand_labels.json
+# does not exist. This code reproduces no published result, and the app does not use it. It is kept
+# as the record of what was set up (eval/notes/answers.md, "Row 10: hand check not carried out").
+#
 # The rule is written in eval/notes/answers.md, "Row 10: hand check before the decision is final",
 # and was committed before any label was made. Only the answerable questions whose
 # correct-and-supported status differs between row 1 (judged with v2/f2) and row 10 are labelled,
@@ -1311,7 +1316,7 @@ def run_fix_stage(
 # reason or a claims list.
 
 HAND_DIR = CALIBRATION_DIR / "row10_hand_check"  # ignored by git
-HAND_LABELS_FILE = EVAL_DIR / "row10_hand_labels.json"  # the committed marks
+HAND_LABELS_FILE = EVAL_DIR / "row10_hand_labels.json"  # never made
 ROW10_FULL_FILE = RESULTS_DIR / "20261204T173323Z_golden+financebench_graph-citation-full.json"
 HAND_ROWS = ("row1", "row10")
 HAND_ORDER_SEED = 20261205  # the page order (a first page on seed 20261201 was discarded)

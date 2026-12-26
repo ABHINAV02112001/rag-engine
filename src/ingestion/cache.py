@@ -18,7 +18,9 @@ Safety:
   * The cache holds document text, so it lives under data/ (ignored by git). Nothing here prints
     or logs page text.
 
-The embedding cache, in the second half of this file, keeps paid-for vectors in Postgres.
+The parse cache is kept only to reproduce rows 2 to 4 (the parser and chunking comparisons). The
+app does not use it. The app does use the embedding cache, in the second half of this file, which
+keeps paid-for vectors in Postgres.
 """
 
 import hashlib

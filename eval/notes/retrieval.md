@@ -108,7 +108,9 @@ A change is kept only if all of these hold:
 
 After the paid run of a kept change: if "correct" or faithfulness falls by more than 0.05 against
 row 1, the change is **not kept automatically**. The run stops for a decision, because the judge
-has not yet been calibrated against human labels.
+has not yet been calibrated against human labels. (No change of rows 5 to 8 got as far as a paid
+run. The judge was calibrated later, and failed: see
+[the result](answers.md#result-of-the-judge-calibration-fails-both-pass-marks).)
 
 MRR, the scores by question type and by question set, and latency are reported for every row
 but decide nothing.
@@ -436,7 +438,7 @@ Settings fixed before any row 8 run. Row 8 puts a short label in front of each c
 chunk is embedded: the company, the kind of filing and the period, all taken from the document's
 own stored name. No language model is used. The chunk text that is stored, shown to the answer
 model and cited is not changed; the label is used only to make the vector. Model-written notes,
-which can use the pages around a chunk, are row 9 and have not been started.
+which can use the pages around a chunk, are row 9, which was never run.
 
 #### What a free check of the stored documents showed, made before row 8
 
@@ -769,6 +771,6 @@ recall by 0.026, and the two lost questions come from two different documents.
 
 ### Row 9: contextual enrichment, part two: model-written notes (not run)
 
-A short note per chunk, written from the neighbouring pages (not the whole document). It gets
-its own fixed settings and cost cap in this file before any run. It comes only after the result of
+Never built: this is the idea only. A short note per chunk, written from the neighbouring pages (not
+the whole document), with its own fixed settings and cost cap before any run. It would come only after the result of
 row 8, and needs its own settings and approval.

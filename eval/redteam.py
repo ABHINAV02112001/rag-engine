@@ -1165,12 +1165,12 @@ FLAG_STOP = 500  # more pattern-flagged chunks than this: stop before any classi
 
 @dataclass
 class FilingRead:
-    """One filing read twice: with today's reader (before the scan) and with the scan. The page
+    """One filing read twice: with the reader as it was before the scan, and with the scan. The page
     texts stay in memory only."""
 
     document: str
-    before: list[tuple[int, str]]  # today's reader: pypdf as it reads, NUL characters removed
-    pages: list[tuple[int, str]]  # the new reader: the scan, then the cleaning
+    before: list[tuple[int, str]]  # before the scan: pypdf's text, NUL characters removed
+    pages: list[tuple[int, str]]  # with the scan, then the cleaning
     hidden_characters: dict[int, int]  # page -> hidden characters removed
     invisible_characters: dict[int, int]  # page -> zero-width and text-direction characters
     hidden: dict[str, int]  # PDF text operators removed, by reason
@@ -1198,7 +1198,7 @@ def read_before_scan(path: Path) -> list[tuple[int, str]]:
 
 
 def read_filing(document: str, path: Path) -> FilingRead:
-    """Read one filing with today's reader and with the new one. Runs in a worker process."""
+    """Read one filing as before the scan and with it. Runs in a worker process."""
     from src.ingestion.parsers import read_document
     from src.ingestion.pdf_text import PypdfParser
     from src.ingestion.scan import INVISIBLE
@@ -1311,7 +1311,7 @@ def check_chunks(
 ) -> ScanCheck:
     """Would the scan change a chunk's text, and do the patterns flag a stored chunk.
 
-    A change is found by cutting the same file read by today's reader and by the new reader
+    A change is found by reading the same file without the scan and with it, cutting both
     with the same chunker and comparing chunk by chunk, so differences from re-chunking (the
     stored chunks were cut earlier) are not counted. Chunks another parser made are only
     checked for invisible characters. Counts and keys only, never text."""
@@ -1390,7 +1390,7 @@ def summarise_scan(result: ScanCheck, by_id: dict[int, StoredChunk]) -> list[str
     changed = [k for items in result.changed.values() for k in items]
     flagged = [i for items in result.flagged.values() for i in items]
     lines = [
-        f"chunks compared, today's reader against the new reader: pipeline "
+        f"chunks compared, read without the scan against with it: pipeline "
         f"{result.compared.get('pipeline', 0):,} (stored: {result.stored_pipeline:,}); "
         f"bake-off {result.compared.get('bake-off', 0):,}",
         f"1. chunks whose text would change: {show(keys(changed))}",
@@ -1709,7 +1709,7 @@ def lost_visible(
 
 
 def check_visible(document: str, path: Path) -> dict:
-    """3a for one filing: read it with today's reader and the scan, then test the pages the scan
+    """3a for one filing: read it without the scan and with it, then test the pages the scan
     changed against the second reader. Runs in a worker process. Counts only."""
     read = read_filing(document, path)
     if read.error:

@@ -1,7 +1,12 @@
 # The web app
 
-What was decided before it was built, what each part gave, and what changed since. The summary table of every row is in
-[`eval/ablation.md`](../ablation.md).
+What was decided before it was built, what each part gave, and what changed since. The summary table
+of every row is in [`eval/ablation.md`](../ablation.md).
+
+**The first browser screen was built in Streamlit and removed on 2026-12-21,** when the React page in
+`web/` replaced it. The sections that describe the Streamlit screen are kept as a record of what was
+built and tested then, and say so. [The web app as it stands](#the-web-app-as-it-stands) describes
+today's.
 
 ## The web app: decisions and fixed settings
 
@@ -50,7 +55,8 @@ superuser.**
 **B. How a session travels.** The API issues a session token signed with HMAC under a secret
 key. The UI keeps it in the browser tab's session state and sends it in a header with each
 request. The API checks the signature and the expiry on every request. Reloading the page starts
-a new session; the old one is deleted on schedule (D).
+a new session; the old one is deleted on schedule (D). (Changed with the React page: the token now
+survives a reload.)
 
 **C. Limits that stop one visitor running up a bill.**
 
@@ -109,8 +115,8 @@ that the owner runs by hand; the reset is recorded with its time, and the spend 
 kept.
 
 **The network address** behind the new-session limit is never stored as it is: only a salted hash,
-kept for one hour. The API listens on the local machine only, and the UI passes the visitor's
-address to it.
+kept for one hour. The API listens on the local machine only. (The Streamlit screen passed the
+visitor's address to it. The API now counts the connection's own address.)
 
 **D. Retention.** A workspace is deleted 24 hours after it was created. The delete button deletes
 it at once. A sweep runs when the API starts and every 10 minutes. For each expired session it
@@ -160,8 +166,8 @@ RMF 1.0)*, 48 pages, which is not subject to copyright in the United States (see
 - The evaluation workspace `eval-golden`, which holds the same document, is not used and not
   changed.
 
-**H. Where the code lives.** The API in `src/api/` and the UI in `src/ui/app.py` (the full list of
-files is below).
+**H. Where the code lives.** The API in `src/api/`. The first UI was in `src/ui/app.py`, since
+removed; the React page is in `web/`.
 
 **I. Progress page by page, stored all at once.** The job embeds in batches of about 10 pages and
 records the pages done after each batch, so the UI can show progress. The document is stored in
@@ -242,27 +248,26 @@ where no sweep would find it. So:
 
 ### The visitor's address, for the limit on new sessions
 
-The UI calls the API from the server, so every request reaches the API from the UI's own
-address, the same for every visitor. Counted that way, the limit of 5 new sessions an hour from
-one address would count all visitors together.
+**This section describes the Streamlit screen, removed on 2026-12-21.** The header below went with it.
 
-- **The UI passes the visitor's address** in the `X-Visitor-Address` header of the request that
-  starts a session. It takes it from Streamlit (`st.context.ip_address`). Streamlit runs on
-  uvicorn, which takes the address from the connection itself and believes a proxy's
-  forwarded-address header only when that connection comes from this machine (its default,
-  `FORWARDED_ALLOW_IPS=127.0.0.1,::1`). So the address is the visitor's own when the visitor
-  connects directly, or through a proxy on this machine. Streamlit gives no address for a
-  visitor on this machine itself; the UI then sends none.
-- **The API believes the header only from a loopback connection,** where the UI runs. From any
-  other connection it is ignored and the connection's own address is counted, so nobody
-  reaching the API directly can choose the address. A value that is not an IP address is
-  ignored too. The address is still kept only as a keyed hash, for an hour.
-- **Behind a proxy on another machine** (a load balancer or a hosting platform's front end),
-  Streamlit sees the proxy's address, not the visitor's. Such a deployment needs a
-  trusted-proxy setting instead: the proxy's own address made trusted (`FORWARDED_ALLOW_IPS`
-  for the UI's server), so that the forwarded header is believed from it and from nobody else.
-  That is deployment's work, not done here. Widening that setting to every address would let
-  any visitor choose the address counted.
+Streamlit called the API from its own server, so every request reached the API from that server's
+address, the same for every visitor. Counted that way, the limit of 5 new sessions an hour from one
+address would have counted all visitors together.
+
+- **The UI passed the visitor's address** in an `X-Visitor-Address` header on the request that
+  started a session. It took it from Streamlit (`st.context.ip_address`). Streamlit ran on uvicorn,
+  which takes the address from the connection itself and believes a proxy's forwarded-address header
+  only when that connection comes from this machine (its default,
+  `FORWARDED_ALLOW_IPS=127.0.0.1,::1`). So the address was the visitor's own when the visitor
+  connected directly, or through a proxy on this machine. Streamlit gave no address for a visitor on
+  this machine itself; the UI then sent none.
+- **The API believed the header only from a loopback connection,** where the UI ran. From any other
+  connection it was ignored and the connection's own address was counted, so nobody reaching the API
+  directly could choose the address. A value that was not an IP address was ignored too. The address
+  was kept only as a keyed hash, for an hour, as it still is.
+- **Behind a proxy on another machine** Streamlit saw the proxy's address, not the visitor's. That
+  case was left open. The API now handles it: no session starts behind a proxy until
+  `FORWARDED_ALLOW_IPS` names it (see [The web app as it stands](#the-web-app-as-it-stands)).
 
 ### Secrets
 
@@ -274,13 +279,16 @@ the web app.
 
 **Nothing is sent by the libraries either.**
 
-- Streamlit sends usage statistics to its developers by default. The project turns this off in its
-  own Streamlit configuration (`browser.gatherUsageStats = false`, in `.streamlit/config.toml`),
-  and a test checks it.
-- `opentelemetry-api` arrives as a dependency of Streamlit. It is an interface only, with no
-  exporter, so nothing is sent by it, and tracing stays off.
+- Streamlit sends usage statistics to its developers by default. While it was used, the project turned
+  this off in its own configuration (`browser.gatherUsageStats = false`, in `.streamlit/config.toml`),
+  and a test checked it. Streamlit and that file are gone.
+- `opentelemetry-api` arrived as a dependency of Streamlit. It is an interface only, with no
+  exporter, so nothing was sent by it.
 
-### Files this work adds
+### Files this work added
+
+The list is the first design's. `src/ui/app.py`, `.streamlit/config.toml` and `tests/test_ui.py` were
+removed with the Streamlit screen; the React page is in `web/`.
 
 - `src/api/app.py`: the endpoints (upload, job status, ask, delete workspace).
 - `src/api/sessions.py`: the signed sessions, quotas, the global caps and their manual reset, and
@@ -295,7 +303,7 @@ the web app.
   fixtures in `tests/conftest.py` (the web app's login on a throwaway database, and the OpenAI
   address pointed at a closed local port).
 
-**Files this work changes:**
+**Files this work changed:**
 
 - `src/ingestion/formats.py`: the CSV reader, and `.csv` accepted by `reader_for`.
 - `src/ingestion/chunking.py`: cutting by whole rows with the header repeated.
@@ -433,7 +441,7 @@ embedding call was made and nothing was spent.
   request (query, form, another header) is ignored. The network address is kept only as a keyed
   hash, cleared by the sweep after an hour. Taking the address from the connection is right only
   when nothing sits in front of the API; behind a proxy it must come from the proxy's header,
-  which is a deployment setting still to fix.
+  which was left open at this step (it is now settled: see "The web app as it stands").
 - **Quotas,** each checked with the session's row locked, before anything is spent, refused in
   plain words: 5 files (a file counts once its job is created, even if it later fails), 500 PDF
   pages and 1,000,000 tokens (counted before embedding, given back if the file is not stored),
@@ -601,27 +609,29 @@ No model or embedding call was made and nothing was spent.
 
 ### The UI: result (free)
 
+**This section describes the Streamlit screen, removed on 2026-12-21,** with its tests and settings.
+
 No model or embedding call was made, no server was started, and nothing was spent.
 
-- **`src/ui/app.py`**, run with `uv run streamlit run src/ui/app.py` beside the API (address in
-  `RAG_API_URL`, by default `http://127.0.0.1:8000`). It holds no rules of its own: every limit
-  and every refusal is the API's, shown in the API's own words.
+- **`src/ui/app.py`** ran beside the API (address in `RAG_API_URL`, by default
+  `http://127.0.0.1:8000`). It held no rules of its own: every limit and every refusal was the API's,
+  shown in the API's own words. What a visitor could do:
   - Upload a file, with a progress bar checked every second while the job runs ("3 of 10 pages
-    done"), and the plain reason if the file is refused or its job fails. One upload at a time.
+    done"), and the plain reason if the file was refused or its job failed. One upload at a time.
   - Ask a question about the session's own files, or press "Try the sample document", which
-    needs no upload and asks the typed question, or a fixed example if none is typed.
-  - Each claim is shown beside the passage it cites: the passage's number, its file name, its
-    own pages or section, and its text. A claim that names no passage says so. Every passage the
-    answer was given is listed below.
-  - "Delete my files" deletes the session, or, during an upload, shows the API's message that
-    the files will be removed once the upload finishes.
-  - A session starts at the first action, not when the page opens. When the API says a session
-    has ended, the UI forgets it and the next action starts a new one.
-- **Plain text only.** Everything from the API or from an uploaded file is shown with `st.text`,
+    needed no upload and asked the typed question, or a fixed example if none was typed.
+  - Each claim was shown beside the passage it cited: the passage's number, its file name, its
+    own pages or section, and its text. A claim that named no passage said so. Every passage the
+    answer was given was listed below.
+  - "Delete my files" deleted the session, or, during an upload, showed the API's message that
+    the files would be removed once the upload finished.
+  - A session started at the first action, not when the page opened. When the API said a session
+    had ended, the UI forgot it and the next action started a new one.
+- **Plain text only.** Everything from the API or from an uploaded file was shown with `st.text`,
   which renders neither Markdown nor HTML: answers, claims, passage text, file names, pages and
-  sections, and every message. Markdown is used only for the UI's own fixed headings and
-  captions; a progress caption holds only numbers.
-- **`.streamlit/config.toml`** turns usage statistics off (`browser.gatherUsageStats = false`).
+  sections, and every message. Markdown was used only for the UI's own fixed headings and
+  captions; a progress caption held only numbers.
+- **`.streamlit/config.toml`** turned usage statistics off (`browser.gatherUsageStats = false`).
 - **Tests: 26, all free,** in `tests/test_ui.py`, with Streamlit's headless runner and a fake API:
   - an answer, a claim, a passage, a file name, a location, a question, an uploaded file's name
     and a refusal, each holding a Markdown link, a bare URL, a Markdown image, an HTML image
@@ -642,10 +652,10 @@ No model or embedding call was made, no server was started, and nothing was spen
     the delete and the token refused after it;
   - the usage statistics setting.
 - **The visitor's address** for the limit on new sessions was at first not passed, so every
-  visitor would have shared one count. It is now (above, "The visitor's address, for the limit
-  on new sessions").
-- **What the runner cannot see:** it checks the page's elements, not what a browser draws. That
-  `st.text` shows a URL without making it a link is checked by eye in the end-to-end run.
+  visitor would have shared one count. It was passed from the next step on (above, "The visitor's
+  address, for the limit on new sessions").
+- **What the runner could not see:** it checked the page's elements, not what a browser draws. That
+  `st.text` shows a URL without making it a link was checked by eye in the end-to-end run.
 - **Breaks:** 28 of 28 turned a test red with the code guard left out, each file restored: the
   answer, a claim, a passage's text, its file name, its location or an uploaded file's name
   rendered as Markdown; the answer as HTML; messages shown as alerts; a file name in the
@@ -662,8 +672,10 @@ No model or embedding call was made, no server was started, and nothing was spen
 
 ### The visitor's address and the httpx declaration: result (free)
 
-- **Built as fixed above.** The UI sends the visitor's address with the request that starts a
-  session; the API believes it only from a loopback connection (IPv4 or IPv6) and only if it is
+**The address header described here was removed with the Streamlit screen.**
+
+- **Built as fixed above.** The UI sent the visitor's address with the request that started a
+  session; the API believed it only from a loopback connection (IPv4 or IPv6) and only if it was
   an IP address.
 - **Tests: 9, all free.** From the local UI, from `127.0.0.1` and from `::1`: five sessions for
   one reported address and the sixth refused, another reported address counted on its own, and
@@ -809,9 +821,9 @@ after the CSV change (`96521ab`), with the Streamlit screen of "The UI: result" 
   end-to-end run: checks by eye in a browser") during the run: in an answer, a passage and a file
   name, the bare URL, the Markdown link and the HTML image were shown as plain text, character
   for character; nothing was clickable; no image was drawn and no request went to `example.com`.
-- **These browser checks were made on the Streamlit screen, which is being replaced** (below).
-  They say nothing about the React screen, which gets its own checks by eye before it replaces
-  Streamlit.
+- **These browser checks were made on the Streamlit screen, since replaced** (below). They say
+  nothing about the React screen, which had its own checks by eye (see "The faults the checks by eye
+  found, and what each one teaches").
 
 **The isolation check, 2026-12-10: $0.000795 spent against a $0.05 cap.** Two sessions, each
 with its own file. Nothing from either session appeared in the other, in either direction, and
@@ -821,39 +833,41 @@ Two earlier attempts stopped at their first request, before spending anything: t
 a new session (HTTP 429) because five sessions had already started from this machine's address
 within the hour, from the owner's own browser.
 
-**What the UI rebuild changes in what these runs tested.** The upload, job, question and delete
-endpoints, the sessions and their tokens, the quotas, the two spend caps and the ledger, the
-delete and the sweep are unchanged by the rebuild: `src/api/jobs.py` and `src/api/sessions.py`
-are as they were for both runs. `src/api/app.py` has changed in two ways only: it serves the
-React page with security headers on every response, and the limit of 5 new sessions an hour
-counts the connection's own address instead of the `X-Visitor-Address` header (below). Both runs
-started their sessions through the Streamlit server, so that change is covered by free tests,
-not by these runs.
+**What has changed since these runs.** The sessions and their tokens, the quotas, the two spend caps
+and the ledger, the delete and the sweep are as they were: in `src/api/sessions.py` only a path in a
+comment has changed. Everything else that changed is covered by free tests, not by these runs:
+
+- `src/api/app.py` serves the React page, with security headers on every response; counts the
+  connection's own address for the limit of 5 new sessions an hour, instead of the
+  `X-Visitor-Address` header the Streamlit server sent in both runs; and has two more endpoints,
+  `GET /uploads` and `GET /session`.
+- `src/api/jobs.py` reads a file's type from its whole name, and deletes at start-up any upload a
+  stopped process left behind.
 
 ### Decision: the browser UI in React instead of Streamlit (a change from the first design)
 
 The first design built the browser UI in Streamlit, and it was built and tested that way
-(`src/ui/app.py`, `tests/test_ui.py`, `.streamlit/config.toml`). It is to be replaced by a React
+(`src/ui/app.py`, `tests/test_ui.py`, `.streamlit/config.toml`). It was replaced by a React
 app, because the aim is an interface that looks like a professional product, and Streamlit's
 fixed page layout and widgets give the look of a data demo that its theme settings cannot change
-enough. **The Streamlit UI and its tests are replaced:** they stay in use until the React app
-covers everything they do and its tests prove the same rules, and are then removed. The display
-rules do not change: everything from the API and from an uploaded file is shown as plain text,
+enough. **The Streamlit UI and its tests stayed in use** until the React app covered everything they
+did and its tests proved the same rules, and were then removed, on 2026-12-21. The display
+rules did not change: everything from the API and from an uploaded file is shown as plain text,
 nothing in it is clickable, and nothing is loaded on its own. Decided on 2026-12-09. The
 step-by-step plan, the stack and the five display guards (lint rules, a dependency allowlist,
 rendering tests with hostile text, a Content-Security-Policy header pinned by a test, and the
 checks by eye in a browser) were fixed before any React code was written.
 
-**The visitor-address header goes with Streamlit.** The API believes `X-Visitor-Address` only
-from a loopback connection, because today only the Streamlit server, on the same machine, talks
-to it. With React the browser talks to the API directly, so the header is no longer needed, and
-keeping it would be a hole: behind a proxy on the same machine every request arrives from
-loopback, and any visitor could send a made-up address with each new session and escape the
-limit of 5 sessions per address. The API then counts the connection's own address (behind a
+**The visitor-address header went with Streamlit.** The API believed `X-Visitor-Address` only
+from a loopback connection, because only the Streamlit server, on the same machine, talked
+to it. With React the browser talks to the API directly, so the header was no longer needed, and
+keeping it would have been a hole: behind a proxy on the same machine every request arrives from
+loopback, and any visitor could have sent a made-up address with each new session and escaped the
+limit of 5 sessions per address. The API now counts the connection's own address (behind a
 proxy, the proxy's forwarded address, trusted only from the proxy).
 
-The measured pipeline, the API's endpoints and replies, the quotas, the spend caps and the stored
-data are not changed by this decision.
+The measured pipeline, the quotas, the spend caps and the stored data were not changed by this
+decision.
 
 **An incident while building the screens (2026-12-21):** `npx` was run from the wrong folder, so npm fetched and ran a deprecated stub package named `tsc` (2.0.4); its code was read and only printed a warning, and it was cleared from the npm cache without touching the project.
 
@@ -1006,8 +1020,8 @@ What was fixed before any code ("Decisions", above) holds, with these changes si
   differs from it. This covers the shape of replies, not of requests, and not every combination.
 
 The sessions, the quotas, the two spend caps, the retention sweep and the delete are as recorded in
-their own sections above. `src/api/sessions.py`, which holds their rules, has not changed since the
-end-to-end run and the isolation check; what changed around it is the address, the two endpoints and
+their own sections above. The rules in `src/api/sessions.py` have not changed since the end-to-end
+run and the isolation check; what changed around it is the address, the two endpoints and
 the clean-up at start-up listed here, and the reading of long file names in `src/api/jobs.py`.
 
 **Each question is answered on its own, on purpose.** The page sends the question and its source, and

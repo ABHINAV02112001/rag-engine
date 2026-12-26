@@ -39,7 +39,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Secrets are optional so tests and CI can run without real keys.
+    # Secrets are optional so the tests can run without real keys.
     openai_api_key: SecretStr | None = None
     langsmith_api_key: SecretStr | None = None
     # The database URL contains a password, so it is treated as a secret too. It has no default:
@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     # Signs the web app's session tokens (HMAC-SHA-256). At least 32 characters.
     session_secret: SecretStr | None = None
 
+    # Tracing: read only by eval/trace_check.py. The app never traces, whatever is set here.
     langsmith_tracing: bool = False
     langsmith_project: str = "rag-engine"
     # Leave empty for the US server. EU or self-hosted accounts set their own server address.

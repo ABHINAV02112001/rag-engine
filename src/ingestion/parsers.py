@@ -9,8 +9,8 @@
    If more than half of the pages have none, the PDF is almost certainly a scan (pictures of
    pages) and is rejected with a clear message. OCR is off, so a scan cannot be read.
 
-What a parser misses compared with a second parser is a different count. It needs two parsers,
-so it arrives with the parser bake-off.
+These counts say what the cleaning and the scan removed. They cannot say what the parser itself
+failed to read.
 
 Only counts leave this module. Page text is never printed or logged.
 """

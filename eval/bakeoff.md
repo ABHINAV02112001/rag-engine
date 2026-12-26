@@ -6,8 +6,9 @@ Which parser should read the documents? pypdf, PyMuPDF4LLM and Docling each read
 
 - **Scope.** The scores cover 15 documents and 89 questions (81 with a gold page; the 8 unanswerable ones have nothing to retrieve and are left out). They compare the parsers **with each other only**. They are not comparable with the 0.503 recall@5 of the naive baseline in `ablation.md`, which searched 84 filings at once (14,156 chunks); here a FinanceBench question searches only the 12 filings below.
 - **Noise.** One question moves a score by about 1.2 points. **Gaps under about 5 points are within noise**: the question-by-question counts below show how few questions separate the parsers.
-- **Licence.** `pymupdf4llm` and `pymupdf` are AGPL-3.0 (or a paid Artifex licence). They are installed only in the `bakeoff` dependency group, and nothing outside this comparison imports them.
+- **Licence.** `pymupdf4llm` and `pymupdf` are AGPL-3.0 (or a paid Artifex licence). They are installed only in the `bakeoff` dependency group. The app imports neither. Outside this comparison, one evaluation check imports `pymupdf`: line 3a of row 13 in `eval/redteam.py`, which uses it as a second reader.
 - **Cost.** $0.0507 of embeddings in all runs together (cap $0.15); no other paid call.
+- **Outcome.** Docling was not adopted, with fixed or with structure-aware chunks, and pypdf is still the parser. Where the text below says "for now", "next" or "possible follow-up", it was written before that was known, and no follow-up was run.
 
 ## Setup
 

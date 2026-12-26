@@ -2,6 +2,8 @@
 
 Run: ``uv run python -m eval.trace_check``
 
+A standalone check. It reproduces no published result, and the app does not use it or trace.
+
 What it sends to LangSmith: the judge's grading instructions, an INVENTED question and answers
 (see below), the model name, token counts, timing and the verdict. It never sends golden-set or
 filing text, and never anything from .env. It prints only status information, never prompt or
