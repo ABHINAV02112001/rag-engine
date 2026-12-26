@@ -197,10 +197,15 @@ def anchors(path: Path) -> set[str]:
     return set(found)
 
 
-def test_every_link_in_the_readme_and_the_notes_leads_somewhere() -> None:
+# By name, not by pattern: docs/ can hold files that are not part of the repository.
+DOCS_PAGES = ("decisions", "evaluation", "how-it-works", "limits", "results", "security", "setup")
+
+
+def test_every_link_in_the_readme_the_docs_and_the_notes_leads_somewhere() -> None:
     root = Path(__file__).resolve().parents[1]
     pages = [root / "README.md", *(root / "eval").glob("*.md"), *(root / "eval/notes").glob("*.md")]
     assert len(pages) == 9
+    pages += [root / "docs" / f"{name}.md" for name in DOCS_PAGES]
     checked, broken = 0, []
     for page in pages:
         text = re.sub(r"^```.*?^```", "", page.read_text(encoding="utf-8"), flags=re.M | re.S)

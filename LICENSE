@@ -44,6 +44,8 @@ parts below belong to other people and stay under their own terms.
 
    "Anything made from it" includes the files the evaluation writes from these
    questions on your own computer, such as saved answers and score files.
+   To use this project commercially, leave this file out. The app itself does
+   not use these questions.
 
 2. The fonts of the web page: SIL Open Font License 1.1
 
@@ -51,7 +53,8 @@ parts below belong to other people and stay under their own terms.
    (c) 2014 - 2021 Adobe Systems Incorporated, with Reserved Font Name
    "Source". The font files are not in this repository. Building the page
    copies them into it, together with their notices and the full license text,
-   which are in web/public/font-licenses.txt.
+   which are in web/public/font-licenses.txt. These must go wherever the built
+   page goes. The app serves them at /font-licenses.txt.
 
 3. Interface code copied from shadcn/ui: MIT License
 
@@ -80,4 +83,5 @@ parts below belong to other people and stay under their own terms.
 
    They are installed, not stored here, and are under their own licenses. The
    ones built into the web page have their notices in
-   web/public/package-licenses.txt, which the build copies into the page.
+   web/public/package-licenses.txt, which the build copies into the page and the
+   app serves at /package-licenses.txt. They are MIT, ISC, Apache 2.0 and 0BSD.
