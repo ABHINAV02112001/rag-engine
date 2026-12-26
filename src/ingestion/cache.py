@@ -5,9 +5,9 @@ the parser's name. The parser's name carries its version and settings, for examp
 "docling 2.154.0 ocr=off tables=accurate", so changing the version or any setting reads and
 writes a different entry. Changing the file changes the hash, so an edited file is parsed again.
 
-An entry holds the parser's raw page texts (before cleaning, see parsers.read_document) and the
-seconds the original parse took, so a later run can report parse time per page without
-repeating the work.
+An entry holds everything the parser returned: the raw page texts (before cleaning, see
+parsers.read_document) and the scan's counts of hidden text. It also holds the seconds the original
+parse took, so a later run can report parse time per page without repeating the work.
 
 Safety:
   * Entries are written to a temporary file and then renamed, so a run that is stopped in the
@@ -41,7 +41,8 @@ from src.common.models import EmbeddingCacheEntry
 from src.common.types import PageText, ParsedDocument
 from src.ingestion.embedder import Embedder, EmbeddingResult, embed_texts, make_batches
 
-CACHE_FORMAT = 2  # raise this if the file layout below ever changes (2: added left_out)
+# Raise this if the file layout below ever changes (2: added left_out; 3: added the scan's counts).
+CACHE_FORMAT = 3
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache" / "parsed"
 
 
@@ -55,6 +56,18 @@ def file_sha256(path: Path) -> str:
 
 def _name_hash(parser_name: str) -> str:
     return hashlib.sha256(parser_name.encode("utf-8")).hexdigest()[:16]
+
+
+def _readable_format(entry_format: object, parser_name: str) -> bool:
+    """Whether an entry of this layout holds everything this parser reports.
+
+    A layout 2 entry has no hidden-text counts. Our own readers ("... reader 2") count hidden
+    text, so theirs are parsed again. The other parsers never count any, so nothing is missing from
+    theirs, and Docling's, which take hours to make, stay usable.
+    """
+    if entry_format == 2:
+        return " reader " not in parser_name
+    return entry_format == CACHE_FORMAT
 
 
 @dataclass(frozen=True)
@@ -76,22 +89,30 @@ class ParseCache:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if (
-                raw["format"] != CACHE_FORMAT
+                not _readable_format(raw["format"], parser_name)
                 or raw["file_sha256"] != file_hash
                 or raw["parser"] != parser_name
             ):
                 return None
+            counted = raw["format"] == CACHE_FORMAT  # layout 2 has no counts: see above
             pages = [
                 PageText(
                     page=int(p["page"]),
                     text=str(p["text"]),
                     error=p["error"],
                     left_out=str(p["left_out"]),
+                    hidden_characters=int(p["hidden_characters"]) if counted else 0,
                 )
                 for p in raw["pages"]
             ]
             return CacheEntry(
-                document=ParsedDocument(pages=pages, encrypted=bool(raw["encrypted"])),
+                document=ParsedDocument(
+                    pages=pages,
+                    encrypted=bool(raw["encrypted"]),
+                    hidden=dict(raw["hidden"]) if counted else {},
+                    unscanned=int(raw["unscanned"]) if counted else 0,
+                    kept=dict(raw["kept"]) if counted else {},
+                ),
                 seconds=float(raw["seconds"]),
             )
         except (OSError, ValueError, KeyError, TypeError):
@@ -108,8 +129,17 @@ class ParseCache:
             "parser": parser_name,
             "seconds": seconds,
             "encrypted": document.encrypted,
+            "hidden": document.hidden,
+            "unscanned": document.unscanned,
+            "kept": document.kept,
             "pages": [
-                {"page": p.page, "text": p.text, "error": p.error, "left_out": p.left_out}
+                {
+                    "page": p.page,
+                    "text": p.text,
+                    "error": p.error,
+                    "left_out": p.left_out,
+                    "hidden_characters": p.hidden_characters,
+                }
                 for p in document.pages
             ],
         }

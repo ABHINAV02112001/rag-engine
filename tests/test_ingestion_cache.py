@@ -1,4 +1,6 @@
+import dataclasses
 import hashlib
+import json
 import pickle
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from src.ingestion.cache import (
     text_sha256,
 )
 from src.ingestion.embedder import EmbeddingError, EmbeddingResult
+from src.ingestion.parsers import read_document
 
 DOCUMENT = ParsedDocument(
     pages=[
@@ -24,11 +27,15 @@ DOCUMENT = ParsedDocument(
             page=1,
             text="First page, with £ and 日本語 and a ligature ﬁ.",
             left_out="Running header 12",
+            hidden_characters=41,
         ),
         PageText(page=2, text="", error="KeyError"),
         PageText(page=3, text="Third page\nwith a line break and a NUL \x00 inside."),
     ],
     encrypted=True,
+    hidden={"white": 2, "tiny": 1},
+    unscanned=3,
+    kept={"white_on_paint": 4},
 )
 
 
@@ -67,6 +74,49 @@ def test_an_entry_comes_back_exactly_as_it_was_saved(cache: ParseCache) -> None:
     assert entry.seconds == 12.5
 
 
+def test_the_saved_document_uses_every_field() -> None:
+    # So that the test above also fails for a field added later and forgotten by the cache.
+    page_one = DOCUMENT.pages[0]
+    for item in (DOCUMENT, page_one):
+        for field in dataclasses.fields(item):
+            if field.name != "error":  # page 2 has the error
+                assert getattr(item, field.name), field.name
+    assert DOCUMENT.pages[1].error
+
+
+def test_a_cached_read_reports_the_same_hidden_text_as_the_first(
+    pdf: Path, cache: ParseCache
+) -> None:
+    parser = CountingParser("pypdf 1.0 reader 2")
+    first = read_document(CachedParser(parser, cache), pdf).report
+    second = read_document(CachedParser(parser, cache), pdf).report
+    assert parser.calls == 1  # the second one came from the cache
+    assert first.characters_removed == 41 + 1  # the hidden text, and the NUL on page 3
+    assert second == first
+
+
+@pytest.mark.parametrize(
+    ("name", "is_used"), [("pypdf 1.0 reader 2", False), ("docling 1.0", True)]
+)
+def test_an_entry_without_counts_is_used_only_for_a_parser_that_counts_nothing(
+    cache: ParseCache, name: str, is_used: bool
+) -> None:
+    cache.put("abc", name, DOCUMENT, seconds=1)
+    path = cache.path_for("abc", name)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["format"] = 2  # the layout before the counts were saved
+    for key in ("hidden", "unscanned", "kept"):
+        del raw[key]
+    for page in raw["pages"]:
+        del page["hidden_characters"]
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    entry = cache.get("abc", name)
+    assert (entry is not None) == is_used
+    if entry is not None:
+        assert [p.text for p in entry.document.pages] == [p.text for p in DOCUMENT.pages]
+        assert [p.hidden_characters for p in entry.document.pages] == [0, 0, 0]
+
+
 def test_left_out_text_is_saved_with_each_page(cache: ParseCache) -> None:
     cache.put("abc", "p 1", DOCUMENT, seconds=1)
     pages = cache.get("abc", "p 1").document.pages  # type: ignore[union-attr]
@@ -98,8 +148,8 @@ def test_an_entry_that_cannot_be_read_counts_as_missing(cache: ParseCache) -> No
 @pytest.mark.parametrize(
     "damage",
     [
-        lambda raw: raw.replace('"format": 2', '"format": 3'),  # an unknown layout
-        lambda raw: raw.replace('"format": 2', '"format": 1'),  # an entry from before left_out
+        lambda raw: raw.replace('"format": 3', '"format": 4'),  # an unknown layout
+        lambda raw: raw.replace('"format": 3', '"format": 1'),  # an entry from before left_out
         lambda raw: raw.replace('"parser": "p 1"', '"parser": "other"'),  # filed under a wrong name
         lambda raw: raw.replace('"file_sha256": "abc"', '"file_sha256": "xyz"'),
         lambda raw: raw.replace('"pages"', '"leaves"'),  # a missing field
