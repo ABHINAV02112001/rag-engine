@@ -989,7 +989,15 @@ What was fixed before any code ("Decisions", above) holds, with these changes si
 - **The screen is the React app** in `web/`, served by the API as built files (decision H). The
   Streamlit screen, its tests and its settings are removed, which took 8 packages out of the lock file.
 - **The new-session limit counts the connection's own address** (decision C). The header that named
-  another address went with Streamlit.
+  another address went with Streamlit. **Until 2026-12-25 it could still be bypassed:** uvicorn
+  believes `X-Forwarded-For` from this machine unless told otherwise, and replaces the address before
+  the app sees the request, so a made-up address in that header got a new count each time. A request
+  with a forwarded address is now refused a session unless `FORWARDED_ALLOW_IPS` names the proxies to
+  believe (`*` and `/0` name none). The tests go through the real server, which is where the fault was.
+- **A file left by a crash is deleted at the next start** (since 2026-12-25). Before, it stayed in the
+  temporary folder for good. The rest of an interrupted upload is in the database: the job, marked
+  failed; the vectors already paid for, which go with the session; the open reservation, settled as
+  spent; and the file's pages and tokens, which stay counted against the session.
 - **Two endpoints were added** for what the page used to keep itself: `GET /uploads` and `GET /session`.
 - **Every response carries a content security policy** that loads from the app itself only, and no
   cross-origin header is ever sent.
@@ -999,8 +1007,8 @@ What was fixed before any code ("Decisions", above) holds, with these changes si
 
 The sessions, the quotas, the two spend caps, the retention sweep and the delete are as recorded in
 their own sections above. `src/api/sessions.py`, which holds their rules, has not changed since the
-end-to-end run and the isolation check; what changed around it is the address and the two endpoints
-listed here, and the reading of long file names in `src/api/jobs.py`.
+end-to-end run and the isolation check; what changed around it is the address, the two endpoints and
+the clean-up at start-up listed here, and the reading of long file names in `src/api/jobs.py`.
 
 **Each question is answered on its own, on purpose.** The page sends the question and its source, and
 nothing of the questions or answers before it. Every score in these notes was measured on questions
@@ -1026,6 +1034,6 @@ the isolation check, this run, and the owner's own checks by eye.
   until the sweep.
 - An upload being processed is lost if the server restarts. Uploads run inside the server, with no
   queue that outlives it. The job is marked failed with its reason, and still counts as a file.
-- The address behind the new-session limit is the connection's own. Behind a proxy that is the proxy's,
-  until its forwarded address is trusted, and a public server needs a size cap in front of the API.
+- The address behind the new-session limit is the connection's own. Behind a proxy no session starts
+  until the proxy is named in `FORWARDED_ALLOW_IPS`, and a public server needs a size cap in front of the API.
   Both belong to deployment, which is not built.

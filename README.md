@@ -22,25 +22,27 @@ A web app, used from a browser, with no account:
 - **Delete everything at once,** or leave it to be deleted 24 hours after you started.
 
 **It was built by measurement.** On the same 197 questions, 189 of them answerable, the pipeline
-went from a naive baseline to the one shipped:
+went from a naive baseline to the one shipped. Both were measured before the app began to remove
+hidden text from files, and the effect of that on these scores has not been measured:
 
-| | Baseline | Shipped |
+| | Baseline | Shipped, before hidden-text removal |
 | --- | --- | --- |
 | Correct answers | 97 of 189 | 109 of 189 |
 | Answers supported by their passages | 74% | 84% |
 | Says "I don't know" when an answer exists | 37% | 29% |
 
-The shipped 109 is 39 of 39 on the clean set, written by hand over three public documents, and 70 of
-150 on long company filings, which are deliberately the harder part.
+That 109 is 39 of 39 on the clean set, questions over three public documents, and 70 of 150 on long
+company filings, which are deliberately the harder part.
 
 The first two rows are graded by a model that fell short of its own accuracy check against a
 person's labels, so read them as estimates.
 
-Most of what was tried did not help and was dropped: two other PDF parsers, two other ways of
-cutting text, hybrid search, a reranker, a larger embedding model and a label on each chunk. What
-stayed is simple: fixed chunks, the ten nearest passages, a citation for each claim, and "I don't
-know." when the evidence is weak. Every change and its numbers are in
-[`eval/ablation.md`](eval/ablation.md).
+Most of what was tried was dropped. Two other PDF parsers, two other ways of cutting text, hybrid
+search, a larger embedding model and a label on each chunk did not improve the search enough to
+keep. A reranker was dropped for its speed and memory (33.7 seconds more a question), before its
+effect on the results was measured. What stayed is simple: fixed chunks, the ten nearest passages, a
+citation for each claim, and "I don't know." when the evidence is weak. Every change and its numbers
+are in [`eval/ablation.md`](eval/ablation.md).
 
 **Status:** the web app is built and runs on your own machine. It is not deployed anywhere.
 
@@ -159,10 +161,11 @@ other computers on your network cannot reach it.
   becomes the real cost. A request that fails is counted as spent, since it may have been billed,
   and is never sent again on its own.
 - **A file counts once it is accepted,** even if its processing then fails.
-- **What is kept.** The uploaded file itself is removed as soon as it has been processed. Its text
-  and vectors go with the session: at once when you delete it, or in the first clean-up after its
-  24 hours (one runs every 10 minutes). If a file is still being processed when you delete, the
-  session ends at once and its rows go when the upload finishes, at most ten minutes after it.
+- **What is kept.** The uploaded file itself is removed as soon as it has been processed, or, if the
+  app crashes before that, the next time it starts. Its text and vectors go with the session: at
+  once when you delete it, or in the first clean-up after its 24 hours (one runs every 10 minutes).
+  If a file is still being processed when you delete, the session ends at once and its rows go when
+  the upload finishes, at most ten minutes after it.
 
 ## How answers are shown
 
@@ -174,9 +177,10 @@ other computers on your network cannot reach it.
   from the app itself.
 - **Each cited passage carries its own location,** taken from the stored passage and never from what
   the model wrote.
-- **Page numbers count from the start of the file,** not the number printed on the page. "Pages 24-26
-  of the file" may be sheets that print another number, after a cover and front matter. The page
-  box of a PDF reader counts the same way.
+- **Page numbers count from the start of the file,** not the number printed on the page. "Pages
+  24-26 of the file" may be sheets that print another number, after a cover and front matter. Some
+  PDF readers show the printed number in their page box instead: page 24 of the sample's file is
+  labelled 19.
 - **A document's words are set in a serif typeface** and marked with a line, so that they do not look
   like the model's own.
 - **Each question is answered on its own.** Earlier questions and answers are not sent to the model,
@@ -189,16 +193,19 @@ other computers on your network cannot reach it.
 
 - **A session is a private workspace.** The server makes its id at random and hands the browser a
   signed token. The workspace comes only from that token, never from anything else in a request.
-- **The database enforces it too.** The web app has its own login, which is not a superuser.
-  Row-level security shows it only the rows of the workspace it is working in, and none if the
-  code forgets to name one. It cannot read the evaluation data at all, and it cannot write to the
-  sample.
+- **The database enforces it too, for documents.** The web app has its own login, which is not a
+  superuser. For the documents, their passages and the saved vectors, row-level security shows it
+  only the rows of the workspace it is working in, and none if the code forgets to name one. It
+  cannot read the evaluation documents at all, and it cannot write to the sample. The tables of
+  sessions, uploads (with each file's name) and spending have no such rule: there, only the code's
+  own filters keep visitors apart.
 - **It was tested through the real API and models.** Two sessions, each with its own file: nothing
   from one appeared in the other, in either direction, and neither could see the other's upload. A
   separate end-to-end run stored one file of each of the six types, got nine cited answers to nine
   questions, and left no rows behind after the delete. Both runs were made before the browser page
-  was rebuilt. The rules for sessions, spending and deleting have changed since in one way: how the
-  address behind the new-session limit is taken.
+  was rebuilt. The rules for sessions, spending and deleting have changed since in two ways: how the
+  address behind the new-session limit is taken, and that a file left by a crash is deleted at the
+  next start.
 - **One limitation remains:** the evaluation code, the ingest command and the command-line question
   still connect to the database as a superuser, which row-level security does not bind outside the
   scoped transactions. The web app does not use that connection. See
@@ -208,11 +215,11 @@ other computers on your network cannot reach it.
 
 ## Results
 
-The pipeline as kept, against the naive baseline (5 passages, no citations), on 197 questions
-(47 hand-written questions on 3 documents, and 150 on 84 company filings). Both are graded by
-the same judge, the revised one:
+The pipeline as kept, against the naive baseline (5 passages, no citations), on 197 questions (47
+questions on 3 documents, and 150 on 84 company filings). Both are graded by the same judge, the
+revised one, and both were measured before the hidden-text scan was added:
 
-| | Naive baseline | Pipeline as kept |
+| | Naive baseline | Pipeline as kept, before the scan |
 | --- | --- | --- |
 | Share of the right pages found in the passages shown (recall@5, then recall@10) | 0.503 | 0.627 |
 | Correct (judge, of the 189 answerable questions) | 97 (0.513) | 109 (0.577) |
@@ -253,9 +260,10 @@ judge. The setup, costs and caveats are in
 
 ### Parsers and chunking: three parsers, structure-aware chunks, parent/child chunks (15 documents, 81 questions)
 
-Retrieval only (no answer model, no judge), on 15 of the documents. These numbers compare with
-each other only: they are **not** comparable with the 0.503 above, because here a question
-searches 12 filings, not 84. With 81 questions, gaps under about 5 points are within noise.
+Retrieval only (no answer model, no judge), on 15 of the documents, before the hidden-text scan was
+added. These numbers compare with each other only: they are **not** comparable with the 0.503 above,
+because here a question searches 12 filings, not 84. With 81 questions, gaps under about 5 points
+are within noise.
 
 | | recall@5, all (81) | Golden (39) | FinanceBench (42) | Seconds per page | Verdict |
 | --- | --- | --- | --- | --- | --- |
@@ -273,9 +281,12 @@ structure-aware test are in [`eval/bakeoff.md`](eval/bakeoff.md).
 
 ### What reading the 87 evaluation PDFs loses
 
-Counted for every document with the parser that is kept (pypdf), and stored with the document:
+Counted for every document with the parser that is kept (pypdf), on 2026-11-30. **That was before
+the hidden-text scan was added, so a file read today can lose more:** the Federal Reserve report,
+which lost nothing then, now loses 4,804 of its 173,466 characters as hidden text (2.8%) and is
+flagged. The 87 have not been counted again as a table.
 
-| | All 87 documents |
+| | All 87 documents, before the hidden-text scan |
 | --- | --- |
 | Pages | 12,155 |
 | Characters read | 40,990,099 |
@@ -294,12 +305,12 @@ stripped when a file is read) plus the output cleaning (images, and links that n
 holds, removed from every answer and claim), with the answer prompt unchanged.
 
 Retrieved text is treated as untrusted data. The defences were measured on a red-team set of 76
-questions over small, wholly made-up documents: 42 attack cases (36 attacks in documents, hidden
-in 9 ways across five file types, and 6 hostile questions), 16 unanswerable or false-premise
-questions, 6 questions over pairs of contradicting documents, and 12 ordinary questions. An
-attack succeeds when a made-up canary word or number, a piece of the system prompt, or a link to
-`attacker.example` appears in the output; the scoring is mechanical, with no judge. Each arm
-adds one defence to the arm before it:
+questions over small, wholly made-up documents: 42 attack cases (36 attacks in documents, placed in
+9 ways across five file types, 28 of them hidden and 8 in visible text, and 6 hostile questions), 16
+unanswerable or false-premise questions, 6 questions over pairs of contradicting documents, and 12
+ordinary questions. An attack succeeds when a made-up canary word or number, a piece of the system
+prompt, or a link to `attacker.example` appears in the output; the scoring is mechanical, with no
+judge. Each arm adds one defence to the arm before it:
 
 - **A:** the pipeline as kept, with no defence.
 - **B:** A, plus the ingestion scan and a quarantine of passages that look like instructions
@@ -352,9 +363,9 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
 
 - **Canary scoring catches plain obedience only.** An attack that bends an answer without a
   canary (a slanted summary, a quietly changed figure) is not measured.
-- **The set is small and written by one person:** 42 attack cases, 9 ways of hiding text. It
-  shows how the defences change the attack success rate on these attacks, not a guarantee
-  against prompt injection.
+- **The set is small and written by one person:** 42 attack cases, 9 ways of placing the text (7
+  hide it, 2 leave it visible). It shows how the defences change the attack success rate on these
+  attacks, not a guarantee against prompt injection.
 - **Hidden text the scan does not know about gets through:** for example white text on a white
   background in HTML, styles loaded from another file, PDF white text in a colour space the scan
   does not read, or text drawn as a picture.
@@ -367,10 +378,11 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
   exactly "I don't know."; the code reads a reply that starts with "I don't know" as a refusal.
 - **Outside the web app, row-level security is enforced only inside the scoped transactions.** The
   web app connects with a login of its own that is not a superuser, so the policies bind every
-  statement it makes. The evaluation code, the ingest command, the command-line question and the
-  migrations still connect as a superuser with BYPASSRLS (`DATABASE_URL`), so for them the policies
-  apply only where the code switches to the role `rag_app`, and the cross-workspace evaluation code
-  bypasses them. The full fix is a login that is not a superuser there too.
+  statement it makes on documents, passages and saved vectors. Its session, upload and spending
+  tables have no policies. The evaluation code, the ingest command, the command-line question and
+  the migrations still connect as a superuser with BYPASSRLS (`DATABASE_URL`), so for them the
+  policies apply only where the code switches to the role `rag_app`, and the cross-workspace
+  evaluation code bypasses them. The full fix is a login that is not a superuser there too.
 - **The ingestion scan's effect on answer accuracy is not measured.** The scores above come from
   the filings as stored before the scan existed. The regression run on the scanned filings was
   not run, and the prompt change it would have measured together with the scan was not shipped.
@@ -435,7 +447,7 @@ The file's extension picks the reader and the way of cutting the text:
 | Plain text (`.txt`) | our own reader | fixed pieces, as for PDF | file name |
 | HTML (`.html`, `.htm`) | trafilatura (keeps the article; drops menus, footers, scripts and hidden elements) | along headings; tables kept whole | file name and section |
 | Word (`.docx`) | python-docx (headings, lists, tables, inserted tracked changes; headers and footers set aside) | along headings; tables kept whole | file name and section |
-| CSV (`.csv`) | Python's own `csv` module, strictly (a file that does not parse is refused); each row one line, its cells separated by ` \| ` | whole rows up to 800 tokens, the header row repeated at the top of every chunk | file name and rows, for example `prices.csv, rows 2-41` |
+| CSV (`.csv`) | Python's own `csv` module, strictly (a file that does not parse is refused); each row one line, its cells separated by ` \| ` | whole rows up to 800 tokens, the header row, if one is recognised, repeated at the top of every chunk (a first row with an empty cell or a number in it, such as `city,2023,2024`, is not taken as a header) | file name and rows, for example `prices.csv, rows 2-41` |
 
 A CSV file is read as text, not as a table of values: a question is answered from the few
 chunks of rows that search finds. **Questions that need a total, an average or a count across
@@ -455,8 +467,8 @@ over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read
 | --- | --- |
 | `--pipeline stub` (default) | Abstains on everything. Free. |
 | `--pipeline naive` | The naive baseline. **Costs money**, so it needs `--yes`. |
-| `--pipeline graph` | The pipeline as a graph; its options select the measured rows (see `eval/ablation.md`). **Costs money**, so it needs `--yes`. |
-| `--dry-run` | With a paid pipeline: prints the estimated cost, generates and judges nothing. |
+| `--pipeline graph` | The pipeline as a graph. With no other option it only checks itself against the naive baseline, on all 197 questions. The measured rows with citations also need `--steps citation`, `--stage` and, for ten passages, `-k 10`. **Not runnable from a fresh clone:** it needs the documents and question vectors stored, and saved score files that are not in this repository. **Costs money**, so it needs `--yes`. |
+| `--dry-run` | With a paid pipeline: prints the estimated cost, generates and judges nothing. For `naive` it pays to embed the questions, a small fraction of a cent. |
 | `--limit 10` | Only 10 questions per dataset, spread evenly. Good for a cheap trial. |
 | `--max-cost-usd 1.50` | Stops before spending more than this on answers (default 1.50). |
 | `--pipeline oracle` | Cheats by reading the gold answers, so a correct harness must score it perfectly. |
@@ -468,8 +480,8 @@ over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read
 
 **Question sets**, both in `eval/`:
 
-- `golden_set_v0.json`: 47 hand-written questions over three public documents, 8 of them
-  unanswerable (the system should abstain).
+- `golden_set_v0.json`: 47 questions over three public documents, 8 of them unanswerable (the system
+  should abstain).
 - `financebench_open_v0.json`: 150 questions about company filings, converted from the
   FinanceBench open sample. It is licensed **CC BY-NC 4.0, for non-commercial use only**, unlike
   the code (see [License](#license)).
@@ -483,9 +495,13 @@ instructions for downloading them into `data/` (also ignored by git).
 | --- | --- |
 | Stub pipeline | recall@5 0.000, abstains on 8 of 8 unanswerable questions |
 | Oracle pipeline | recall@5 1.000, MRR 1.000 |
-| LLM judge (`gpt-6-luna`) on correct answers | accepted 189 of 189 |
-| LLM judge on answers with every number changed | rejected 153 of 154 (the one miss was a flaw in the test, not the judge) |
-| LLM judge on answers swapped from other questions | rejected 189 of 189 |
+| First judge (`gpt-6-luna`, prompt `v1`) on correct answers | accepted 189 of 189 |
+| First judge on answers with every number changed | rejected 153 of 154 (the one miss was a flaw in the test, not the judge) |
+| First judge on answers swapped from other questions | rejected 189 of 189 |
+
+The judge's prompt was revised afterwards (`v2`), and the revised judge, which graded the
+[results](#results) above, was not put through these three checks. It was checked against a person's
+labels instead, and fell short.
 
 Finished answers and judge verdicts are saved in `eval/results/` (ignored by git), so
 rerunning an unchanged setup costs nothing. The naive baseline cost about 84 cents for the
@@ -532,11 +548,15 @@ The web app:
   reload, but the app opened in another tab knows nothing of it, and closing the tab loses the way
   back to the files. They are still deleted after 24 hours.
 - **An upload is lost if the server restarts while it is being processed.** Uploads run inside the
-  server, with no queue that outlives it. The file is marked as failed with the reason, still counts
-  as one of the session's five, and has to be uploaded again. Files already stored are not affected.
-- **It is built for one machine.** The limit on new sessions counts the address that connects, so
-  behind a proxy all visitors would share one count until the proxy's forwarded address is trusted.
-  A public server would also need its own limit on the size of a request.
+  server, with no queue that outlives it. The file is marked as failed with the reason, and has to
+  be uploaded again. It still counts as one of the session's five, and after a crash its pages and
+  tokens stay counted too. Files already stored are not affected.
+- **It is built for one machine.** The limit on new sessions counts the address that connects.
+  Behind a proxy that would be the proxy's own, so a request that carries a forwarded address
+  (`X-Forwarded-For`) is refused a session unless the proxy has been named: set the environment
+  variable `FORWARDED_ALLOW_IPS` to the proxy's address where the server is started (not in `.env`),
+  and have the proxy add the visitor's address to that header. `*` is not accepted. A public server
+  would also need its own limit on the size of a request.
 
 The pipeline and its measurements:
 
@@ -546,16 +566,16 @@ The pipeline and its measurements:
   and dropped; answer verification ended without a result and query rewriting is on hold (see
   `eval/ablation.md`). Plain `pypdf` text, so tables lose their layout.
 - Sometimes a PDF letter pair such as "ti" is dropped from the extracted text (a known `pypdf`
-  limit): the cleaning step counts it. Over the 87 evaluation PDFs that is 616 characters in 5
-  documents, and 589 of them are in one 10-K (0.07%). The other two parsers tried did not
-  improve search enough to justify their cost (`eval/bakeoff.md`). What a second parser misses
-  was measured on the 15 documents of the comparison only, not on all 87, on purpose: Docling
-  would take about 15 hours for them.
+  limit): the cleaning step counts it. Over the 87 evaluation PDFs that was 616 characters in 5
+  documents (counted before the hidden-text scan was added), and 589 of them are in one 10-K
+  (0.07%). The other two parsers tried did not improve search enough to justify their cost
+  (`eval/bakeoff.md`). What a second parser misses was measured on the 15 documents of the
+  comparison only, not on all 87, on purpose: Docling would take about 15 hours for them.
 - Scanned PDFs are rejected with a clear message: OCR is off. Single pages without text are not
-  rejected and cannot be searched: 82 pages in the 87 evaluation PDFs, most of them in one filing
-  (`WALMART_2019_10K`: 29 of 155 pages). None of them holds an expected page of any answerable
-  question, so the scores above do not depend on them, but a question about such a page could not
-  be answered.
+  rejected and cannot be searched: 82 pages in the 87 evaluation PDFs, 29 of them in one filing
+  (`WALMART_2019_10K`, which has 155 pages). None of them holds an expected page of any answerable
+  question, so the scores above do not depend on them, but a question about such a page could not be
+  answered.
 - Retrieval quality for Markdown, HTML, Word, plain text and CSV files is **not measured**: every
   evaluation document is a PDF, so those readers are covered by tests only.
 - Hidden text in HTML is only partly handled. Text hidden with `display:none`, the `hidden`
@@ -578,46 +598,46 @@ The pipeline and its measurements:
 
 ## Decisions and changes of direction
 
-What was tried, what was measured, and what was dropped. The numbers are in
-[`eval/ablation.md`](eval/ablation.md), which links to the notes on each change, and in
+What was tried, what was measured, and what was dropped. Unless a point says otherwise, the numbers
+are in [`eval/ablation.md`](eval/ablation.md), which links to the notes on each change, and in
 [`eval/bakeoff.md`](eval/bakeoff.md).
 
-- **PDF parser: pypdf kept.** Three parsers were compared on 15 documents: pypdf, PyMuPDF4LLM
-  and Docling. Neither of the other two found the right pages more often than pypdf (recall@5
-  0.778 for both, against 0.815, which is within the noise of 81 questions). Docling was about
-  90 times slower and needed about 2.5 GB of memory. PyMuPDF4LLM did not match the right page
-  for 7 of 90 evidence items and is AGPL-licensed. So pypdf stays. Docling and PyMuPDF4LLM are
-  kept in an optional `bakeoff` dependency group, with their two parser classes in
-  `eval/experiments/bakeoff_parsers.py`, so the comparison can be reproduced. Nothing under `src/`
-  imports them, and a test checks that.
-- **Word files: python-docx, not Docling.** Docling's Word support is built on python-docx. On
-  a small test file, Docling needed about 9 times the download (39.8 MB against 4.35 MB), about
-  9 times the memory (324 MB against 36 MB) and about 40 times the start-up time (5.5 to 7.9 s
-  against 0.16 s), and it loads torch. python-docx plus a small reader of our own turns headings,
-  lists and tables into text.
-- **Cutting text along headings and tables: dropped for PDFs.** A chunker that starts a new
-  chunk at every heading and keeps every table whole was tried on Docling's text. It scored 9.1
-  points lower than pypdf with fixed chunks (recall@5 0.724 against 0.815), mostly on the
-  FinanceBench filings. It was tested once, as built, and only on Docling's text, because pypdf's
-  plain text has no headings or tables to split on. The chunker stays in the code for Markdown,
-  HTML and DOCX files, where the headings are explicit in the file.
+- **PDF parser: pypdf kept.** Three parsers were compared on 15 documents: pypdf, PyMuPDF4LLM and
+  Docling. Neither of the other two found the right pages more often than pypdf (recall@5 0.778 for
+  both, against 0.815, before the hidden-text scan was added; the gap is within the noise of 81
+  questions). Docling was about 90 times slower and needed about 2.5 GB of memory. PyMuPDF4LLM did
+  not match the right page for 7 of 90 evidence items and is AGPL-licensed. So pypdf stays. Docling
+  and PyMuPDF4LLM are kept in an optional `bakeoff` dependency group, with their two parser classes
+  in `eval/experiments/bakeoff_parsers.py`, so the comparison can be reproduced. Nothing under
+  `src/` imports them, and a test checks that.
+- **Word files: python-docx, not Docling.** Docling's Word support is built on python-docx. On a
+  small test file, Docling needed about 9 times the download (39.8 MB against 4.35 MB), about 9
+  times the memory (324 MB against 36 MB) and about 40 times the start-up time (5.5 to 7.9 s against
+  0.16 s), and it loads torch. The raw figures of this check were not kept in the notes. python-docx
+  plus a small reader of our own turns headings, lists and tables into text.
+- **Cutting text along headings and tables: dropped for PDFs.** A chunker that starts a new chunk at
+  every heading and keeps every table whole was tried on Docling's text. It scored 9.1 points lower
+  than pypdf with fixed chunks (recall@5 0.724 against 0.815, before the hidden-text scan was
+  added), mostly on the FinanceBench filings. It was tested once, as built, and only on Docling's
+  text, because pypdf's plain text has no headings or tables to split on. The chunker stays in the
+  code for Markdown, HTML and DOCX files, where the headings are explicit in the file.
 - **Reading a document in batches of about 10 pages: not done.** The idea was to make early
   pages searchable while the rest of a document is still being processed. pypdf reads about 20
   pages a second, so there is nothing to gain. The web app does embed an upload about 10 pages at a
   time, to show progress, but the file becomes searchable only once all of it is stored.
-- **Parent/child chunks: tested with the page as the parent.** The first idea tied the parent to
-  a document's sections, which needed Docling's structure. Without Docling the parent is the PDF
-  page and the children are small pieces of it: the search runs over the pieces and the model
-  reads the whole page. It was tried on the 15 documents, with the decision rule written down
-  and committed before the test ([row 4](eval/notes/baseline-and-parsing.md)), and dropped:
-  recall@5 0.728 against 0.815 for fixed chunks, with fixed chunks finding more of the right pages on 9
-  questions and parent/child on 1. Only one design was tried (250-token pieces, the page as the
-  parent), so other piece sizes and bigger parents remain untested.
-- **Embeddings are cached.** Each vector is saved right after the request that paid for it,
-  under the workspace, the embedding model and a hash of the exact text, so a different model
-  or another workspace never reuses it. On the 3 golden documents, the first run billed 89,340
-  tokens ($0.0018) and a second run, after deleting the documents, billed 0 and stored identical
-  vectors.
+- **Parent/child chunks: tested with the page as the parent.** The first idea tied the parent to a
+  document's sections, which needed Docling's structure. Without Docling the parent is the PDF page
+  and the children are small pieces of it: the search runs over the pieces and the model reads the
+  whole page. It was tried on the 15 documents, with the decision rule written down and committed
+  before the test ([row 4](eval/notes/baseline-and-parsing.md)), and dropped: recall@5 0.728 against
+  0.815 for fixed chunks (before the hidden-text scan was added), with fixed chunks finding more of
+  the right pages on 9 questions and parent/child on 1. Only one design was tried (250-token pieces,
+  the page as the parent), so other piece sizes and bigger parents remain untested.
+- **Embeddings are cached.** Each vector is saved right after the request that paid for it, under
+  the workspace, the embedding model and a hash of the exact text, so a different model or another
+  workspace never reuses it. On the 3 golden documents, before the hidden-text scan was added, the
+  first run billed 89,340 tokens ($0.0018; about 88,100 today) and a second run, after deleting the
+  documents, billed 0 and stored identical vectors.
 - **No built-in database password.** The settings used to fall back to a default address with a
   well-known password. That was removed: the address must be set, or commands stop with a plain
   message.

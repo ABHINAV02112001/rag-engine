@@ -5,7 +5,7 @@ Endpoints so far:
 - ``GET /``: the React app's built page; its files at ``/assets/...`` and ``/favicon.svg``, and
   the licenses of its fonts and packages at ``/font-licenses.txt`` and ``/package-licenses.txt``.
 - ``POST /sessions``: start an anonymous session (at most 5 an hour from one network address:
-  the connection's own; no header can name another).
+  the connection's own, or the one forwarded by a proxy named in FORWARDED_ALLOW_IPS).
   Answers with a signed token; every other request carries it in the ``X-Session-Token``
   header. The workspace a request belongs to comes only from that token, never from the request.
 - ``POST /uploads``: save one file and start its upload job (src/api/jobs.py) in the
@@ -27,7 +27,8 @@ Endpoints so far:
 
 Every database statement runs under the web app's own login (APP_DATABASE_URL, role rag_web),
 never as the database owner. Sessions, quotas, the global spend caps and the retention sweep
-are in src/api/sessions.py; the sweep runs at start-up and every 10 minutes.
+are in src/api/sessions.py; the sweep runs at start-up and every 10 minutes. A file left in the
+upload folder by a stopped process is deleted at start-up.
 
 No error reaches the visitor as a stack trace or an internal message: refusals carry the plain
 reason from the job's rules, and anything unexpected is answered with one fixed sentence and
@@ -40,6 +41,7 @@ No CORS header is ever sent: the page and the API share one address.
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import tempfile
 from collections.abc import AsyncIterator
@@ -58,7 +60,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.agent.graph import GraphPipeline, Reply
 from src.api import sessions
-from src.api.jobs import MAX_UPLOAD_BYTES, UploadRefused, run_job, save_upload
+from src.api.jobs import (
+    MAX_UPLOAD_BYTES,
+    UploadRefused,
+    delete_leftover_uploads,
+    run_job,
+    save_upload,
+)
 from src.api.sessions import LimitReached, SessionInvalid
 from src.ask import PIPELINE_SETTINGS
 from src.common.config import MissingSettingError, get_settings
@@ -160,14 +168,15 @@ async def sweep_every_ten_minutes(state: WebState) -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """At start-up: settle every open reservation as spent, mark jobs a stopped process left
-    unfinished as failed, and sweep. Then sweep every 10 minutes."""
+    """At start-up: delete the files a stopped process left behind, settle every open reservation
+    as spent, mark its unfinished jobs as failed, and sweep. Then sweep every 10 minutes."""
     try:
         state = application.dependency_overrides.get(web_state, web_state)()
     except MissingSettingError as exc:
         application.state.missing_setting = str(exc)  # read by PlainStartUpError
         raise
     now = application.dependency_overrides.get(current_time, current_time)()
+    await asyncio.to_thread(delete_leftover_uploads, state.upload_folder)
     await asyncio.to_thread(sessions.on_start, state.session_factory, now)
     task = asyncio.create_task(sweep_every_ten_minutes(state))
     try:
@@ -258,9 +267,29 @@ async def add_security_headers(request: Request, call_next):
     return with_security_headers(await call_next(request))
 
 
+UNKNOWN_PROXY = (
+    "This request came through a proxy the server has not been told about, so no session was "
+    "started."
+)
+
+
+def proxy_is_configured() -> bool:
+    """Whether FORWARDED_ALLOW_IPS names the proxies to believe. "Every address" names none."""
+    names = [n.strip() for n in os.environ.get("FORWARDED_ALLOW_IPS", "").split(",")]
+    return any(names) and not any(n == "*" or n.endswith("/0") for n in names)
+
+
 def visitor_address(request: Request) -> str:
-    """The address the new-session limit counts: the connection's own. The browser talks to
-    the API directly, so no header can name another address, not even from this machine."""
+    """The address the new-session limit counts: the connection's own, or the one forwarded by a
+    proxy named in FORWARDED_ALLOW_IPS.
+
+    uvicorn reads that variable too, and replaces the connection's address by the forwarded one
+    before the app sees the request. When the variable is not set it does so for any connection
+    from this machine, and the real address is then lost. So without it a request that carries a
+    forwarded address is refused a session: ignoring the header here would be too late."""
+    if "x-forwarded-for" in request.headers and not proxy_is_configured():
+        log.warning("session refused: forwarded address, but FORWARDED_ALLOW_IPS names no proxy")
+        raise HTTPException(status_code=400, detail=UNKNOWN_PROXY)
     return request.client.host if request.client else "unknown"
 
 

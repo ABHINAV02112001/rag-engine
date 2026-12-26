@@ -24,7 +24,8 @@ The order, fixed in eval/notes/web-app.md ("The web app: decisions and fixed set
    cache. The embedder makes no retries: a failure ends the job with a plain reason.
 7. **The document is stored in one transaction at the end** (``store_document``), so a job that
    fails partway leaves nothing stored. Vectors bought before the failure stay in the cache.
-8. **The temporary file is deleted** whether the job succeeded or failed.
+8. **The temporary file is deleted** whether the job succeeded or failed. If the process is
+   stopped before that, the next start-up deletes it (``delete_leftover_uploads``).
 
 The sample document is stored by the same steps, run once by hand as the database owner:
 ``uv run python -m src.api.jobs ingest-sample --dry-run``, then with ``--yes`` (cap $0.01).
@@ -35,6 +36,7 @@ failure is logged as its error type only.
 """
 
 import logging
+import re
 import unicodedata
 import uuid
 import zipfile
@@ -170,6 +172,24 @@ def save_upload(stream: BinaryIO, raw_name: str | None, folder: Path) -> SavedUp
         path.unlink(missing_ok=True)
         raise
     return SavedUpload(path=path, name=name, declared_format=fmt)
+
+
+SAVED_NAME = re.compile(rf"[0-9a-f]{{32}}({'|'.join(map(re.escape, SAVED_SUFFIX.values()))})")
+
+
+def delete_leftover_uploads(folder: Path) -> int:
+    """Delete the uploads a stopped process left in ``folder``; returns how many. Run at start-up,
+    when no job can be running. Only names ``save_upload`` makes are touched."""
+    deleted = 0
+    for path in folder.iterdir() if folder.is_dir() else ():
+        if not SAVED_NAME.fullmatch(path.name):
+            continue
+        try:
+            path.unlink()
+            deleted += 1
+        except OSError as exc:  # the next start tries again
+            log.error("a leftover upload could not be deleted (%s)", type(exc).__name__)
+    return deleted
 
 
 def content_format(path: Path) -> str:

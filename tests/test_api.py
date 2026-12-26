@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
@@ -478,8 +479,8 @@ def stored_hashes(owner) -> set[str]:
 
 @pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "203.0.113.9"])
 def test_the_visitor_header_is_ignored_even_from_loopback(visitor, owner, peer) -> None:
-    """The browser talks to the API directly, so the connection's own address is counted and no
-    header can name another, not even from this machine."""
+    """The page's old header for the address: the connection's own is counted, even when that is
+    this machine. (The header proxies use is tested below, through the real server.)"""
     connection = from_address(peer)
     forged = [f"198.51.100.{n}" for n in range(6)]
     codes = [
@@ -507,6 +508,92 @@ def test_at_start_up_open_reservations_are_settled_and_unfinished_jobs_fail(
     with Session(owner) as s:
         left = s.scalar(select(IngestJob))
     assert (left.status, left.error) == ("failed", sessions.INTERRUPTED)
+
+
+def test_an_upload_left_by_a_crash_is_deleted_at_the_next_start(web_factory, folder) -> None:
+    saved = [jobs.save_upload(io.BytesIO(b"left"), f"a{s}", folder) for s in jobs.UPLOAD_FORMATS]
+    assert all(s.path.exists() for s in saved)
+    others = [folder / "notes.txt", folder / ("a" * 32 + ".exe"), folder / ("a" * 31 + ".pdf")]
+    for path in others:  # not names the app makes, so not the app's to delete
+        path.write_text("someone else's", encoding="utf-8")
+    state = WebState(web_factory, FakeEmbedder(), folder, SECRET, FakeLLM())
+    app.dependency_overrides[web_state] = lambda: state
+    try:
+        with TestClient(app):  # runs the start-up
+            assert sorted(folder.iterdir()) == sorted(others)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_a_leftover_that_cannot_be_deleted_does_not_stop_the_start(folder, caplog) -> None:
+    assert jobs.delete_leftover_uploads(folder) == 0  # no folder yet
+    (folder / ("b" * 32 + ".pdf")).mkdir(parents=True)  # a folder: unlink fails
+    left = jobs.save_upload(io.BytesIO(b"left"), "a.txt", folder)
+    assert jobs.delete_leftover_uploads(folder) == 1
+    assert not left.path.exists() and "could not be deleted" in caplog.text
+
+
+# --- the address behind the new-session limit, through the real server ----------------------------
+
+
+@contextlib.contextmanager
+def served(monkeypatch, allowed: str | None):
+    """The app under uvicorn with its own defaults, as the README starts it. Only the real server
+    shows the fault: uvicorn swaps the address before the app sees the request."""
+    if allowed is None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", allowed)
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_config=None))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "the server did not start"
+            time.sleep(0.02)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        def new_session(forwarded: str | None = None) -> httpx.Response:
+            headers = {} if forwarded is None else {"X-Forwarded-For": forwarded}
+            return httpx.post(f"http://127.0.0.1:{port}/sessions", headers=headers, timeout=20)
+
+        yield new_session
+    finally:
+        server.should_exit = True
+        thread.join(20)
+
+
+@pytest.mark.parametrize("allowed", [None, "", "*", "0.0.0.0/0", "10.0.0.9, *"])
+def test_a_forwarded_address_never_gets_past_the_limit_when_no_proxy_is_named(
+    visitor, owner, monkeypatch, allowed
+) -> None:
+    with served(monkeypatch, allowed) as new_session:
+        assert [new_session().status_code for _ in range(6)] == [201] * 5 + [429]
+        forged = [new_session(f"203.0.113.{n}") for n in range(3)]
+    assert [(r.status_code, r.json()["detail"]) for r in forged] == [
+        (400, app_module.UNKNOWN_PROXY)
+    ] * 3
+    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "127.0.0.1")}
+
+
+def test_a_named_proxy_s_visitors_are_counted_apart_and_cannot_choose_their_address(
+    visitor, owner, monkeypatch
+) -> None:
+    with served(monkeypatch, "127.0.0.1") as new_session:
+        # A proxy adds the address it saw at the end; whatever the visitor sent stays before it.
+        sent = [new_session(f"203.0.113.{n}, 198.51.100.7").status_code for n in range(6)]
+        assert sent == [201] * 5 + [429]
+        assert new_session("198.51.100.8").status_code == 201
+
+
+def test_a_forwarded_address_is_ignored_from_a_connection_that_is_not_the_named_proxy(
+    visitor, owner, monkeypatch
+) -> None:
+    with served(monkeypatch, "10.0.0.9") as new_session:
+        sent = [new_session(f"203.0.113.{n}").status_code for n in range(6)]
+    assert sent == [201] * 5 + [429]
+    assert stored_hashes(owner) == {sessions.address_hash(SECRET, "127.0.0.1")}
 
 
 # --- the per-session quotas, each at its edge ----------------------------------------------------
