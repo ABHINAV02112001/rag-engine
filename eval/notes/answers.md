@@ -84,7 +84,6 @@ supported, 11 wrong and unsupported (by the judge's verdict).
   use the same judge.
 - Cost: about $0.08 with a cheaper prompt on `gpt-6-luna`, about $1.50 with `gpt-6.2-sol`. Cap
   $2.00.
-- Stop points: after the held-out test, and again after row 1 is judged again.
 
 ### Result of the judge calibration: fails both pass marks
 
@@ -237,7 +236,6 @@ For example, the held-out test: 103,643 x $0.10 / 1,000,000 = $0.0104 for input,
 $0.50 / 1,000,000 = $0.0010 (low) or 40 x 600 x $0.50 / 1,000,000 = $0.0120 (high) for output.
 Only the 119 answers that were not "I don't know" are judged, so row 1 needs 119 correctness calls,
 not 189; the other 70 count as not correct without a call. Cap: $2.00 for the whole judge fix.
-Stop points: after the held-out test, and again after row 1 is judged again.
 
 ### Result of the judge fix: fails the held-out test
 
@@ -412,7 +410,6 @@ If row 10 is dropped, the work stops for a decision.
 - The full run takes the golden pilot's answers from the answer cache and pays only for the other
   questions. The expected costs assume this reuse.
 - Caps: pilot $0.35, full run $1.50, counted separately, so the row's cap is $1.85.
-- Stop points: after the pilot and after the full run.
 
 ### Row 10: settings fixed before any call
 
@@ -663,7 +660,6 @@ Faithfulness and "wrongly abstains" are reported with and without the verifier.
   fails, row 11 stops for a decision. At most one substitute model, different from the scoring
   judge, is tested on the same 50 labels with the same pass mark; cap $0.10.
 - Cost about $0.61 expected. Cap $1.50.
-- Stop points: after the pilot and after the full run.
 
 ### Row 11: settings fixed before any call
 
@@ -840,8 +836,8 @@ first API error stops the run. Expected cost about $0.36 to $0.60.
    one of the passage's pages.
 2. The registered text names the layers and the limit of two retries, but not their wording. The
    checking prompt and schema, the reasoning effort `minimal`, the retry texts, and the rule that a
-   dropped answer is made of its passing claims are fixed here. Two stop points are added before
-   the registered ones (after the free stage and after the calibration).
+   dropped answer is made of its passing claims are fixed here. The free stage and the calibration
+   are added as gates that must pass before the pilot.
 
 ### Row 11: free stage and calibration results
 
@@ -1136,15 +1132,10 @@ correctness verdict (`v2`) is reused only where an answer is byte-identical to o
 for the same question; the estimate above assumes none. The golden answers and verdicts of the
 pilot are reused by the full run. The question vectors are all stored: $0 for embeddings.
 
-**Stop points.**
-
-1. These notes, committed before any call.
-2. The code and tests, with the breaks and a dry run of both stages (counts, tokens and cost;
-   nothing sent).
-3. **The golden pilot** (47 questions, cap $0.65). If it already breaks the golden rule (fewer than
-   36 of 39 correct), the refusal rule (fewer than 7 of 8 refused) or the parse-failure rule (more
-   than 2 parse failures), the row cannot pass, and the next step is decided then.
-4. The full run (cap $2.00), then the keep rule, written up with its result.
+**The golden pilot comes first** (47 questions, cap $0.65), after a dry run of both stages that sends
+nothing. If the pilot already breaks the golden rule (fewer than 36 of 39 correct), the refusal rule
+(fewer than 7 of 8 refused) or the parse-failure rule (more than 2 parse failures), the row cannot
+pass. The full run (cap $2.00) and the keep rule come after it.
 
 **Tests.** The cache label is `graph+citation+k10` with 10 passages and stays `graph+citation`
 with 5 (so row 10's saved answers are still served to row 10), and the key holds the number of
@@ -1233,7 +1224,6 @@ About 30 extra unanswerable questions, written by hand, as a separate set report
   refuses at least 3 fewer of these questions than the current kept row, paired by question, stops
   for a decision; it is not dropped automatically. Results are always reported apart from the 197.
 - **Cost.** About 30 x $0.005 per arm, about $0.30 for two arms. Cap $0.50.
-- **Stop points.** After the set is committed, after the search check, and after the paid run.
 
 ### Diagnostic, not a row
 

@@ -204,7 +204,7 @@ the bake-off), so the comparison is paired.
 3. MRR, the FinanceBench and table-versus-text splits, the context size and the cost do not
    decide it. They are reported next to the verdict.
 4. The pilot is run once. The numbers 250, 25, 5 and 1,500 are not tuned after seeing its
-   results. Passing only allows the full run, which needs its own approval.
+   results. Passing only allows the full run; it keeps nothing by itself.
 
 **Cost.** The pilot embeds about 706,000 tokens of children and 2,000 of questions: about
 $0.014, against a cap of $0.15, after a free dry run (`uv run python -m eval.experiments.parent_child`). If

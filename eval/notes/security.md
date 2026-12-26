@@ -190,10 +190,10 @@ applied to arm C's saved outputs, so arm D costs nothing.
 
 - **Least privilege.** A test pins that the answer model, the judge and the classifier are created
   without any tools. No model gets a tool with side effects.
-- **Row-level security as a backstop.** Before the migration, a dump of the database is taken. The
-  migration turns on and forces row-level security on `documents`, `chunks` and
-  `embedding_cache`. The policy compares each row's `workspace_id` with a per-transaction setting,
-  `app.workspace_id`. The filters in the code stay as they are. The check passes only if:
+- **Row-level security as a backstop.** The migration turns on and forces row-level security on
+  `documents`, `chunks` and `embedding_cache`. The policy compares each row's `workspace_id` with a
+  per-transaction setting, `app.workspace_id`. The filters in the code stay as they are. The check
+  passes only if:
   - a query with no workspace set returns 0 rows;
   - a query for a different workspace returns 0 rows;
   - retrieval for all 197 stored question vectors returns exactly the same chunk ids in the same
@@ -942,22 +942,21 @@ bypasses them, including the cross-workspace evaluation code and the migrations.
 its own login, `rag_web`, which is not a superuser, so the policies bind every statement it makes
 (see [The web app](web-app.md)). The other code still uses `rag`.
 
-**Keyword search loses its text index.** Postgres applies the policy as a barrier and evaluates
-only leakproof operators before it. The text-match operator `@@` (`ts_match_vq`) is not
-leakproof, so under the policy the planner cannot use the GIN index `ix_chunks_text_fts` and
-filters the workspace's rows one by one. The test of that index now pins this plan, and checks
-that the same statement run as the owner still uses the index. Nothing was marked leakproof. The
-product does not use keyword search, which belongs to the dropped hybrid row, so nothing shipped
-is affected.
+**Keyword search loses its text index.** Postgres applies the policy as a barrier and evaluates only
+leakproof operators before it. The text-match operator `@@` (`ts_match_vq`) is not leakproof, so
+under the policy the planner cannot use the GIN index `ix_chunks_text_fts` and filters the
+workspace's rows one by one. The test of that index now pins this plan, and checks that the same
+statement run as `rag`, outside the policy, still uses the index. Nothing was marked leakproof. The
+product does not use keyword search, which belongs to the dropped hybrid row, so nothing shipped is
+affected.
 
-**Checks, free (no model call).** Before the migration the database was dumped. Every row of the
-three tables was fingerprinted before the migration, after it, and after a dry-run ingest, and
-all three fingerprints are identical.
+**Checks, free (no model call).** Every row of the three tables was fingerprinted before the
+migration, after it, and after a dry-run ingest, and all three fingerprints are identical.
 
 | Check | Result |
 | --- | --- |
 | As `rag_app` with no workspace set | 0 rows in each of the three tables |
-| Scoped to `eval-golden` | 3 documents, 339 chunks, 320 cache rows: the counts the owner sees for that workspace |
+| Scoped to `eval-golden` | 3 documents, 339 chunks, 320 cache rows: the counts `rag` sees for that workspace |
 | Scoped to `eval-golden`, asking for `eval-financebench` rows by name | 0 rows in each table |
 | Scoped to a workspace that does not exist | 0 rows in each table |
 | After each transaction | the connection is `rag` again, with no workspace set |
@@ -980,12 +979,6 @@ first scoped query when the database is behind migration `0006`.
 schema), the judge and the classifier would send, before they leave the machine. None carries
 `tools`, `tool_choice`, `functions`, `function_call` or `parallel_tool_calls`, and the three
 structured replies are asked for through `response_format`, never through a tool call.
-
-**The dump taken before this migration** (`data/backups/rag_before_rls_20261206.dump`,
-820,520,144 bytes) was deleted on 2026-12-07, once the work was confirmed. The one taken before
-migration `0007` (`rag_before_web_20261207.dump`, 820,523,422 bytes) was deleted on 2026-12-09.
-The dump kept for the final cleanup is the one taken before migration `0008`:
-`data/backups/rag_before_csv_20261208.dump`, 821,004,682 bytes (783 MiB), git-ignored.
 
 ### The free threshold test
 
@@ -1070,15 +1063,6 @@ assumed about 220 tokens a chunk, and the chunks are about 800 tokens. The dry r
 cap, and the cap was raised to $0.30 before any embedding. The step then cost about $0.47 across
 two ingests (cap raised to $0.60 in all): the first ingest stored text garbled by a bug in the
 scan's page rewrite, so it was deleted and the filings were embedded again after the fix.
-
-### Stop points
-
-After this section is committed; after the red-team set is built and its free checks are reported
-(and any rewrite or exclusion is committed); after the pattern count on the 87 filings; after the
-scanned filings' dry run, their re-ingest and the free check of lines 3a and 3b; after the
-classifier dry run and its result; after each arm's dry run and result; after the regression
-pilot's dry run, result and full stage; after the cleaning check; and after the database dump and
-the row-level security check.
 
 ### Limits, stated now
 

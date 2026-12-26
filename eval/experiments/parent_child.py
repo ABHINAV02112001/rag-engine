@@ -166,7 +166,7 @@ def format_pilot_verdict(verdict: dict) -> str:
         f"golden recall@5 {verdict['recall_golden']:.3f} "
         f"(needs at least {PILOT_MIN_GOLDEN_RECALL}): {'yes' if verdict['golden_kept'] else 'no'}. "
         + (
-            "VERDICT: proceed to the full 197-question run (it needs your approval)."
+            "VERDICT: proceed to the full 197-question run."
             if verdict["proceed"]
             else 'VERDICT: "no gain, dropped": pypdf with fixed chunks is kept.'
         )

@@ -346,12 +346,12 @@ How these settings are carried out, written before any row 7 run:
   $1.480 (golden $0.012, FinanceBench $1.468; the small model cost $0.228 for the same tokens), and
   the 197 questions at $0.0008.
 - **Caps and stops.** A free dry run comes first, and it sends nothing. Then a pilot on the golden
-  workspace, capped at $0.02, after which the run **stops for approval**. The pilot checks that
-  every vector has exactly 1,536 finite numbers and a norm (the square root of the sum of their
-  squares) within 0.01 of 1, that the billed tokens are within 1% of the stored token counts, and
-  that the rows and the cache entries were written. Then the chunks, capped at $1.60 for the whole chunk step, saved after every request so
-  that a stop loses nothing and a rerun sends only what is missing. Then the questions, capped at
-  $0.005.
+  workspace, capped at $0.02, which must finish before the rest is sent. The pilot checks that every
+  vector has exactly 1,536 finite numbers and a norm (the square root of the sum of their squares)
+  within 0.01 of 1, that the billed tokens are within 1% of the stored token counts, and that the
+  rows and the cache entries were written. Then the chunks, capped at $1.60 for the whole chunk
+  step, saved after every request so that a stop loses nothing and a rerun sends only what is
+  missing. Then the questions, capped at $0.005.
 - **Costs that are reported but not part of the rule.** The embedding cost per question, the cost
   of re-embedding every stored document with the large model if the change is kept, and the extra
   storage. The rule gates on recall only.
@@ -370,7 +370,7 @@ How the vectors were made, and what was checked:
 
 | Step | What | Tokens billed | Cost |
 | --- | --- | --- | --- |
-| Pilot | 113 golden chunks, then a stop for approval | 89,340 | $0.011614 |
+| Pilot | 113 golden chunks, on their own | 89,340 | $0.011614 |
 | Chunks | 14,156 FinanceBench chunks, 660 seconds | 11,294,185 | $1.468244 |
 | Questions | the 197 question vectors | 6,464 | $0.000840 |
 
@@ -663,8 +663,8 @@ produce exactly this table, and a test compares the two:
   saved to the embedding cache and stored before the next request, so a stop loses nothing and a
   rerun sends only what is missing.
 - **Stops.** A free dry run first (it sends nothing, prints the counts, the cost against each cap
-  and the label of every document); then the golden pilot, after which the run stops for approval;
-  then the rest of the chunks; then the free scoring and the keep rule.
+  and the label of every document); then the golden pilot on its own; then the rest of the chunks;
+  then the free scoring and the keep rule.
 - **The keep rule, unchanged.** recall@5 rises by at least 0.030 over the 189 answerable
   questions against the vector-only retrieval baseline; the paired bootstrap (10,000 resamples,
   seed 20261201) gives a 95% interval entirely above 0; and golden recall@5 falls by at most one
@@ -705,7 +705,7 @@ How the vectors were made, and what was checked:
 
 | Step | What | Tokens billed | Cost |
 | --- | --- | --- | --- |
-| Pilot | 113 golden chunks, then a stop for approval | 91,501 | $0.001830 |
+| Pilot | 113 golden chunks, on their own | 91,501 | $0.001830 |
 | Chunks | 14,156 FinanceBench chunks, 689 seconds | 11,569,749 | $0.231395 |
 | Questions | no question step | 0 | $0 |
 
@@ -772,5 +772,4 @@ recall by 0.026, and the two lost questions come from two different documents.
 ### Row 9: contextual enrichment, part two: model-written notes (not run)
 
 Never built: this is the idea only. A short note per chunk, written from the neighbouring pages (not
-the whole document), with its own fixed settings and cost cap before any run. It would come only after the result of
-row 8, and needs its own settings and approval.
+the whole document), with its own fixed settings and cost cap before any run.

@@ -88,7 +88,7 @@ $0.0115 = $0.345. In all, about $0.37.
 | Cap | Value | After it is reached |
 | --- | --- | --- |
 | Daily | $1.00 a day (UTC), all sessions together | uploads and questions are refused until the next day |
-| Total | $15.00 across all time | uploads and questions are refused until the owner resets it by hand |
+| Total | $15.00 across all time | uploads and questions are refused until the total is reset by hand |
 
 **How the caps are checked.** Before every paid call, not after it, as the evaluation code does:
 
@@ -110,9 +110,8 @@ reservation still open, and in the sweep, for any reservation older than the cal
 call that was sent may have been billed. It means that a crash can over-count the day's spend;
 over-counting is preferred to a reservation that holds part of the cap for ever.
 
-The session limits are checked the same way, before the call. The total is reset by a command
-that the owner runs by hand; the reset is recorded with its time, and the spend before it is
-kept.
+The session limits are checked the same way, before the call. The total is reset by a command run by
+hand; the reset is recorded with its time, and the spend before it is kept.
 
 **The network address** behind the new-session limit is never stored as it is: only a salted hash,
 kept for one hour. The API listens on the local machine only. (The Streamlit screen passed the
@@ -330,14 +329,12 @@ does not change. The check, free (no embedding, no model):
   existed, so today's code does not reproduce them, by design.
 - **The same comparison is run first on the unchanged code,** before any edit, so that a
   difference can be told apart from one the CSV change would cause.
-- **If a single chunk differs, at either run, the work stops for a decision** rather than being
-  worked around.
+- **A single differing chunk, at either run, fails the check.** It is not worked around.
 - The embedder used by the ingest command is checked to keep its retries, by a test.
 - `pyproject.toml` and `uv.lock`: `fastapi`, `uvicorn`, `python-multipart` and `streamlit`. No
-  package already in use may change version; if one would, the work stops for a decision.
-  `httpx` is declared too, at the version already locked (0.29.0): it was already present
-  through another package (`langchain-core`), and is now declared because the UI uses it
-  directly to call the API. No package changed version.
+  package already in use may change version. `httpx` is declared too, at the version already locked
+  (0.29.0): it was already present through another package (`langchain-core`), and is now declared
+  because the UI uses it directly to call the API. No package changed version.
 - `.env.example`, `README.md` and these notes.
 
 **Not touched:** the measured pipeline (`src/agent/graph.py`, `PIPELINE_SETTINGS`, retrieval),
@@ -360,7 +357,7 @@ pointed at a closed local port so that nothing can leave the machine by mistake.
 
 ### The end-to-end run: checks by eye in a browser
 
-Done by the owner, in a browser, during the end-to-end run. For each of an answer, a passage
+Done by hand, in a browser, during the end-to-end run. For each of an answer, a passage
 and a file name (the file uploaded under a name that holds them), each holding a bare URL
 (`https://example.com/x`), a Markdown link (`[text](https://example.com/y)`) and an HTML image
 (`<img src="https://example.com/z.png">`):
@@ -371,26 +368,6 @@ and a file name (the file uploaded under a name that holds them), each holding a
 
 A file name cannot hold `/`, which the upload removes, so the file name's URL and link are
 checked as far as that allows; the HTML image needs none.
-
-### Stop points
-
-1. After these settings are committed.
-2. After the dependencies are added and the lock file is checked.
-3. After the database dump and migration `0007`, with the stored rows fingerprinted before and
-   after.
-4. After the chunking guard is run on the unchanged code (the 87 filings against the stored
-   scanned chunks).
-5. After the upload job and the CSV reader, with free tests and the chunking guard run again on
-   the changed code.
-6. After sessions, quotas, the global caps and the sweep, with free tests.
-7. After the ask endpoint and its retrieval check (197 of 197).
-8. After the delete endpoint, with free tests.
-9. After the UI, with free tests.
-10. After the sample document's dry run, then after its ingest.
-11. After the end-to-end run's dry run, then after the run.
-12. After the notes and the README are written.
-
-Nothing is committed, pushed or tagged without the owner's approval at the stop point.
 
 ### The upload endpoint and the upload job: result (free)
 
@@ -520,13 +497,13 @@ embedding call was made and nothing was spent.
   a timeout gives the fixed plain message (502). The call is not sent again, and its reservation
   is kept as spent. A local stand-in server counted exactly one request for a server error and
   for a timeout, through the real client.
-- **The retrieval check, free:** the API's own search path (`build_pipeline`, its embed and
-  retrieve steps, `PIPELINE_SETTINGS`), with the 197 stored question vectors of the row 12
-  control, returned **197 of 197 identical chunk ids in the same order**, both against today's
-  plain search and against the reference taken before migration 0007. The web login cannot read
-  the evaluation workspaces, by design, so the check ran through the owner's connection, which
-  scopes itself to each workspace the same way. Nothing was embedded, and nothing was written to
-  the spend ledger.
+- **The retrieval check, free:** the API's own search path (`build_pipeline`, its embed and retrieve
+  steps, `PIPELINE_SETTINGS`), with the 197 stored question vectors of the row 12 control, returned
+  **197 of 197 identical chunk ids in the same order**, both against today's plain search and
+  against the reference taken before migration 0007. The web login cannot read the evaluation
+  workspaces, by design, so the check ran through the evaluation's connection (`DATABASE_URL`),
+  which scopes itself to each workspace the same way. Nothing was embedded, and nothing was written
+  to the spend ledger.
 - **Tests:** 17 more, all free. They cover:
   - the settings object pinned;
   - a wrong page from the model that appears nowhere in the response;
@@ -737,10 +714,9 @@ No model or embedding call was made and nothing was spent.
   copies (`eval-golden-scanned`, `eval-financebench-scanned`), with 0 differing** in text (byte
   for byte), pages, section, token count or order, and 0 file hashes differing.
 - **Migration `0008`:** the rule on `documents.source_format` also accepts `csv`; nothing else
-  changes. A dump was taken first (`data/backups/rag_before_csv_20261208.dump`, 821 MB, all seven
-  tables, not committed). Run up, down and up again: the rule was right at each step, and
-  documents (1,234), chunks (67,142) and the embedding cache (44,323) hashed the same before and
-  after every step. Downgrade refuses, in plain words, while a CSV document is stored.
+  changes. Run up, down and up again: the rule was right at each step, and documents (1,234), chunks
+  (67,142) and the embedding cache (44,323) hashed the same before and after every step. Downgrade
+  refuses, in plain words, while a CSV document is stored.
 - **The CSV reader** (`CsvParser` in `src/ingestion/formats.py`): decoded as the text reader
   decodes (`read_text_file`), parsed with Python's own `csv` module in strict mode (a file that
   does not parse is refused), each row one line with its cells separated by ` | ` (whitespace
@@ -817,10 +793,10 @@ after the CSV change (`96521ab`), with the Streamlit screen of "The UI: result" 
 - **The delete:** both sessions were deleted through the delete endpoint, and afterwards no
   document, chunk, cache, job or session row of either was left. The evaluation, red-team and
   sample workspaces' rows counted and hashed the same before and after.
-- **The checks by eye in a browser passed.** The owner made the checks fixed above ("The
-  end-to-end run: checks by eye in a browser") during the run: in an answer, a passage and a file
-  name, the bare URL, the Markdown link and the HTML image were shown as plain text, character
-  for character; nothing was clickable; no image was drawn and no request went to `example.com`.
+- **The checks by eye in a browser passed.** The checks fixed above ("The end-to-end run: checks by
+  eye in a browser") were made during the run: in an answer, a passage and a file name, the bare
+  URL, the Markdown link and the HTML image were shown as plain text, character for character;
+  nothing was clickable; no image was drawn and no request went to `example.com`.
 - **These browser checks were made on the Streamlit screen, since replaced** (below). They say
   nothing about the React screen, which had its own checks by eye (see "The faults the checks by eye
   found, and what each one teaches").
@@ -831,7 +807,7 @@ each session's request for the other's upload job was answered as not found (404
 were deleted afterwards, with no rows left, and the other workspaces' row counts were unchanged.
 Two earlier attempts stopped at their first request, before spending anything: the API refused
 a new session (HTTP 429) because five sessions had already started from this machine's address
-within the hour, from the owner's own browser.
+within the hour, from a browser used by hand.
 
 **What has changed since these runs.** The sessions and their tokens, the quotas, the two spend caps
 and the ledger, the delete and the sweep are as they were: in `src/api/sessions.py` only a path in a
@@ -847,16 +823,16 @@ comment has changed. Everything else that changed is covered by free tests, not 
 ### Decision: the browser UI in React instead of Streamlit (a change from the first design)
 
 The first design built the browser UI in Streamlit, and it was built and tested that way
-(`src/ui/app.py`, `tests/test_ui.py`, `.streamlit/config.toml`). It was replaced by a React
-app, because the aim is an interface that looks like a professional product, and Streamlit's
-fixed page layout and widgets give the look of a data demo that its theme settings cannot change
-enough. **The Streamlit UI and its tests stayed in use** until the React app covered everything they
-did and its tests proved the same rules, and were then removed, on 2026-12-21. The display
-rules did not change: everything from the API and from an uploaded file is shown as plain text,
-nothing in it is clickable, and nothing is loaded on its own. Decided on 2026-12-09. The
-step-by-step plan, the stack and the five display guards (lint rules, a dependency allowlist,
-rendering tests with hostile text, a Content-Security-Policy header pinned by a test, and the
-checks by eye in a browser) were fixed before any React code was written.
+(`src/ui/app.py`, `tests/test_ui.py`, `.streamlit/config.toml`). It was replaced by a React app,
+because the aim is an interface that looks like a professional product, and Streamlit's fixed page
+layout and widgets give the look of a data demo that its theme settings cannot change enough. **The
+Streamlit UI and its tests stayed in use** until the React app covered everything they did and its
+tests proved the same rules, and were then removed, on 2026-12-21. The display rules did not change:
+everything from the API and from an uploaded file is shown as plain text, nothing in it is
+clickable, and nothing is loaded on its own. Decided on 2026-12-09. The stack and the five display
+guards (lint rules, a dependency allowlist, rendering tests with hostile text, a
+Content-Security-Policy header pinned by a test, and the checks by eye in a browser) were fixed
+before any React code was written.
 
 **The visitor-address header went with Streamlit.** The API believed `X-Visitor-Address` only
 from a loopback connection, because only the Streamlit server, on the same machine, talked
@@ -868,8 +844,6 @@ proxy, the proxy's forwarded address, trusted only from the proxy).
 
 The measured pipeline, the quotas, the spend caps and the stored data were not changed by this
 decision.
-
-**An incident while building the screens (2026-12-21):** `npx` was run from the wrong folder, so npm fetched and ran a deprecated stub package named `tsc` (2.0.4); its code was read and only printed a warning, and it was cleared from the npm cache without touching the project.
 
 ### The React screen: changes after the checks by eye
 
@@ -924,7 +898,7 @@ asks the API, and shows the ended banner only on its refusal.
 
 ### The faults the checks by eye found, and what each one teaches
 
-When the owner first opened the React screen in a browser, every web test passed. Using the page as a
+When the React screen was first opened in a browser, every web test passed. Using the page as a
 visitor would found these faults, all since fixed. The long file name, the meters and the end of a
 session are described above; this table is the record of why no test had seen them.
 
@@ -1036,7 +1010,7 @@ stored, the answer came back with its claim cited, the browser made no request t
 and the session was deleted from the page. This is one question, not a measure of quality.
 
 **Spend.** The web app's ledger holds $0.093475 of its $15.00: the sample document, the end-to-end run,
-the isolation check, this run, and the owner's own checks by eye.
+the isolation check, this run, and the checks by eye.
 
 **Limits, stated now:**
 

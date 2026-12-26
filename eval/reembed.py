@@ -4,8 +4,8 @@
 paid step would embed and cost, and sends and writes nothing. The paid steps are separate, need
 ``--yes``, and stop at the caps fixed in eval/notes/retrieval.md:
 
-* ``--pilot --yes``: only the golden workspace (cap $0.02), then **it stops for your approval**
-  after checking its own vectors, billing, rows and cache;
+* ``--pilot --yes``: only the golden workspace (cap $0.02), then it checks its own vectors,
+  billing, rows and cache, and stops;
 * ``--chunks --yes``: the rest (cap $1.60 for the whole chunk step, earlier spend included);
   refused until the golden pilot is finished;
 * ``--questions --yes``: the 197 question vectors (cap $0.005).

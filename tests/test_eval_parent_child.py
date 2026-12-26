@@ -164,7 +164,7 @@ def test_the_verdict_text_gives_the_numbers_and_the_decision() -> None:
     yes = format_pilot_verdict(pilot_verdict(summary(0.88, 1.0)))
     assert "recall@5 over all questions 0.880 (needs at least 0.865): yes" in yes
     assert "golden recall@5 1.000 (needs at least 0.974): yes" in yes
-    assert yes.endswith("VERDICT: proceed to the full 197-question run (it needs your approval).")
+    assert yes.endswith("VERDICT: proceed to the full 197-question run.")
     no = format_pilot_verdict(pilot_verdict(summary(0.84, 0.95)))
     assert ": no" in no
     assert no.endswith('VERDICT: "no gain, dropped": pypdf with fixed chunks is kept.')
