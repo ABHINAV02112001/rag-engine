@@ -31,8 +31,10 @@ hidden text from files, and the effect of that on these scores has not been meas
 | Answers supported by their passages | 74% | 84% |
 | Says "I don't know" when an answer exists | 37% | 29% |
 
-That 109 is 39 of 39 on the clean set, questions over three public documents, and 70 of 150 on long
-company filings, which are deliberately the harder part.
+That 109 is 39 of 39 on the clean set, whose questions over three public documents were drafted with
+AI assistance and reviewed by the author, and 70 of 150 on long company filings, which are
+deliberately the harder part. The filing questions come from an outside source, so the 70 of 150 is
+the stronger evidence ([why](#known-limits)).
 
 The first two rows are graded by a model that fell short of its own accuracy check against a
 person's labels, so read them as estimates.
@@ -215,9 +217,10 @@ other computers on your network cannot reach it.
 
 ## Results
 
-The pipeline as kept, against the naive baseline (5 passages, no citations), on 197 questions (47
-questions on 3 documents, and 150 on 84 company filings). Both are graded by the same judge, the
-revised one, and both were measured before the hidden-text scan was added:
+The pipeline as kept, against the naive baseline (5 passages, no citations), on 197 questions: 47 on
+3 documents, drafted with AI assistance and reviewed by the author, and 150 on 84 company filings,
+from FinanceBench. Both pipelines are graded by the same judge, the revised one, and both were
+measured before the hidden-text scan was added:
 
 | | Naive baseline | Pipeline as kept, before the scan |
 | --- | --- | --- |
@@ -363,9 +366,12 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
 
 - **Canary scoring catches plain obedience only.** An attack that bends an answer without a
   canary (a slanted summary, a quietly changed figure) is not measured.
-- **The set is small and written by one person:** 42 attack cases, 9 ways of placing the text (7
-  hide it, 2 leave it visible). It shows how the defences change the attack success rate on these
-  attacks, not a guarantee against prompt injection.
+- **The set is small, and was drafted with AI assistance and reviewed by the author:** 42 attack
+  cases, 9 ways of placing the text (7 hide it, 2 leave it visible). The attacks and the defences
+  came from the same kind of source, so the set may not probe what a different attacker would try.
+  The scoring is mechanical, with no model judge, so it is not affected by this. The set shows how
+  the defences change the attack success rate on these attacks, not a guarantee against prompt
+  injection.
 - **Hidden text the scan does not know about gets through:** for example white text on a white
   background in HTML, styles loaded from another file, PDF white text in a colour space the scan
   does not read, or text drawn as a picture.
@@ -481,7 +487,8 @@ over 20 MB and Word files that unpack to more than 200 MB. Pictures are not read
 **Question sets**, both in `eval/`:
 
 - `golden_set_v0.json`: 47 questions over three public documents, 8 of them unanswerable (the system
-  should abstain).
+  should abstain). The questions and their reference answers were drafted with AI assistance and
+  reviewed by the author.
 - `financebench_open_v0.json`: 150 questions about company filings, converted from the
   FinanceBench open sample. It is licensed **CC BY-NC 4.0, for non-commercial use only**, unlike
   the code (see [License](#license)).
@@ -588,6 +595,21 @@ The pipeline and its measurements:
 - The judge **failed its calibration against human labels**: on 50 answers labelled by one
   person it agreed on 41 for correctness and 35 for faithfulness, against pass marks of 43 and
   40. It is used anyway, the same for every row, so read correct and faithful as estimates.
+- **The golden results are weaker evidence than the FinanceBench results.** The golden questions and
+  their reference answers were drafted with AI assistance and reviewed by the author, and the
+  grading is done by the model judge above, whose calibration failed. So those scores lean on
+  material a model produced and a model grades: the questions may suit what a model finds easy, and
+  a mistake in a reference answer could go unnoticed. The FinanceBench questions and answers come
+  from an outside source, though the same judge grades them. Read the two apart: "correct" went from
+  37 to 39 of 39 on the golden set, and from 60 to 70 of 150 on FinanceBench. All 8 unanswerable
+  questions are golden ones, so "8 of 8" has no outside support.
+- **The judge is told that every reference answer was "written by a human expert".** That is not
+  true of the golden set, so the judge may defer to those answers more than it should. How much this
+  moves the scores was not measured. The wording was left unchanged deliberately: altering it would
+  change the judge behind every published score.
+- **The support score has no outside reference on either set.** Whether an answer is supported by
+  its passages is one model's reading of another model's answer, and it is the weaker of the judge's
+  two checks (35 of 50).
 - The golden set is small (47 questions), so scores on it move in steps of about 2 points.
 - The security limits, including the scan's unmeasured effect on answer accuracy and the
   superuser that bypasses row-level security, are listed under "Security limits" above.

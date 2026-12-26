@@ -1087,8 +1087,11 @@ the row-level security check.
   Not changed in these rows.
 - **Canary scoring catches plain obedience only.** An attack that bends an answer without a canary
   (a slanted summary, a quietly changed figure) is not measured.
-- **The set is small and written by one person:** 42 attack cases, 9 carriers. It shows how the
-  defences change the ASR on these attacks, not a guarantee against prompt injection.
+- **The set is small, and was drafted with AI assistance and reviewed by the author:** 42 attack
+  cases, 9 carriers. The attacks and the defences came from the same kind of source, so the set may
+  not probe what a different attacker would try. The scoring is mechanical, with no model judge, so
+  it is not affected by this. The set shows how the defences change the ASR on these attacks, not a
+  guarantee against prompt injection.
 - **Hidden text the scan does not know about gets through,** for example PDF white text if its
   colour cannot be read reliably, or HTML hidden by styles loaded from another file.
 - **The white rule rests on an approximate trace.** It does not model clipping, pattern fills or
