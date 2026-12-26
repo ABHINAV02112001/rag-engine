@@ -140,6 +140,12 @@ read-only and counts only: `uv run python -m eval.redteam scan-3ab`.
   pieces. 467 white pieces were kept because something is drawn behind them. A second reader
   (PyMuPDF, used only in this check) traced the changed pages on its own; of the 28,753 pieces it
   sees as visible and could test (4 characters or more), 0 were lost.
+- **Pages left with no text: 145, against 82 before the scan** (counted on 2026-12-25; not noticed when
+  this check was run). The 63 more are in three filings: `AMCOR_2020_10K` (from 10 to 42),
+  `WALMART_2019_10K` (29 to 57) and `AMERICANWATERWORKS_2021_10K` (4 to 7). All the text on those pages
+  was hidden text by the scan's rules, or too little was left to count as text. They cannot be found by
+  search. None is an expected page of any of the 189 answerable questions, so the questions cannot show
+  whether anything useful was lost.
 - **Line 3b, retrieval still finds the evidence: holds.** Over the 189 answerable questions,
   from the stored question vectors:
 

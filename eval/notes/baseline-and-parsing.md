@@ -280,6 +280,21 @@ from `pypdf` 7.2.0, the parser every row of this table uses. Recorded on 2026-11
 | Documents above the flag limit (more than 1 in 10,000 characters removed) | 1 |
 | Pages without text | 82 (0.67% of all pages), in 23 documents |
 
+**Since then, the hidden-text scan (row 13) has been added,** and it removes far more. The same counts
+from the copies of the 87 documents stored with the scan on (`eval-golden-scanned` and
+`eval-financebench-scanned`), read from the `documents` table on 2026-12-25:
+
+| Count | With the scan |
+| --- | --- |
+| Characters read | 40,986,221 |
+| Characters removed | 161,783 (0.39%), in 40 documents, 160,956 of them hidden text (see [line 3a](security.md#row-13-lines-3a-and-3b-result-free-check)) |
+| Documents above the flag limit | 18 |
+| Pages without text | 145 (1.19% of all pages), in 23 documents |
+
+The 63 more pages without text are in three filings: `AMCOR_2020_10K` (from 10 to 42),
+`WALMART_2019_10K` (29 to 57) and `AMERICANWATERWORKS_2021_10K` (4 to 7). None is an expected page of
+an answerable question. The rest of this section describes the counts before the scan.
+
 **What the cleaning removes.** Only NUL characters (character code 0), which Postgres cannot
 store. Everything else the parser returns is kept as it is. Five documents lose any:
 

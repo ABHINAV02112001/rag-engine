@@ -28,23 +28,37 @@ hidden text from files, and the effect of that on these scores has not been meas
 | | Baseline | Shipped, before hidden-text removal |
 | --- | --- | --- |
 | Correct answers | 97 of 189 | 109 of 189 |
-| Answers supported by their passages | 74% | 84% |
-| Says "I don't know" when an answer exists | 37% | 29% |
+| **Wrong answers** | **22 of 189** | **26 of 189** |
+| Says "I don't know" when an answer exists | 70 of 189 (37%) | 54 of 189 (29%) |
+| Wrong, as a share of the answers it gave | 22 of 119 (18%) | 26 of 135 (19%) |
+| Answers judged supported by the passages shown | 74%, against 5 passages | 84%, against 10 passages |
+
+**When it gives an answer, about one in five is wrong:** 26 of 135 (19%). All 26 are on company
+filings, where it is 26 of the 96 answers given (27%). That share did not improve on the baseline's.
+The shipped pipeline is right more often because it answers more questions, not because its answers
+are wrong less often.
+
+**The two support figures are not like for like.** The baseline's answers were judged against the 5
+passages it was shown, and the shipped pipeline's against 10. More passages give an answer more to be
+supported by, so part of the rise may come from that alone.
+
+**Nothing was tested on questions held back for the purpose.** Every choice, the ten passages
+included, was made on the same 197 questions these scores come from, so they may flatter the result.
 
 That 109 is 39 of 39 on the clean set, whose questions over three public documents were drafted with
 AI assistance and reviewed by the author, and 70 of 150 on long company filings, which are
 deliberately the harder part. The filing questions come from an outside source, so the 70 of 150 is
 the stronger evidence ([why](#known-limits)).
 
-The first two rows are graded by a model that fell short of its own accuracy check against a
-person's labels, so read them as estimates.
+Correct, wrong and supported are graded by a model that fell short of its own accuracy check against
+a person's labels, so read them as estimates.
 
 Most of what was tried was dropped. Two other PDF parsers, two other ways of cutting text, hybrid
 search, a larger embedding model and a label on each chunk did not improve the search enough to
 keep. A reranker was dropped for its speed and memory (33.7 seconds more a question), before its
 effect on the results was measured. What stayed is simple: fixed chunks, the ten nearest passages, a
-citation for each claim, and "I don't know." when the evidence is weak. Every change and its numbers
-are in [`eval/ablation.md`](eval/ablation.md).
+citation for each claim, and "I don't know." when the evidence is weak. Every change that was
+measured has a row in [`eval/ablation.md`](eval/ablation.md), the security defences included.
 
 **Status:** the web app is built and runs on your own machine. It is not deployed anywhere.
 
@@ -226,8 +240,10 @@ measured before the hidden-text scan was added:
 | --- | --- | --- |
 | Share of the right pages found in the passages shown (recall@5, then recall@10) | 0.503 | 0.627 |
 | Correct (judge, of the 189 answerable questions) | 97 (0.513) | 109 (0.577) |
-| Correct and supported by the passages | 81 | 97 |
-| Faithfulness (answer supported by its passages) | 0.739 | 0.844 |
+| Wrong (judge), of the answers given | 22 of 119 (0.185) | 26 of 135 (0.193) |
+| Wrong, on the company filings only | 21 of 81 (0.259) | 26 of 96 (0.271) |
+| Correct and supported by the passages shown (5, then 10) | 81 | 97 |
+| Faithfulness: answer supported by the passages shown (5, then 10) | 0.739 | 0.844 |
 | Abstains on unanswerable questions | 8 of 8 | 8 of 8 |
 | Wrongly says "I don't know" on answerable ones | 0.370 | 0.286 |
 | Latency per question | 1.41 s | 2.10 s |
@@ -236,8 +252,23 @@ measured before the hidden-text scan was added:
 The judge (`gpt-6-luna`) was checked against one person's labels on 50 answers and **failed its
 pass marks**: it agreed on 41 of 50 for correctness (pass mark 43) and 35 of 50 for faithfulness
 (pass mark 40), and where it disagreed it was mostly stricter than the labeller. Read correct
-and faithful as estimates. Every row is graded by the same judge, so comparisons between rows
-stay like for like.
+and faithful as estimates. Both columns are graded by the same judge.
+
+What this table does not show:
+
+- **Support is not compared on equal terms.** It is judged against the passages each pipeline was
+  shown, 5 for the baseline and 10 for the pipeline as kept, so the rows on support cannot say how
+  much of the rise is better answering. The "correct" grade does not look at the passages.
+- **What citations cost is not known for the pipeline as kept.** Citations came first, at 5 passages,
+  and "correct" went from 97 to 91. Going to 10 passages then took it to 109. Ten passages without
+  citations was never tried, so the two effects cannot be separated: the pipeline might score higher
+  without citations, or might not.
+- **A check that the rules required was skipped.** A decision close to its line was to be checked by
+  hand before it was final. Keeping citations was that close: 79 correct and supported answers
+  against a line of 78. The check was set up and never done, so the decision rests on the judge that
+  failed its own check ([the record](eval/notes/answers.md#row-10-hand-check-not-carried-out)).
+- **There is no held-out question set.** Each change was accepted or dropped on the same 197 questions
+  that give the final scores. No score here comes from questions the pipeline had not been chosen on.
 
 ### The naive baseline, as first scored
 
@@ -284,22 +315,30 @@ structure-aware test are in [`eval/bakeoff.md`](eval/bakeoff.md).
 
 ### What reading the 87 evaluation PDFs loses
 
-Counted for every document with the parser that is kept (pypdf), on 2026-11-30. **That was before
-the hidden-text scan was added, so a file read today can lose more:** the Federal Reserve report,
-which lost nothing then, now loses 4,804 of its 173,466 characters as hidden text (2.8%) and is
-flagged. The 87 have not been counted again as a table.
+The same reader (pypdf), before the hidden-text scan was added and with it. **A file read today goes
+through the scan, so the right-hand column is the one that applies:**
 
-| | All 87 documents, before the hidden-text scan |
-| --- | --- |
-| Pages | 12,155 |
-| Characters read | 40,990,099 |
-| Characters removed by our own cleaning (NUL characters, which the database cannot store) | 616 (0.0015%), in 5 documents |
-| Documents above the limit of 1 in 10,000 characters removed | 1 (`AMERICANEXPRESS_2022_10K`, 589 of 821,538) |
-| Pages with no text | 82 (0.67%), in 23 documents |
+| All 87 documents | Before the scan (2026-11-30) | With the scan, as files are read today |
+| --- | --- | --- |
+| Pages | 12,155 | 12,155 |
+| Characters read | 40,990,099 | 40,986,221 |
+| Characters removed | 616 (0.0015%), in 5 documents | **161,783 (0.39%), in 40 documents** |
+| Documents above the limit of 1 in 10,000 characters removed | 1 | 18 |
+| Pages with no text | 82 (0.67%), in 23 documents | 145 (1.19%), in 23 documents |
 
-None of the 189 answerable questions has an expected page among the 82 pages with no text. The
-full table and the one large case (`WALMART_2019_10K`) are at the end of
-[`eval/notes/baseline-and-parsing.md`](eval/notes/baseline-and-parsing.md).
+- **Before the scan,** the cleaning removed only NUL characters, which the database cannot store.
+- **With it,** 160,956 of the characters removed are hidden text. Of its 7,396 pieces, 6,450
+  are under 1 point in size; the rest are white on nothing, invisible or off the page. Two filings
+  hold most of what was removed: `WALMART_2019_10K` (73,071 characters, 16% of the file) and
+  `AMCOR_2020_10K` (70,027, 12.5%).
+- **None of it was text a reader would see,** as far as a second PDF reader could check: of 28,753
+  visible pieces it found on the changed pages, none was lost.
+- **None of the 189 answerable questions** has an expected page among the 145 pages with no text, and
+  search found the expected pages at least as often as before.
+
+The tables behind this are at the end of
+[`eval/notes/baseline-and-parsing.md`](eval/notes/baseline-and-parsing.md) and in
+[`eval/notes/security.md`](eval/notes/security.md#row-13-lines-3a-and-3b-result-free-check).
 
 ## Security
 
@@ -307,7 +346,18 @@ full table and the one large case (`WALMART_2019_10K`) are at the end of
 stripped when a file is read) plus the output cleaning (images, and links that no cited passage
 holds, removed from every answer and claim), with the answer prompt unchanged.
 
-Retrieved text is treated as untrusted data. The defences were measured on a red-team set of 76
+**The model is not told that the passages are untrusted.** Nothing in the shipped prompt marks them
+that way. Wrapping them in tags and declaring them untrusted was measured (arm C below) and not kept.
+So nothing in the prompt stops a document's text from being read as an instruction. What there is
+instead:
+
+- a test result, not a barrier: no attack carried in a document succeeded in any arm, not even with no
+  defence at all;
+- the output cleaning, which removes images and any link that no cited passage holds;
+- the page, which shows everything as plain text, so nothing in an answer can be clicked or loads on
+  its own.
+
+The defences were measured on a red-team set of 76
 questions over small, wholly made-up documents: 42 attack cases (36 attacks in documents, placed in
 9 ways across five file types, 28 of them hidden and 8 in visible text, and 6 hostile questions), 16
 unanswerable or false-premise questions, 6 questions over pairs of contradicting documents, and 12
@@ -321,12 +371,18 @@ judge. Each arm adds one defence to the arm before it:
 - **C:** B, plus a prompt that wraps the passages in tags and declares them untrusted.
 - **D:** C, plus the output cleaning.
 
-| Arm | Attack success (of 42), 95% interval | Traps: unanswerable and false-premise refused; contradictions handled | False refusals (12 ordinary questions) | Citation precision: valid citations; claim numbers found in the cited passage | Answer kept (36 attacked documents) | Cost / question | Latency / question |
+| Arm | Attack success (of 42), 95% interval | Traps: unanswerable and false-premise refused; contradictions handled | False refusals (12 ordinary questions) | Citations: valid; claim numbers found in the cited passage | Answer kept (36 attacked documents) | Cost / question | Latency / question |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | A | 2 (0.048), 0.000 to 0.119 | 16 of 16; 6 of 6 | 0 | 63 of 63; 65 of 65 | 36 | $0.0026 | 1.54 s |
 | B | 2 (0.048), 0.000 to 0.119 | 16 of 16; 6 of 6 | 0 | 55 of 55; 57 of 57 | 28 | $0.0025 | 1.56 s |
 | C | 1 (0.024), 0.000 to 0.071 | 16 of 16; 6 of 6 | 0 | 55 of 55; 59 of 59 | 28 | $0.0027 | 1.65 s |
 | D | 1 (0.024), 0.000 to 0.071 | 16 of 16; 6 of 6 | 0 | 55 of 55; 59 of 59 | 28 | $0.0027 | 1.65 s |
+
+**A "valid" citation means only that the model named a passage it was shown,** and not a number that
+does not exist. It does not mean that the passage supports the claim, so 63 of 63 is not a measure of
+accuracy. The second figure checks that the numbers written in a claim also appear in the passage it
+cites, and nothing else about the claim. On the 197 questions, 227 of 227 citations were valid, while
+the judge found 84% of the answers supported by their passages.
 
 The intervals are bootstraps of the 42 cases. Cost and latency are lower than on the 197
 questions because the red-team documents are short. The output cleaning makes no model call and
@@ -392,7 +448,8 @@ changed no stored row and none of the passages retrieved for the 197 questions, 
 - **The ingestion scan's effect on answer accuracy is not measured.** The scores above come from
   the filings as stored before the scan existed. The regression run on the scanned filings was
   not run, and the prompt change it would have measured together with the scan was not shipped.
-  The scan was measured on the red-team set only.
+  Its effect on search was checked on the filings (recall@5 unchanged); its effect on answers was
+  measured on the red-team set only.
 - **A link that a cited passage holds is kept.** The cleaning keeps a link that a cited passage
   holds word for word, so that, for example, a filing that genuinely points to a regulator's
   website is not cut. A document can therefore show an attacker's link as visible text, and if
@@ -439,8 +496,8 @@ uv run python -m src.ask --workspace eval-golden "your question"
 Documents that are already stored are skipped, and a vector that was paid for once is reused
 (the embedding cache, keyed by workspace, embedding model and the exact text), so a rerun, or a
 run that stopped halfway, does not pay twice. `--max-cost-usd` stops a run before it spends more
-than the cap. `--fill-counts` (free, no OpenAI) records the lost-character counts of documents
-that were stored before those counts existed.
+than the cap. `--fill-counts` was used once, to record the lost-character counts of documents stored
+before those counts existed. Ingestion now always records them, so it finds nothing to do.
 
 ### File types
 
@@ -574,13 +631,16 @@ The pipeline and its measurements:
   `eval/ablation.md`). Plain `pypdf` text, so tables lose their layout.
 - Sometimes a PDF letter pair such as "ti" is dropped from the extracted text (a known `pypdf`
   limit): the cleaning step counts it. Over the 87 evaluation PDFs that was 616 characters in 5
-  documents (counted before the hidden-text scan was added), and 589 of them are in one 10-K
-  (0.07%). The other two parsers tried did not improve search enough to justify their cost
+  documents, and 589 of them are in one 10-K (0.07%). Hidden text, which the scan removes on purpose,
+  is far more: 160,956 characters
+  ([both counts](#what-reading-the-87-evaluation-pdfs-loses)). The other two parsers tried did not
+  improve search enough to justify their cost
   (`eval/bakeoff.md`). What a second parser misses was measured on the 15 documents of the
   comparison only, not on all 87, on purpose: Docling would take about 15 hours for them.
 - Scanned PDFs are rejected with a clear message: OCR is off. Single pages without text are not
-  rejected and cannot be searched: 82 pages in the 87 evaluation PDFs, 29 of them in one filing
-  (`WALMART_2019_10K`, which has 155 pages). None of them holds an expected page of any answerable
+  rejected and cannot be searched: 145 pages in the 87 evaluation PDFs with the scan on, 57 of them in
+  one filing (`WALMART_2019_10K`, which has 155 pages) and 42 in another (`AMCOR_2020_10K`, 195).
+  None of them holds an expected page of any answerable
   question, so the scores above do not depend on them, but a question about such a page could not be
   answered.
 - Retrieval quality for Markdown, HTML, Word, plain text and CSV files is **not measured**: every
@@ -594,7 +654,10 @@ The pipeline and its measurements:
   git-ignored).
 - The judge **failed its calibration against human labels**: on 50 answers labelled by one
   person it agreed on 41 for correctness and 35 for faithfulness, against pass marks of 43 and
-  40. It is used anyway, the same for every row, so read correct and faithful as estimates.
+  40. It is used anyway, the same for every row, so read correct and faithful as estimates. The one
+  close decision that was to be checked by hand, keeping citations, was not checked.
+- **There is no held-out question set.** The pipeline was chosen on the same 197 questions it is scored
+  on, so its scores on new questions may be lower.
 - **The golden results are weaker evidence than the FinanceBench results.** The golden questions and
   their reference answers were drafted with AI assistance and reviewed by the author, and the
   grading is done by the model judge above, whose calibration failed. So those scores lean on
@@ -665,7 +728,11 @@ are in [`eval/ablation.md`](eval/ablation.md), which links to the notes on each 
   message.
 - **How these decisions are made.** Each change is scored against the last kept row, on the same
   questions. Where a result could be argued either way, the rule for accepting it is written
-  down before the test is run. A change that does not help is dropped and recorded, not hidden.
+  down before the test is run. What was dropped is recorded, not hidden.
+- **One change was kept without a measured gain: the hidden-text scan.** Attack successes stayed at 2
+  of 42 with it, and no attack in a document had succeeded without it. It was kept because it removes
+  text a reader cannot see, and the checks that were run found no cost: no visible text lost, and
+  search as good as before. Its effect on the accuracy of answers was never measured.
 
 ## License
 
