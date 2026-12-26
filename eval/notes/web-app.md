@@ -720,7 +720,7 @@ No model or embedding call was made, no server was started, and nothing was spen
 
 No model or embedding call was made and nothing was spent.
 
-- **The chunking guard, before any CSV work** (on commit `d41839d`, unchanged): the 87 filings
+- **The chunking guard, before any CSV work** (on commit `e434dff`, unchanged): the 87 filings
   read and chunked again with today's code give **14,224 chunks, the same as the stored scanned
   copies (`eval-golden-scanned`, `eval-financebench-scanned`), with 0 differing** in text (byte
   for byte), pages, section, token count or order, and 0 file hashes differing.
@@ -789,7 +789,7 @@ No model or embedding call was made and nothing was spent.
 ### The end-to-end run and the isolation check: result (paid, $0.032931)
 
 Both runs went through the real API, the real embedder and the real answer model, on the code
-after the CSV change (`f76888f`), with the Streamlit screen of "The UI: result" above.
+after the CSV change (`96521ab`), with the Streamlit screen of "The UI: result" above.
 
 **The end-to-end run, 2026-12-09: $0.032136 spent against the $0.15 cap.**
 

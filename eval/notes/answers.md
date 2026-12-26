@@ -286,7 +286,7 @@ row is graded by the same judge, so comparisons between rows stay like for like.
 Row 1's saved answers were judged again with the revised judge (`gpt-6-luna`, correctness prompt
 `v2`, faithfulness prompt `f2`, reasoning effort `none`). The answers, the passages and the
 retrieval are unchanged; only the judge differs. The held-out lock still records `passed: false`;
-the run was allowed by the decision above, recorded with its time and commit (`32d89f2`) in a
+the run was allowed by the decision above, recorded with its time and commit (`38db354`) in a
 separate override file. 119 answers were judged: 138 paid calls and 100 taken from the cache (the
 50 labelled answers already judged in the design and held-out stages). The 70 "I don't know"
 answers were not sent and count as not correct, as before. Cost $0.0372; the judge fix spent
@@ -348,7 +348,7 @@ pipeline, so the prompts, the models and the settings are row 1's. The steps lat
 off, the graph uses row 1's answer-cache key, and a test fails if a step is switched on while the
 key is unchanged.
 
-The check (`uv run python -m eval.run --pipeline graph`, commit `c827bae`, score file
+The check (`uv run python -m eval.run --pipeline graph`, commit `352850a`, score file
 `20261203T025330Z_golden+financebench_graph.json`) compares the graph with row 1, question by
 question, on all 197 questions:
 
@@ -375,7 +375,7 @@ the judge-fix spend file are unchanged.
 
 A first run of the same check (score file `20261203T024508Z_golden+financebench_graph.json`) gave
 the same results but stopped with an error while printing its summary, after the score file was
-written: the summary needed a field the check did not record. That was fixed (commit `c827bae`) and
+written: the summary needed a field the check did not record. That was fixed (commit `352850a`) and
 the check was run again.
 
 Row 10 builds on this graph.
@@ -496,8 +496,8 @@ that call's worst case (its input tokens plus 600 output tokens).
 
 ### Result of row 10: answers with citations, kept
 
-Row 10 ran on 2026-12-04 from commit `e175910` (the code), with no uncommitted changes; its
-settings were committed before any call in `f7adab4`. A pilot on the 47 golden questions came
+Row 10 ran on 2026-12-04 from commit `4f8df5d` (the code), with no uncommitted changes; its
+settings were committed before any call in `44eca92`. A pilot on the 47 golden questions came
 first; the full run on all 197 then took the pilot's 47 answers and their verdicts from the caches
 and paid for the 150 FinanceBench questions. Score files (local, git-ignored):
 `eval/results/20261204T172057Z_golden_graph-citation-pilot.json` and
@@ -562,7 +562,7 @@ same three questions as there: `fb-00552`, `fb-01488` and `nist-02`.
 
 **Calls and errors.** Before the pilot, the run was changed so that row 10 sends every answer and
 judge call once, with no client retries, and stops on the first API error; a failed call is not
-written to the answer cache and does not count as a parse failure (part of `e175910`). No API error
+written to the answer cache and does not count as a parse failure (part of `4f8df5d`). No API error
 happened in either run.
 
 **Spend** (from `row10_spend.json`):
@@ -837,7 +837,7 @@ first API error stops the run. Expected cost about $0.36 to $0.60.
 
 ### Row 11: free stage and calibration results
 
-Both ran on 2026-12-04 from commit `8f8a7a3`, after the settings were committed in `408ef86`.
+Both ran on 2026-12-04 from commit `cfacbc6`, after the settings were committed in `387aed8`.
 Results (local, git-ignored): `eval/results/row11/free_stage.json`,
 `eval/results/row11/check_calibration_gpt-5-nano.json` and `eval/results/row11_spend.json`.
 
@@ -1151,7 +1151,7 @@ citations checked against the first 5 passages only; the cap check skipped.
 
 ### Row 12 control: result
 
-Both stages ran on 2026-12-05 (UTC) from commit `a72012a`, under the rules above, committed before any
+Both stages ran on 2026-12-05 (UTC) from commit `be8f846`, under the rules above, committed before any
 paid call. Score files (local, git-ignored): `20261205T002414Z_golden_graph-citation-k10-pilot.json`
 and `20261205T003125Z_golden+financebench_graph-citation-k10-full.json`; spend file
 `eval/results/row12_control_spend.json`. Each call was sent once; no API error occurred and no cap

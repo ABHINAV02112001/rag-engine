@@ -607,7 +607,7 @@ def test_a_judge_run_prints_no_question_or_answer_text(
 
 # --- the revised judge: prompts v2 and f2 ----------------------------------------------------
 
-# sha256 of the v1 and f1 system prompts as they were when row 1 was judged (commit d322878).
+# sha256 of the v1 and f1 system prompts as they were when row 1 was judged (commit a8f4b83).
 V1_SHA256 = "83b608148a2d0d680db0345c34fe36ab25d99399d62175f3e5f79b67e728794a"
 F1_SHA256 = "7e695067a30195bd1ac62557761851eba5217445d785e6309cd345a55d43d46a"
 

@@ -13,7 +13,7 @@ Which parser should read the documents? pypdf, PyMuPDF4LLM and Docling each read
 
 | Part | Value |
 | --- | --- |
-| Code | commit `f6593d8`, with uncommitted changes |
+| Code | commit `909e285`, with uncommitted changes |
 | Run date | 2026-11-30 |
 | Parsers | `pypdf 7.2.0`; `pymupdf4llm 0.2.4 (pymupdf 1.26.7)`; `docling 2.154.0 ocr=off tables=accurate` |
 | Docling settings | OCR off, table model in accurate mode, 4 threads (its default), CPU only, no tuning |
@@ -190,7 +190,7 @@ The test is run once. Chunker settings are not tuned on its results.
 
 ## Result of the structure-aware test
 
-Run once, on 2026-11-30, with the code of commit `ddd73bd`. Docling's saved parses, cut by `chunk_structured`, against pypdf and Docling with fixed chunks, on the same 81 answerable questions. All three arms were searched with the same question vectors. The chunker was not changed after seeing any result, and small sections are not merged.
+Run once, on 2026-11-30, with the code of commit `072ca84`. Docling's saved parses, cut by `chunk_structured`, against pypdf and Docling with fixed chunks, on the same 81 answerable questions. All three arms were searched with the same question vectors. The chunker was not changed after seeing any result, and small sections are not merged.
 
 recall@5:
 

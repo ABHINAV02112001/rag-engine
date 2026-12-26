@@ -45,7 +45,7 @@ text). Every later arm searches with these same 197 vectors.
 | Part | Value |
 | --- | --- |
 | Run date | 2026-12-01 |
-| Code | `eval.run --pipeline naive --retrieval-only`, on commit `9d01f39` plus the uncommitted retrieval-only code that is committed with this note (the score file records `dirty: true`) |
+| Code | `eval.run --pipeline naive --retrieval-only`, on commit `152651e` plus the uncommitted retrieval-only code that is committed with this note (the score file records `dirty: true`) |
 | Search | as row 1: vector search only, exact cosine distance, k = 5, `text-embedding-3-small`, filtered by workspace |
 | Question vectors | 197 embedded once: 6,464 tokens billed, $0.00012928 (cap $0.001). Stored: `eval-golden` 47, `eval-financebench` 150 |
 | Score file | `eval/results/20261201T194232Z_golden+financebench_naive-retrieval-only.json` (local, git-ignored) |
@@ -143,7 +143,7 @@ How three of these settings are carried out, written before any row 5 run:
 
 ### Result of row 5: hybrid search, dropped
 
-Run once, on 2026-12-01, on commit `2e70780` with a clean working tree, with the settings above
+Run once, on 2026-12-01, on commit `51f3666` with a clean working tree, with the settings above
 and none changed: lists of 30, constant 60, final top 5, `english`, OR query, `ts_rank_cd` with
 default normalisation. It used the 197 question vectors stored for the vector-only baseline, so it
 embedded nothing and spent $0. The baseline is the vector-only retrieval run recorded above
@@ -266,7 +266,7 @@ this row has no retrieval score and no gain to report. This differs from rows 2 
 kept a retrieval-only row.
 
 The timing run was made once, on 2026-12-01, with the settings fixed above and none changed (code
-commit `4e4534c`): `--retrieval rerank --limit 5`, which is 5 golden and 5 FinanceBench questions
+commit `b03bf73`): `--retrieval rerank --limit 5`, which is 5 golden and 5 FinanceBench questions
 spread evenly through each file, using the stored question vectors, so it embedded nothing and
 cost $0. Its score file was deleted unread, so no retrieval score exists for it.
 
@@ -356,7 +356,7 @@ How these settings are carried out, written before any row 7 run:
 
 ### Result of row 7: embedding model, dropped
 
-Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T01:21), on commit `905865c`
+Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T01:21), on commit `38faa51`
 with a clean working tree, with the settings fixed above and none changed. The baseline is the
 vector-only retrieval baseline above (`20261201T194232Z_golden+financebench_naive-retrieval-only.json`).
 The large model's score file is
@@ -691,7 +691,7 @@ produce exactly this table, and a test compares the two:
 
 ### Result of row 8: a fixed label on each chunk, dropped
 
-Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T02:38), on commit `4eaf144`
+Run once, on 2026-12-01 (the score file's UTC stamp is 2026-12-02T02:38), on commit `7ac4e84`
 with a clean working tree, with the settings fixed above and none changed. The baseline is the
 vector-only retrieval baseline above (`20261201T194232Z_golden+financebench_naive-retrieval-only.json`).
 The score file is

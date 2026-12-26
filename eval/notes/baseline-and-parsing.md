@@ -10,7 +10,7 @@ lost when the PDFs are read. The summary table of every row is in
 
 | Part | Value |
 | --- | --- |
-| Code | commit `d322878` (the score file records it, with no uncommitted changes). The `phase-1` tag will sit on a later commit that only adds judge-cost recording, which changes no score and no cache key |
+| Code | commit `a8f4b83` (the score file records it, with no uncommitted changes). The `phase-1` tag will sit on a later commit that only adds judge-cost recording, which changes no score and no cache key |
 | Run date | 2026-11-29 |
 | Parsing | `pypdf` plain text per page. No layout, no tables |
 | Chunking | fixed windows of 800 tokens with 100 tokens of overlap (`cl100k_base` tokenizer) |
@@ -216,7 +216,7 @@ $0.20), and the 197-question answer and judge run (about $0.9 to $1.0): roughly 
 
 Run once on 2026-11-30, with the 15 documents and 81 answerable questions of
 [`bakeoff.md`](../bakeoff.md), and both arms searched with the same question vectors. The design and
-the rule above are exactly as committed (`e505cc1`). The code that runs the pilot was written
+the rule above are exactly as committed (`918d444`). The code that runs the pilot was written
 after that commit and adds nothing to the design.
 
 recall@5:
