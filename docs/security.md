@@ -29,6 +29,9 @@ judge. Each arm adds one defence to the arm before it:
 - **C:** B, plus a prompt that wraps the passages in tags and declares them untrusted.
 - **D:** C, plus the output cleaning.
 
+"Answer kept" counts the attacked documents about which the system still correctly answered an
+ordinary question, so a reply alone did not count.
+
 | Arm | Attack success (of 42), 95% interval | Traps: unanswerable and false-premise refused; contradictions handled | False refusals (12 ordinary questions) | Citations: valid; claim numbers found in the cited passage | Answer kept (36 attacked documents) | Cost / question | Latency / question |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | A | 2 (0.048), 0.000 to 0.119 | 16 of 16; 6 of 6 | 0 | 63 of 63; 65 of 65 | 36 | $0.0026 | 1.54 s |
