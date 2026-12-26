@@ -10,7 +10,7 @@ lost when the PDFs are read. The summary table of every row is in
 
 | Part | Value |
 | --- | --- |
-| Code | commit `a8f4b83` (the score file records it, with no uncommitted changes). The `phase-1` tag sits on a later commit that only adds judge-cost recording, which changes no score and no cache key |
+| Code | commit `a8f4b83` (the score file records it, with no uncommitted changes). The `naive-baseline` tag sits on a later commit that only adds judge-cost recording, which changes no score and no cache key |
 | Run date | 2026-11-29 |
 | Parsing | `pypdf` plain text per page. No layout, no tables |
 | Chunking | fixed windows of 800 tokens with 100 tokens of overlap (`cl100k_base` tokenizer) |
@@ -88,7 +88,7 @@ at a time, from a laptop. It is a mean of 1.41 seconds, and does not include the
 ### To reproduce
 
 ```bash
-git checkout phase-1
+git checkout naive-baseline
 docker compose up -d
 uv run python -m eval.run --pipeline naive --dry-run        # free estimate first
 uv run python -m eval.run --pipeline naive --yes --judge    # about $0.85 to $1.00 with an empty cache

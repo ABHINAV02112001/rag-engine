@@ -115,6 +115,12 @@ run. The judge was calibrated later, and failed: see
 MRR, the scores by question type and by question set, and latency are reported for every row
 but decide nothing.
 
+**No command regenerates the intervals published for rows 5, 7 and 8.** The rule is a function,
+`keep_rule` in `eval/metrics.py`, but only the tests call it: `eval.run` scores one arm at a time and
+never compares two. `eval.run` can score each arm again, but the three intervals, and the verdicts
+that rest on them, cannot be reproduced from the repository as it stands. The score files they were
+computed from are local and git-ignored.
+
 ### Row 5: hybrid search (fixed settings)
 
 The change: vector search alone is replaced by vector search plus keyword search, merged.
